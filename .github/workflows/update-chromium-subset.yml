@@ -1,0 +1,44 @@
+name: update-chromium-subset
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Chromium version tag
+        required: true
+        default: 159.0.8154.112
+      target_branch:
+        required: true
+        default: chromium-159
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: chromium
+          fetch-depth: 0
+      - name: Pull Chromium subset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ inputs.target_branch }}
+        run: |
+          git config user.email "github@actions"
+          git config user.name "Repository manager"
+          git config --global gc.auto 0
+          find . -type f -not -path './.git/*' | sed 's#^\./#/#' | grep -vFi '.gitignore' > /tmp/source_files.txt
+          wc -l /tmp/source_files.txt
+          git clone --filter=tree:0 --no-checkout https://github.com/chromium/chromium.git /tmp/chromium_new
+          cd /tmp/chromium_new
+          git sparse-checkout set --stdin < /tmp/source_files.txt
+          git read-tree -mu "$VERSION"
+          cd "$GITHUB_WORKSPACE"
+          rsync -a --exclude=".git" --exclude=".github" /tmp/chromium_new/ .
+          printf 'CHROMIUM_MAJOR=%s\nCHROMIUM_MINOR=%s\nCHROMIUM_BUILD=%s\nCHROMIUM_PATCH=%s\n' $(echo "$VERSION" | tr . ' ') > CHROMIUM_VERSION
+          git add -A
+          git status --short | head -50
+          git diff --cached --stat | tail -5
+          git commit -m "[Chromium] Update subset to $VERSION" || echo "no changes"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "HEAD:refs/heads/$TARGET"
