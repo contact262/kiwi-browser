@@ -1,0 +1,15 @@
+name: import-upstream
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror upstream branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --bare https://github.com/kiwibrowser/src.next.git upstream.git
+          cd upstream.git
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
