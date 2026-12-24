@@ -3482,7 +3482,8 @@ source_set("browser") {
     ]
   }
 
-  if (enable_devtools_frontend) {
+  # Kiwi: devtools frontend host + resources on Android too.
+  if (enable_devtools_frontend || is_android) {
     sources += [
       # Devtools frontend not included in mobile Android and iOS
       "devtools/devtools_frontend_host_impl.cc",

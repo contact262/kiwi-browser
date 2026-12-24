@@ -1446,8 +1446,17 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
 
         // The selection coordinates are relative to the content viewport, but we need
         // coordinates relative to the containing View.
-        viewSelectionRect.offset(
-                0, (int) mWebContents.getRenderCoordinates().getContentOffsetYPix());
+        // Kiwi: with the bottom toolbar enabled, shift selection UI up by
+        // the toolbar height (60dp) so it is not hidden behind it.
+        if (ContextUtils.getAppSharedPreferences().getBoolean("enable_bottom_toolbar", false)) {
+            viewSelectionRect.offset(
+                    0,
+                    (int) mWebContents.getRenderCoordinates().getContentOffsetYPix()
+                            - (int) (60 * deviceScale));
+        } else {
+            viewSelectionRect.offset(
+                    0, (int) mWebContents.getRenderCoordinates().getContentOffsetYPix());
+        }
         return viewSelectionRect;
     }
 
@@ -1892,6 +1901,11 @@ public class SelectionPopupControllerImpl extends ActionModeCallbackHelper
             // The selection coordinates are relative to the content viewport, but we need
             // coordinates relative to the containing View, so adding getContentOffsetYPix().
             y = y * deviceScale + mWebContents.getRenderCoordinates().getContentOffsetYPix();
+            // Kiwi: bottom toolbar offset (see getSelectionRectRelativeToContainingView).
+            if (ContextUtils.getAppSharedPreferences()
+                    .getBoolean("enable_bottom_toolbar", false)) {
+                y = y - (int) (60 * deviceScale);
+            }
             getMagnifierAnimator(/* createIfNull= */ true).handleDragStartedOrMoved(x, y);
         }
     }
