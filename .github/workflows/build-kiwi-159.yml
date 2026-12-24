@@ -1,0 +1,660 @@
+# Build Kiwi (overlay branch kiwi-159) di atas Chromium 159, MV3 saja.
+#
+# Jalur $0 pilihan Nimda: repo publik + runner standar GitHub (4 vCPU/16 GB),
+# build dipecah 2 hop karena compile penuh arm64 diperkirakan 5,5-7 jam,
+# melebihi batas 6 jam/job. Hop1 menjalankan ninja dengan timeout lalu
+# menyimpan checkpoint out/Release (tar.zstd, split <=1900 MB) sebagai
+# artifact; hop2 fetch ulang source yang sama, memulihkan checkpoint, dan
+# melanjutkan ninja sampai chrome_public_apk jadi.
+#
+# sccache: cache lokal di .sccache, disimpan/dipulihkan lewat actions/cache
+# (batas cache repo 10 GB, jadi SCCACHE_CACHE_SIZE=5G). Backend R2 TIDAK
+# dihubungkan di sini: belum ada kredensial/nama secret R2 yang disepakati,
+# dan workflow ini tidak mengarang nama secret. Bila nanti kredensial R2
+# tersedia, ganti SCCACHE_DIR lokal dengan SCCACHE_BUCKET/SCCACHE_ENDPOINT
+# dari secret resmi dan hapus langkah actions/cache.
+#
+# Tidak ada keystore/API key Kiwi di workflow ini. APK hasil ditandatangani
+# keystore dev bawaan Chromium (cukup untuk tes HP, bukan rilis Play Store).
+# Overlay .build/ (args produksi lama) sengaja TIDAK diterapkan ke tree.
+name: build-kiwi-159
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run = validasi saja (tanpa fetch/build); full = rantai 2 hop"
+        type: choice
+        options:
+          - dry-run
+          - full
+        default: dry-run
+        required: true
+      overlay_ref:
+        description: "Branch/tag/SHA overlay Kiwi-159"
+        type: string
+        default: kiwi-159
+        required: true
+      chromium_version:
+        description: "Tag Chromium yang di-fetch"
+        type: string
+        default: 159.0.8154.112
+        required: true
+      hop1_ninja_minutes:
+        description: "Batas menit ninja di hop1 sebelum checkpoint (60-270)"
+        type: number
+        default: 240
+        required: true
+
+permissions:
+  contents: read
+  actions: write # hanya untuk menghapus artifact checkpoint setelah APK jadi
+
+concurrency:
+  group: build-kiwi-159
+  cancel-in-progress: false
+
+env:
+  OVERLAY_REF: ${{ inputs.overlay_ref }}
+  CHROMIUM_VERSION: ${{ inputs.chromium_version }}
+  SCCACHE_DIR: ${{ github.workspace }}/.sccache
+  SCCACHE_CACHE_SIZE: 5G
+  SCCACHE_IDLE_TIMEOUT: "0"
+  DEPOT_TOOLS_UPDATE: "0"
+  # Epoch tetap untuk normalisasi mtime source (lihat langkah overlay).
+  SOURCE_EPOCH: "1577836800" # 2020-01-01T00:00:00Z
+
+jobs:
+  dry-run:
+    name: dry-run (validasi workflow + overlay)
+    if: inputs.mode == 'dry-run'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout main (file workflow ini)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validasi YAML workflow + rentang input
+        env:
+          HOP1_MINUTES: ${{ inputs.hop1_ninja_minutes }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import yaml
+          with open(".github/workflows/build-kiwi-159.yml") as f:
+              doc = yaml.safe_load(f)
+          jobs = doc["jobs"]
+          assert set(jobs) == {"dry-run", "hop1", "hop2"}, jobs.keys()
+          for name, job in jobs.items():
+              assert job["timeout-minutes"] <= 355, (name, job["timeout-minutes"])
+          print("YAML OK, jobs:", ", ".join(jobs))
+          PY
+          case "$HOP1_MINUTES" in
+            ''|*[!0-9]*) echo "::error::hop1_ninja_minutes harus bilangan bulat"; exit 1 ;;
+          esac
+          if [ "$HOP1_MINUTES" -lt 60 ] || [ "$HOP1_MINUTES" -gt 270 ]; then
+            echo "::error::hop1_ninja_minutes di luar rentang 60-270: $HOP1_MINUTES"
+            exit 1
+          fi
+          echo "hop1_ninja_minutes=$HOP1_MINUTES OK"
+
+      - name: Cek overlay ref ada
+        id: overlay-ref
+        run: |
+          set -euo pipefail
+          if git ls-remote "https://github.com/${{ github.repository }}.git" \
+               "refs/heads/$OVERLAY_REF" "refs/tags/$OVERLAY_REF" | grep -q .; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Overlay ref '$OVERLAY_REF' ditemukan."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Overlay ref '$OVERLAY_REF' belum ada (porting belum selesai?). Dry-run lanjut tanpa cek overlay."
+          fi
+
+      - name: Checkout overlay
+        if: steps.overlay-ref.outputs.exists == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.overlay_ref }}
+          path: overlay
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Periksa overlay (versi, jumlah file, pengecualian)
+        if: steps.overlay-ref.outputs.exists == 'true'
+        run: |
+          set -euo pipefail
+          if [ -f overlay/CHROMIUM_VERSION ]; then
+            overlay_version="$(awk -F= '/^CHROMIUM_MAJOR=/{a=$2} /^CHROMIUM_MINOR=/{b=$2} /^CHROMIUM_BUILD=/{c=$2} /^CHROMIUM_PATCH=/{d=$2} END{print a"."b"."c"."d}' overlay/CHROMIUM_VERSION)"
+            echo "CHROMIUM_VERSION overlay: $overlay_version (target: $CHROMIUM_VERSION)"
+            if [ "$overlay_version" != "$CHROMIUM_VERSION" ]; then
+              echo "::error::Versi overlay ($overlay_version) != chromium_version ($CHROMIUM_VERSION). Build full akan ditolak."
+              exit 1
+            fi
+          else
+            echo "::warning::overlay/CHROMIUM_VERSION tidak ada; cek versi dilewati."
+          fi
+          echo "File overlay (di luar .git): $(find overlay -type f -not -path 'overlay/.git/*' | wc -l)"
+          du -sh overlay
+          for d in .build .github; do
+            if [ -e "overlay/$d" ]; then
+              echo "overlay/$d ada -> TIDAK akan diterapkan ke tree Chromium (dikecualikan rsync)."
+            fi
+          done
+          if [ -f overlay/.kiwi-deletions.txt ]; then
+            echo "Manifest penghapusan: $(grep -cve '^\s*\(#\|$\)' overlay/.kiwi-deletions.txt) path"
+          else
+            echo "Tidak ada overlay/.kiwi-deletions.txt (file yang dihapus Kiwi dari upstream tidak terwakili rsync subset)."
+          fi
+
+      - name: Pasang sccache + pratinjau args.gn
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Verifikasi sccache + args.gn + disk
+        run: |
+          set -euo pipefail
+          sudo install -m 0755 "$SCCACHE_PATH" /usr/local/bin/sccache
+          sccache --version
+          mkdir -p .sccache
+          sccache --show-stats || true
+          sccache --stop-server || true
+          cat <<'EOF'
+          args.gn yang akan dipakai build full:
+            target_os = "android"
+            target_cpu = "arm64"
+            is_debug = false
+            is_official_build = false
+            symbol_level = 0
+            blink_symbol_level = 0
+            enable_extensions = true
+            proprietary_codecs = true
+            ffmpeg_branding = "Chrome"
+            cc_wrapper = "/usr/local/bin/sccache"
+            use_remoteexec = false
+            dcheck_always_on = false
+            treat_warnings_as_errors = false
+          EOF
+          df -h /
+          nproc; free -h
+          {
+            echo "## Dry-run build-kiwi-159"
+            echo ""
+            echo "- Mode: dry-run (tidak ada fetch Chromium, tidak ada compile)"
+            echo "- Overlay ref: \`$OVERLAY_REF\` (ada: ${{ steps.overlay-ref.outputs.exists }})"
+            echo "- Chromium target: \`$CHROMIUM_VERSION\`"
+            echo "- Hop1 ninja: ${{ inputs.hop1_ninja_minutes }} menit, lalu checkpoint; hop2 resume sampai APK"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  hop1:
+    name: hop1 (fetch + overlay + ninja terbatas + checkpoint)
+    if: inputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      has_checkpoint: ${{ steps.checkpoint.outputs.has_checkpoint }}
+      ninja_status: ${{ steps.ninja.outputs.status }}
+    steps:
+      - name: Bersih-bersih disk runner + swap
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell /usr/share/swift || true
+          docker image prune --all --force || true
+          sudo apt-get clean || true
+          # Swap 8 GB membantu puncak link libchrome.so di RAM 16 GB.
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile \
+              && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          fi
+          df -h /; free -h; nproc
+
+      - name: Checkout overlay Kiwi-159
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.overlay_ref }}
+          path: overlay
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Pasang sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Siapkan sccache lokal
+        run: |
+          set -euo pipefail
+          sudo install -m 0755 "$SCCACHE_PATH" /usr/local/bin/sccache
+          sccache --version
+          mkdir -p "$SCCACHE_DIR"
+
+      - name: Pulihkan cache sccache (actions/cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: .sccache
+          key: sccache-kiwi159-${{ inputs.chromium_version }}-arm64-${{ github.run_id }}-hop1
+          restore-keys: |
+            sccache-kiwi159-${{ inputs.chromium_version }}-arm64-
+
+      - name: Fetch Chromium --no-history (tag terpaku) + gclient sync
+        run: |
+          set -euo pipefail
+          # Setara `fetch --no-history android`, tapi langsung ke tag target:
+          # fetch biasa menyinkronkan HEAD dulu lalu harus sync ulang ke tag,
+          # membuang belasan menit dan disk di runner ephemeral.
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
+          export PATH="$PWD/depot_tools:$PATH"
+          mkdir -p chromium
+          cat > chromium/.gclient <<'EOF'
+          solutions = [
+            {
+              "name": "src",
+              "url": "https://chromium.googlesource.com/chromium/src.git",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {},
+            },
+          ]
+          target_os = ["android"]
+          EOF
+          cd chromium
+          gclient sync --no-history --nohooks --revision "src@$CHROMIUM_VERSION" -D
+          df -h /
+
+      - name: Install build deps + gclient runhooks
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/depot_tools:$PATH"
+          cd chromium/src
+          if [ -x build/install-build-deps-android.sh ]; then
+            build/install-build-deps-android.sh
+          else
+            build/install-build-deps.sh --no-prompt --no-syms --no-arm \
+              --no-chromeos-fonts --no-nacl
+          fi
+          cd ..
+          gclient runhooks
+          df -h /
+
+      - name: Terapkan overlay Kiwi-159 (rsync subset) + normalisasi mtime
+        run: |
+          set -euo pipefail
+          if [ -f overlay/CHROMIUM_VERSION ]; then
+            overlay_version="$(awk -F= '/^CHROMIUM_MAJOR=/{a=$2} /^CHROMIUM_MINOR=/{b=$2} /^CHROMIUM_BUILD=/{c=$2} /^CHROMIUM_PATCH=/{d=$2} END{print a"."b"."c"."d}' overlay/CHROMIUM_VERSION)"
+            echo "Overlay untuk Chromium $overlay_version, target $CHROMIUM_VERSION"
+            if [ "$overlay_version" != "$CHROMIUM_VERSION" ]; then
+              echo "::error::Versi overlay != chromium_version; berhenti sebelum compile sia-sia."
+              exit 1
+            fi
+          fi
+          # .build/ dikecualikan: berisi args produksi lama (keystore/API key).
+          rsync -a \
+            --exclude='.git/' --exclude='.github/' --exclude='.build/' \
+            --exclude='.kiwi-deletions.txt' --exclude='CHROMIUM_VERSION' \
+            --exclude='KIWI_VERSION' --exclude='.gitignore' \
+            --exclude='README.md' --exclude='LICENSE' \
+            overlay/ chromium/src/
+          # Penghapusan file upstream oleh Kiwi tidak terwakili rsync subset;
+          # branch overlay boleh menyediakannya sebagai manifest opsional ini.
+          if [ -f overlay/.kiwi-deletions.txt ]; then
+            while IFS= read -r p; do
+              case "$p" in ''|'#'*) continue ;; esac
+              case "$p" in /*|*..*) echo "::error::Path penghapusan tidak aman: $p"; exit 1 ;; esac
+              rm -f "chromium/src/$p"
+            done < overlay/.kiwi-deletions.txt
+          fi
+          # Samakan mtime seluruh source ke epoch tetap di kedua hop, supaya
+          # ninja di hop2 tidak menganggap semua input lebih baru dari objek
+          # checkpoint (checkout segar selalu ber-mtime "sekarang").
+          find chromium/src -not -path '*/.git/*' -print0 \
+            | xargs -0 -P 4 touch -h -d "@$SOURCE_EPOCH" --
+          echo "Overlay diterapkan: $(git -C overlay rev-parse HEAD)"
+          df -h /
+
+      - name: Tulis args.gn ramping + gn gen
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/depot_tools:$PATH"
+          mkdir -p chromium/src/out/Release
+          cat > chromium/src/out/Release/args.gn <<'EOF'
+          target_os = "android"
+          target_cpu = "arm64"
+          is_debug = false
+          is_official_build = false
+          symbol_level = 0
+          blink_symbol_level = 0
+          enable_extensions = true
+          proprietary_codecs = true
+          ffmpeg_branding = "Chrome"
+          cc_wrapper = "/usr/local/bin/sccache"
+          use_remoteexec = false
+          dcheck_always_on = false
+          treat_warnings_as_errors = false
+          EOF
+          cd chromium/src
+          gn gen out/Release
+          gn args out/Release --list --short | head -40 || true
+
+      - name: Ninja hop1 (timeout, lalu checkpoint)
+        id: ninja
+        env:
+          HOP1_MINUTES: ${{ inputs.hop1_ninja_minutes }}
+        run: |
+          set -uo pipefail
+          export PATH="$PWD/depot_tools:$PATH"
+          case "$HOP1_MINUTES" in
+            ''|*[!0-9]*) echo "::error::hop1_ninja_minutes bukan bilangan bulat"; exit 1 ;;
+          esac
+          if [ "$HOP1_MINUTES" -lt 60 ] || [ "$HOP1_MINUTES" -gt 270 ]; then
+            echo "::error::hop1_ninja_minutes di luar rentang 60-270"; exit 1
+          fi
+          NINJA="$PWD/chromium/src/third_party/ninja/ninja"
+          [ -x "$NINJA" ] || NINJA="$(command -v ninja)"
+          echo "ninja: $NINJA, batas ${HOP1_MINUTES} menit, -j4 (RAM 16 GB)"
+          set +e
+          timeout --signal=TERM --kill-after=120s "${HOP1_MINUTES}m" \
+            "$NINJA" -C chromium/src/out/Release -j 4 chrome_public_apk
+          rc=$?
+          set -e
+          sccache --show-stats || true
+          df -h /; du -sh chromium/src/out/Release "$SCCACHE_DIR" || true
+          if [ "$rc" -eq 0 ]; then
+            echo "status=complete" >> "$GITHUB_OUTPUT"
+            echo "Ninja selesai di hop1; hop2 tinggal memverifikasi + unggah APK."
+          elif [ "$rc" -eq 124 ]; then
+            echo "status=timeout-checkpoint" >> "$GITHUB_OUTPUT"
+            echo "Ninja mencapai batas hop1; checkpoint disimpan untuk hop2."
+          else
+            echo "status=failed-$rc" >> "$GITHUB_OUTPUT"
+            echo "::error::Ninja gagal rc=$rc (checkpoint tetap disimpan untuk inspeksi, hop2 tidak jalan)."
+            exit "$rc"
+          fi
+
+      - name: Simpan cache sccache (actions/cache)
+        if: always()
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+          du -sh "$SCCACHE_DIR" || true
+
+      - name: Cache sccache ke actions/cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .sccache
+          key: sccache-kiwi159-${{ inputs.chromium_version }}-arm64-${{ github.run_id }}-hop1
+
+      - name: Kemas checkpoint out/Release (tar.zstd split)
+        id: checkpoint
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f chromium/src/out/Release/build.ninja ]; then
+            echo "::warning::Tidak ada out/Release/build.ninja; checkpoint dilewati."
+            echo "has_checkpoint=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p checkpoint
+          {
+            echo "chromium_version=$CHROMIUM_VERSION"
+            echo "overlay_ref=$OVERLAY_REF"
+            echo "overlay_sha=$(git -C overlay rev-parse HEAD 2>/dev/null || echo unknown)"
+            echo "ninja_status=${{ steps.ninja.outputs.status }}"
+            echo "created_utc=$(date -u +%FT%TZ)"
+          } > checkpoint/MANIFEST.txt
+          tar --sort=name -I 'zstd -T0 -3' -cf - -C chromium/src out/Release \
+            | split -b 1900M -d -a 2 - checkpoint/part-
+          (cd checkpoint && sha256sum part-* > SHA256SUMS)
+          ls -lh checkpoint/
+          echo "has_checkpoint=true" >> "$GITHUB_OUTPUT"
+          df -h /
+
+      - name: Unggah artifact checkpoint
+        if: always() && steps.checkpoint.outputs.has_checkpoint == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiwi159-checkpoint
+          path: checkpoint/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  hop2:
+    name: hop2 (resume checkpoint + ninja sampai APK)
+    if: inputs.mode == 'full'
+    needs: hop1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Bersih-bersih disk runner + swap
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell /usr/share/swift || true
+          docker image prune --all --force || true
+          sudo apt-get clean || true
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile \
+              && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          fi
+          df -h /; free -h; nproc
+
+      - name: Checkout overlay Kiwi-159
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.overlay_ref }}
+          path: overlay
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Pasang sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Siapkan sccache lokal
+        run: |
+          set -euo pipefail
+          sudo install -m 0755 "$SCCACHE_PATH" /usr/local/bin/sccache
+          sccache --version
+          mkdir -p "$SCCACHE_DIR"
+
+      - name: Pulihkan cache sccache (actions/cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: .sccache
+          key: sccache-kiwi159-${{ inputs.chromium_version }}-arm64-${{ github.run_id }}-hop2
+          restore-keys: |
+            sccache-kiwi159-${{ inputs.chromium_version }}-arm64-
+
+      - name: Fetch Chromium --no-history (tag terpaku) + gclient sync
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
+          export PATH="$PWD/depot_tools:$PATH"
+          mkdir -p chromium
+          cat > chromium/.gclient <<'EOF'
+          solutions = [
+            {
+              "name": "src",
+              "url": "https://chromium.googlesource.com/chromium/src.git",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {},
+            },
+          ]
+          target_os = ["android"]
+          EOF
+          cd chromium
+          gclient sync --no-history --nohooks --revision "src@$CHROMIUM_VERSION" -D
+          df -h /
+
+      - name: Install build deps + gclient runhooks
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/depot_tools:$PATH"
+          cd chromium/src
+          if [ -x build/install-build-deps-android.sh ]; then
+            build/install-build-deps-android.sh
+          else
+            build/install-build-deps.sh --no-prompt --no-syms --no-arm \
+              --no-chromeos-fonts --no-nacl
+          fi
+          cd ..
+          gclient runhooks
+          df -h /
+
+      - name: Terapkan overlay Kiwi-159 (rsync subset) + normalisasi mtime
+        run: |
+          set -euo pipefail
+          if [ -f overlay/CHROMIUM_VERSION ]; then
+            overlay_version="$(awk -F= '/^CHROMIUM_MAJOR=/{a=$2} /^CHROMIUM_MINOR=/{b=$2} /^CHROMIUM_BUILD=/{c=$2} /^CHROMIUM_PATCH=/{d=$2} END{print a"."b"."c"."d}' overlay/CHROMIUM_VERSION)"
+            echo "Overlay untuk Chromium $overlay_version, target $CHROMIUM_VERSION"
+            if [ "$overlay_version" != "$CHROMIUM_VERSION" ]; then
+              echo "::error::Versi overlay != chromium_version; berhenti."
+              exit 1
+            fi
+          fi
+          rsync -a \
+            --exclude='.git/' --exclude='.github/' --exclude='.build/' \
+            --exclude='.kiwi-deletions.txt' --exclude='CHROMIUM_VERSION' \
+            --exclude='KIWI_VERSION' --exclude='.gitignore' \
+            --exclude='README.md' --exclude='LICENSE' \
+            overlay/ chromium/src/
+          if [ -f overlay/.kiwi-deletions.txt ]; then
+            while IFS= read -r p; do
+              case "$p" in ''|'#'*) continue ;; esac
+              case "$p" in /*|*..*) echo "::error::Path penghapusan tidak aman: $p"; exit 1 ;; esac
+              rm -f "chromium/src/$p"
+            done < overlay/.kiwi-deletions.txt
+          fi
+          find chromium/src -not -path '*/.git/*' -print0 \
+            | xargs -0 -P 4 touch -h -d "@$SOURCE_EPOCH" --
+          echo "Overlay diterapkan: $(git -C overlay rev-parse HEAD)"
+          df -h /
+
+      - name: Unduh artifact checkpoint hop1
+        uses: actions/download-artifact@v4
+        with:
+          name: kiwi159-checkpoint
+          path: checkpoint
+
+      - name: Pulihkan out/Release dari checkpoint
+        run: |
+          set -euo pipefail
+          cat checkpoint/MANIFEST.txt || true
+          (cd checkpoint && sha256sum -c SHA256SUMS)
+          cat checkpoint/part-* | tar -I 'zstd -d -T0' -xf - -C chromium/src
+          rm -rf checkpoint
+          test -f chromium/src/out/Release/build.ninja
+          test -f chromium/src/out/Release/args.gn
+          cat chromium/src/out/Release/args.gn
+          du -sh chromium/src/out/Release
+          df -h /
+
+      - name: Ninja hop2 sampai chrome_public_apk
+        run: |
+          set -uo pipefail
+          export PATH="$PWD/depot_tools:$PATH"
+          NINJA="$PWD/chromium/src/third_party/ninja/ninja"
+          [ -x "$NINJA" ] || NINJA="$(command -v ninja)"
+          # Batas internal 300 menit: menyisakan waktu unggah APK + simpan
+          # cache di dalam batas job 355 menit. Bila tembus, job gagal dan
+          # run berikutnya mengandalkan sccache hangat (belum ada hop3).
+          set +e
+          timeout --signal=TERM --kill-after=120s 300m \
+            "$NINJA" -C chromium/src/out/Release -j 4 chrome_public_apk
+          rc=$?
+          set -e
+          sccache --show-stats || true
+          df -h /; du -sh chromium/src/out/Release "$SCCACHE_DIR" || true
+          if [ "$rc" -eq 124 ]; then
+            echo "::error::Ninja hop2 tembus 300 menit; build belum selesai dalam 2 hop. Naikkan hop1_ninja_minutes atau periksa sccache hit-rate sebelum run ulang."
+            exit 124
+          fi
+          exit "$rc"
+
+      - name: Kumpulkan APK + laporkan ukuran
+        id: apk
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          apk=""
+          for cand in chromium/src/out/Release/apks/ChromePublic.apk \
+                      chromium/src/out/Release/apks/ChromePublic64.apk; do
+            if [ -f "$cand" ]; then apk="$cand"; break; fi
+          done
+          if [ -z "$apk" ]; then
+            apk="$(find chromium/src/out/Release/apks -maxdepth 1 -name '*.apk' -printf '%s %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+          fi
+          if [ -z "$apk" ] || [ ! -f "$apk" ]; then
+            echo "::error::APK tidak ditemukan di out/Release/apks"
+            find chromium/src/out/Release -maxdepth 2 -name '*.apk' || true
+            exit 1
+          fi
+          out="dist/kiwi-159-${CHROMIUM_VERSION}-arm64.apk"
+          cp "$apk" "$out"
+          size_bytes="$(stat -c%s "$out")"
+          size_mib="$(awk -v b="$size_bytes" 'BEGIN{printf "%.1f", b/1048576}')"
+          sha256="$(sha256sum "$out" | cut -d' ' -f1)"
+          echo "APK: $out"
+          echo "Ukuran: $size_bytes byte ($size_mib MiB)"
+          echo "SHA256: $sha256"
+          if [ "$size_bytes" -lt 10000000 ]; then
+            echo "::error::APK mencurigakan kecil (<10 MB); tidak diunggah sebagai hasil."
+            exit 1
+          fi
+          {
+            echo "## Kiwi 159 APK"
+            echo ""
+            echo "- File: \`$(basename "$out")\` (dari \`$apk\`)"
+            echo "- Ukuran: **$size_bytes byte ($size_mib MiB)**"
+            echo "- SHA256: \`$sha256\`"
+            echo "- Chromium: \`$CHROMIUM_VERSION\`, overlay: \`$OVERLAY_REF\` @ $(git -C overlay rev-parse HEAD)"
+            echo "- Signing: keystore dev Chromium (tes HP), bukan keystore rilis Kiwi"
+            echo "- Artifact \`kiwi-159-apk\` disimpan 7 hari"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Unggah artifact APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiwi-159-apk
+          path: dist/*.apk
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Simpan cache sccache (actions/cache)
+        if: always()
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+          du -sh "$SCCACHE_DIR" || true
+
+      - name: Cache sccache ke actions/cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .sccache
+          key: sccache-kiwi159-${{ inputs.chromium_version }}-arm64-${{ github.run_id }}-hop2
+
+      - name: Hapus artifact checkpoint (hemat storage)
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          id="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[] | select(.name=="kiwi159-checkpoint") | .id' | head -1)"
+          if [ -n "$id" ]; then
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+            echo "Artifact checkpoint $id dihapus."
+          fi
