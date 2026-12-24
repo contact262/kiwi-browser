@@ -7,6 +7,7 @@
 #include <jni.h>
 
 #include "base/android/jni_android.h"
+#include "base/android/jni_string.h"
 #include "base/process/process_metrics.h"
 #include "base/sys_utils_jni/SysUtils_jni.h"
 #include "base/system/sys_info.h"
@@ -14,6 +15,22 @@
 
 namespace base {
 namespace android {
+
+// Kiwi additions (see sys_utils.h).
+long SysUtils::FirstInstallDateFromJni() {
+  JNIEnv* env = AttachCurrentThread();
+  return static_cast<long>(Java_SysUtils_firstInstallDate(env));
+}
+
+std::string SysUtils::ReferrerStringFromJni() {
+  JNIEnv* env = AttachCurrentThread();
+  return ConvertJavaStringToUTF8(env, Java_SysUtils_referrerString(env));
+}
+
+std::string SysUtils::NightModeSettingsFromJni() {
+  JNIEnv* env = AttachCurrentThread();
+  return ConvertJavaStringToUTF8(env, Java_SysUtils_nightModeSettings(env));
+}
 
 static bool JNI_SysUtils_HasLargeProcessCountSupport(JNIEnv* env) {
   return SysInfo::HasLargeProcessCountSupport();

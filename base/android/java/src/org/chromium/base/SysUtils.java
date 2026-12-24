@@ -6,7 +6,9 @@ package org.chromium.base;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.PackageManager.NameNotFoundException;
 import android.os.StrictMode;
 
 import org.jni_zero.CalledByNative;
@@ -112,6 +114,34 @@ public class SysUtils {
             StrictMode.setThreadPolicy(oldPolicy);
         }
         return 0;
+    }
+
+    // Kiwi: first install time (seconds since epoch), used by native code.
+    @CalledByNative
+    public static long firstInstallDate() {
+        Context context = ContextUtils.getApplicationContext();
+        PackageInfo packageInfo;
+        try {
+            packageInfo =
+                    context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+        } catch (NameNotFoundException e) {
+            packageInfo = null;
+        }
+        return packageInfo == null ? 0 : (packageInfo.firstInstallTime / 1000);
+    }
+
+    // Kiwi: install referrer string stored in shared preferences.
+    @CalledByNative
+    public static String referrerString() {
+        String value = ContextUtils.getAppSharedPreferences().getString("install_referrer", "");
+        return value == null ? "" : value;
+    }
+
+    // Kiwi: night mode settings stored in shared preferences.
+    @CalledByNative
+    public static String nightModeSettings() {
+        String value = ContextUtils.getAppSharedPreferences().getString("night_mode_settings", "");
+        return value == null ? "" : value;
     }
 
     /** Returns whether or not this device should be considered a low end device. */
