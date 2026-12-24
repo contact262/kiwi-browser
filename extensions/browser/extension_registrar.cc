@@ -17,6 +17,8 @@
 #include "base/stl_util.h"
 #include "base/version_info/version_info.h"
 #include "build/chromeos_buildflags.h"
+#include "chrome/browser/profiles/profile.h"  // Kiwi
+#include "content/public/browser/web_contents.h"  // Kiwi
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/devtools_agent_host.h"
@@ -47,6 +49,18 @@
 #include "third_party/blink/public/common/service_worker/service_worker_status_code.h"
 
 using content::DevToolsAgentHost;
+
+// Kiwi: defined in chrome/ (app menu bridge); refreshes the running
+// extensions list shown in the Android app menu. Forward-declared here
+// to avoid an extensions/ -> chrome/ header dependency cycle beyond
+// profile.h/web_contents.h.
+class Profile;
+namespace content {
+class WebContents;
+}  // namespace content
+std::string AppMenuBridge_GetRunningExtensionsInternal(
+    Profile* profile,
+    content::WebContents* web_contents);
 using extensions::mojom::ManifestLocation;
 
 namespace extensions {
@@ -1048,6 +1062,9 @@ void ExtensionRegistrar::TerminateExtension(const ExtensionId& extension_id) {
   registry_->AddTerminated(extension);
   registry_->RemoveEnabled(extension_id);
   DeactivateExtension(extension.get(), UnloadedExtensionReason::TERMINATE);
+  // Kiwi: immediately reload terminated extensions so they keep running
+  // (Android has no extension process management UI to revive them).
+  ReloadExtensionWithQuietFailure(extension_id);
 }
 
 void ExtensionRegistrar::UntrackTerminatedExtension(
@@ -1141,6 +1158,10 @@ void ExtensionRegistrar::ActivateExtension(const Extension* extension,
   if (extension_enabled) {
     registry_->TriggerOnReady(extension);
   }
+
+  // Kiwi: refresh the app-menu running-extensions list.
+  AppMenuBridge_GetRunningExtensionsInternal(
+      Profile::FromBrowserContext(browser_context_), nullptr);
 }
 
 void ExtensionRegistrar::DeactivateExtension(const Extension* extension,

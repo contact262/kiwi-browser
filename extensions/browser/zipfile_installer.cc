@@ -32,6 +32,10 @@ namespace extensions {
 
 namespace {
 
+// Kiwi: subdirectory inside the zip that contains manifest.json
+// (set by IsManifestFile), for zips wrapping the extension in a folder.
+base::FilePath additional_path;
+
 constexpr char kExtensionHandlerUnpackedDirCreationError[] =
     "Failed to create root unpacked directory * for "
     "zip file: *. Encountered error: *.";
@@ -150,6 +154,7 @@ void ZipFileInstaller::Unzip(ZipResultVariant unzip_dir_or_error) {
   }
 
   base::FilePath unzip_dir = std::get<base::FilePath>(unzip_dir_or_error);
+  additional_path = base::FilePath();  // Kiwi: reset nested-manifest dir.
   unzip::Unzip(
       unzip::LaunchUnzipper(), zip_file_, unzip_dir,
       unzip::mojom::UnzipOptions::New(),
@@ -166,7 +171,8 @@ void ZipFileInstaller::ManifestUnzipped(const base::FilePath& unzip_dir,
 
   io_task_runner_->PostTaskAndReplyWithResult(
       FROM_HERE,
-      base::BindOnce(&ReadFileContent, unzip_dir.Append(kManifestFilename)),
+      base::BindOnce(&ReadFileContent,
+                     unzip_dir.Append(additional_path).Append(kManifestFilename)),
       base::BindOnce(&ZipFileInstaller::ManifestRead, this, unzip_dir));
 }
 
@@ -213,7 +219,9 @@ void ZipFileInstaller::UnzipDone(const base::FilePath& unzip_dir,
     return;
   }
 
-  std::move(done_callback_).Run(zip_file_, unzip_dir, std::string());
+  // Kiwi: report the nested extension directory if the manifest was in one.
+  std::move(done_callback_)
+      .Run(zip_file_, unzip_dir.Append(additional_path), std::string());
 }
 
 void ZipFileInstaller::ReportFailure(const std::string& error) {
@@ -241,6 +249,12 @@ bool ZipFileInstaller::ShouldExtractFile(bool is_theme,
 // static
 bool ZipFileInstaller::IsManifestFile(const base::FilePath& file_path) {
   CHECK(!file_path.IsAbsolute());
+  // Kiwi: accept manifest.json in a subdirectory of the zip.
+  if (base::FilePath::CompareEqualIgnoreCase(file_path.BaseName().value(),
+                                             kManifestFilename)) {
+    additional_path = file_path.DirName();
+    return true;
+  }
   return base::FilePath::CompareEqualIgnoreCase(file_path.value(),
                                                 kManifestFilename);
 }

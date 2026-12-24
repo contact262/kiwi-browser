@@ -43,7 +43,9 @@ constexpr char kDefaultSandboxedPageContentSecurityPolicy[] =
     "script-src 'self' 'unsafe-inline' 'unsafe-eval'; child-src 'self';";
 
 // The default CSP to be used if no CSP provided.
-constexpr char kDefaultMV3CSP[] = "script-src 'self';";
+// Kiwi: allow WebAssembly by default (105 patch added wasm-eval to the
+// MV2 default CSP; MV2 is dropped, so this is the MV3 equivalent).
+constexpr char kDefaultMV3CSP[] = "script-src 'self' 'wasm-unsafe-eval';";
 
 // The minimum CSP to be used in order to prevent remote scripts.
 constexpr char kMinimumMV3CSP[] =
