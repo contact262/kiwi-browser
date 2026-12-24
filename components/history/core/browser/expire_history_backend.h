@@ -12,10 +12,12 @@
 #include <vector>
 
 #include "base/containers/queue.h"
+#include "base/containers/span.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
+#include "components/favicon_base/favicon_types.h"
 #include "components/history/core/browser/history_types.h"
 
 class GURL;
@@ -40,8 +42,10 @@ class ExpiringVisitsReader {
   virtual ~ExpiringVisitsReader() = default;
   // Populates `visits` from `db`, using provided `end_time` and `max_visits`
   // cap.
-  virtual bool Read(base::Time end_time, HistoryDatabase* db,
-                    VisitVector* visits, int max_visits) const = 0;
+  virtual bool Read(base::Time end_time,
+                    HistoryDatabase* db,
+                    VisitVector* visits,
+                    int max_visits) const = 0;
 };
 
 typedef std::vector<raw_ptr<const ExpiringVisitsReader, VectorExperimental>>
@@ -84,7 +88,7 @@ class ExpireHistoryBackend {
   void DeleteURL(const GURL& url, base::Time end_time);
 
   // Deletes everything associated with each URL in the list until `end_time`.
-  void DeleteURLs(const std::vector<GURL>& url, base::Time end_time);
+  void DeleteURLs(base::span<const GURL> urls, base::Time end_time);
 
   // Removes all visits to restrict_urls (or all URLs if empty) and
   // restrict_app_id (or all entries if absent) in the given
@@ -98,7 +102,7 @@ class ExpireHistoryBackend {
   // Removes all visits to all URLs with the given times, updating the
   // URLs accordingly.  `times` must be in reverse chronological order
   // and not contain any duplicates.
-  void ExpireHistoryForTimes(const std::vector<base::Time>& times);
+  void ExpireHistoryForTimes(base::span<const base::Time> times);
 
   // Removes the given list of visits, updating the URLs accordingly (similar to
   // ExpireHistoryBetween(), but affecting a specific set of visits).
@@ -211,7 +215,7 @@ class ExpireHistoryBackend {
   //
   // The visits in the given vector should have already been deleted from the
   // database, and the list of affected URLs already be filled into
-  // `depenencies->affected_urls`.
+  // `dependencies->affected_urls`.
   //
   // Starred URLs will not be deleted. The information in the dependencies that
   // DeleteOneURL fills in will be updated, and this function will also delete
@@ -260,8 +264,8 @@ class ExpireHistoryBackend {
   // history to expire with the current time threshold (it does not indicate
   // success or failure).
   bool ExpireSomeOldHistory(base::Time end_time,
-                             const ExpiringVisitsReader* reader,
-                             int max_visits);
+                            const ExpiringVisitsReader* reader,
+                            int max_visits);
 
   // Expire segment data older than `end_time`.
   void ExpireOldSegmentData(base::Time end_time);

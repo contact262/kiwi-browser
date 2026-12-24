@@ -4,20 +4,21 @@
 
 #include "content/browser/back_forward_cache_browsertest.h"
 
+#include <algorithm>
 #include <climits>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
 
+#include "base/byte_size.h"
 #include "base/command_line.h"
-#include "base/containers/contains.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/metrics_hashes.h"
 #include "base/run_loop.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/system/sys_info.h"
-#include "base/task/common/task_annotator.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -27,19 +28,20 @@
 #include "base/trace_event/trace_log.h"
 #include "build/build_config.h"
 #include "build/chromecast_buildflags.h"
-#include "build/chromeos_buildflags.h"
 #include "components/ukm/test_ukm_recorder.h"
+#include "content/browser/back_forward_cache/back_forward_cache_can_store_document_result.h"
+#include "content/browser/back_forward_cache/back_forward_cache_disable.h"
+#include "content/browser/back_forward_cache/back_forward_cache_impl.h"
 #include "content/browser/bad_message.h"
-#include "content/browser/renderer_host/back_forward_cache_can_store_document_result.h"
-#include "content/browser/renderer_host/back_forward_cache_disable.h"
-#include "content/browser/renderer_host/back_forward_cache_impl.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
+#include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/renderer_host/should_swap_browsing_instance.h"
 #include "content/browser/web_contents/web_contents_impl.h"
 #include "content/common/content_navigation_policy.h"
 #include "content/common/features.h"
 #include "content/public/browser/back_forward_cache.h"
+#include "content/public/browser/disallow_activation_reason.h"
 #include "content/public/browser/document_service.h"
 #include "content/public/browser/global_routing_id.h"
 #include "content/public/browser/web_contents.h"
@@ -51,7 +53,6 @@
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/commit_message_delayer.h"
 #include "content/public/test/content_browser_test_utils.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/navigation_handle_observer.h"
 #include "content/public/test/test_navigation_observer.h"
 #include "content/public/test/test_navigation_throttle.h"
@@ -71,8 +72,11 @@
 #include "net/dns/mock_host_resolver.h"
 #include "net/test/embedded_test_server/controllable_http_response.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
+#include "net/test/embedded_test_server/expectation_handler.h"
+#include "net/test/embedded_test_server/install_default_websocket_handlers.h"
 #include "services/metrics/public/cpp/ukm_recorder.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
+#include "services/network/public/cpp/features.h"
 #include "services/service_manager/public/cpp/interface_provider.h"
 #include "third_party/blink/public/common/device_memory/approximated_device_memory.h"
 #include "third_party/blink/public/common/features.h"
@@ -102,39 +106,6 @@ namespace content {
 using NotRestoredReasons =
     BackForwardCacheCanStoreDocumentResult::NotRestoredReasons;
 using NotRestoredReason = BackForwardCacheMetrics::NotRestoredReason;
-
-namespace {
-
-class DOMContentLoadedObserver : public WebContentsObserver {
- public:
-  explicit DOMContentLoadedObserver(RenderFrameHostImpl* render_frame_host)
-      : WebContentsObserver(
-            WebContents::FromRenderFrameHost(render_frame_host)),
-        render_frame_host_(render_frame_host) {}
-
-  void DOMContentLoaded(RenderFrameHost* render_frame_host) override {
-    if (render_frame_host_ == render_frame_host)
-      run_loop_.Quit();
-  }
-
-  [[nodiscard]] bool Wait() {
-    if (render_frame_host_->IsDOMContentLoaded())
-      run_loop_.Quit();
-    run_loop_.Run();
-    return render_frame_host_->IsDOMContentLoaded();
-  }
-
- private:
-  raw_ptr<RenderFrameHostImpl> render_frame_host_;
-  base::RunLoop run_loop_;
-};
-
-}  // namespace
-
-bool WaitForDOMContentLoaded(RenderFrameHostImpl* rfh) {
-  DOMContentLoadedObserver observer(rfh);
-  return observer.Wait();
-}
 
 EvalJsResult GetLocalStorage(RenderFrameHostImpl* rfh, std::string key) {
   return EvalJs(rfh, JsReplace("localStorage.getItem($1)", key));
@@ -184,10 +155,10 @@ BackForwardCacheBrowserTest::~BackForwardCacheBrowserTest() {
     // As above but `LocalMainFrameHost::DidFirstVisuallyNonEmptyPaint()`.
     std::erase_if(samples, [](base::Bucket bucket) {
       return bucket.min ==
-                 static_cast<base::HistogramBase::Sample>(base::HashMetricName(
+                 static_cast<base::HistogramBase::Sample32>(base::HashMetricName(
                      blink::mojom::LocalFrameHost::Name_)) ||
              bucket.min ==
-                 static_cast<base::HistogramBase::Sample>(base::HashMetricName(
+                 static_cast<base::HistogramBase::Sample32>(base::HashMetricName(
                      blink::mojom::LocalMainFrameHost::Name_));
     });
 
@@ -213,9 +184,6 @@ void BackForwardCacheBrowserTest::SetUpCommandLine(
   DisableFeature(features::kBackForwardCacheEntryTimeout);
   EnableFeatureAndSetParams(features::kBackForwardCache,
                             "message_handling_when_cached", "log");
-  EnableFeatureAndSetParams(
-      blink::features::kLogUnexpectedIPCPostedToBackForwardCachedDocuments,
-      "delay_before_tracking_ms", "0");
   // Allow unlimited network during tests. Override this if you want to test the
   // network limiting.
   EnableFeatureAndSetParams(blink::features::kLoadingTasksUnfreezable,
@@ -236,14 +204,8 @@ void BackForwardCacheBrowserTest::SetUpCommandLine(
 #endif
     // Allow BackForwardCache for all devices regardless of their memory.
     DisableFeature(features::kBackForwardCacheMemoryControls);
-    // Disables BackForwardCache cache size overwritten by
-    // `content::kBackForwardCacheSize`, as many browser tests here assume
-    // specific or smaller cache size (e.g. 1) rather than 6.
-    DisableFeature(kBackForwardCacheSize);
-
-    // WebSQL is disabled by default as of M119 (crbug/695592). Enable feature
-    // in tests during deprecation trial and enterprise policy support.
-    EnableFeatureAndSetParams(blink::features::kWebSQLAccess, "", "");
+    // Many browser tests assume a cache size of 1.
+    EnableCacheSize(1, std::nullopt);
 
     SetupFeaturesAndParameters();
 
@@ -253,6 +215,7 @@ void BackForwardCacheBrowserTest::SetUpCommandLine(
     // Unfortunately needed for one test on slow bots, TextInputStateUpdated,
     // where deferred commits delays input too much.
     command_line->AppendSwitch(blink::switches::kAllowPreCommitInput);
+    ContentBrowserTest::SetUpCommandLine(command_line);
 }
 
 void BackForwardCacheBrowserTest::SetUpInProcessBrowserTestFixture() {
@@ -281,14 +244,45 @@ void BackForwardCacheBrowserTest::EnableFeatureAndSetParams(
     const base::Feature& feature,
     std::string param_name,
     std::string param_value) {
+  const auto& it = features_with_params_.find(feature);
+  if (it != features_with_params_.end()) {
+    // If the feature-param has been set already, do not update it.
+    if (it->second.contains(param_name)) {
+      return;
+    }
+  }
   features_with_params_[feature][param_name] = param_value;
 }
 
 void BackForwardCacheBrowserTest::DisableFeature(const base::Feature& feature) {
+  if (features_with_params_.contains(feature)) {
+    // If the feature has been explicitly enabled, ignore any subsequent
+    // disables.
+    return;
+  }
   disabled_features_.push_back(feature);
 }
 
+void BackForwardCacheBrowserTest::EnableCacheSize(
+    std::optional<int> cache_size,
+    std::optional<int> foreground_cache_size) {
+  if (cache_size) {
+    EnableFeatureAndSetParams(content::kBackForwardCacheSize,
+                              kBackForwardCacheSizeCacheSize.name,
+                              base::NumberToString(cache_size.value()));
+  }
+  if (foreground_cache_size) {
+    EnableFeatureAndSetParams(
+        content::kBackForwardCacheSize,
+        kBackForwardCacheSizeForegroundCacheSize.name,
+        base::NumberToString(foreground_cache_size.value()));
+  }
+}
+
 void BackForwardCacheBrowserTest::SetUpOnMainThread() {
+  // Set up WebSocket handlers, as a number of tests use them.
+  net::test_server::InstallDefaultWebSocketHandlers(embedded_test_server());
+
   mock_cert_verifier_.mock_cert_verifier()->set_default_result(net::OK);
   host_resolver()->AddRule("*", "127.0.0.1");
   // TestAutoSetUkmRecorder's constructor requires a sequenced context.
@@ -317,13 +311,6 @@ BackForwardCacheBrowserTest::render_frame_host_manager() {
 
 std::string BackForwardCacheBrowserTest::DepictFrameTree(FrameTreeNode* node) {
   return visualizer_.DepictFrameTree(node);
-}
-
-bool BackForwardCacheBrowserTest::HistogramContainsIntValue(
-    base::HistogramBase::Sample sample,
-    std::vector<base::Bucket> histogram_values) {
-  return base::Contains(histogram_values, static_cast<int>(sample),
-                        &base::Bucket::min);
 }
 
 void BackForwardCacheBrowserTest::EvictByJavaScript(RenderFrameHostImpl* rfh) {
@@ -411,20 +398,20 @@ RenderFrameHostImpl* BackForwardCacheBrowserTest::NavigateToPageWithImage(
 
 void BackForwardCacheBrowserTest::AcquireKeyboardLock(
     RenderFrameHostImpl* rfh) {
-  EXPECT_TRUE(ExecJs(rfh, R"(
+  EXPECT_EQ(42, EvalJs(rfh, R"(
         new Promise(resolve => {
           navigator.keyboard.lock();
-          resolve();
+          resolve(42);
         });
       )"));
 }
 
 void BackForwardCacheBrowserTest::ReleaseKeyboardLock(
     RenderFrameHostImpl* rfh) {
-  EXPECT_TRUE(ExecJs(rfh, R"(
+  EXPECT_EQ(42, EvalJs(rfh, R"(
         new Promise(resolve => {
           navigator.keyboard.unlock();
-          resolve();
+          resolve(42);
         });
       )"));
 }
@@ -807,8 +794,7 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest, ResponseHeaders) {
 
 void HighCacheSizeBackForwardCacheBrowserTest::SetUpCommandLine(
     base::CommandLine* command_line) {
-  EnableFeatureAndSetParams(features::kBackForwardCache, "cache_size",
-                            base::NumberToString(kBackForwardCacheSize));
+  EnableCacheSize(kBackForwardCacheSize, std::nullopt);
   BackForwardCacheBrowserTest::SetUpCommandLine(command_line);
 }
 
@@ -894,8 +880,9 @@ IN_PROC_BROWSER_TEST_F(HighCacheSizeBackForwardCacheBrowserTest,
   FrameTreeNode* root = web_contents()->GetPrimaryFrameTree().root();
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindLambdaForTesting([&]() {
-        root->navigator().BeforeUnloadCompleted(root, true /* proceed */,
-                                                base::TimeTicks::Now());
+        root->navigator().BeforeUnloadCompleted(
+            root, /*proceed=*/true, base::TimeTicks::Now(),
+            /*for_legacy=*/false, /*showed_dialog=*/false);
       }));
 
   // 7) Evict entry B. This will post a task (task #3) to restart the navigation
@@ -1115,9 +1102,10 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
   delete_rfh_a2.WaitUntilDeleted();
 }
 
-// Sub-frame doesn't transition from LifecycleStateImpl::kInBackForwardCache to
-// LifecycleStateImpl::kRunningUnloadHandlers even when the sub-frame having
-// unload handlers is being evicted from BackForwardCache.
+// Sub-frame doesn't transition from
+// RenderFrameHostLifecycleStateImpl::kInBackForwardCache to
+// RenderFrameHostLifecycleStateImpl::kRunningUnloadHandlers even when the
+// sub-frame having unload handlers is being evicted from BackForwardCache.
 IN_PROC_BROWSER_TEST_F(BackForwardCacheUnloadBrowserTest,
                        SubframeWithUnloadHandler) {
   ASSERT_TRUE(embedded_test_server()->Start());
@@ -1152,19 +1140,11 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheUnloadBrowserTest,
   // trigger unload handlers and be destroyed directly.
 }
 
-// TODO(crbug.com/330798156): Flaky on Lacros.
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-#define MAYBE_DoesNotFireDidFirstVisuallyNonEmptyPaintForSameDocumentNavigation \
-  DISABLED_DoesNotFireDidFirstVisuallyNonEmptyPaintForSameDocumentNavigation
-#else
-#define MAYBE_DoesNotFireDidFirstVisuallyNonEmptyPaintForSameDocumentNavigation \
-  DoesNotFireDidFirstVisuallyNonEmptyPaintForSameDocumentNavigation
-#endif
 // Do a same document navigation and make sure we do not fire the
 // DidFirstVisuallyNonEmptyPaint again
 IN_PROC_BROWSER_TEST_F(
     BackForwardCacheBrowserTest,
-    MAYBE_DoesNotFireDidFirstVisuallyNonEmptyPaintForSameDocumentNavigation) {
+    DoesNotFireDidFirstVisuallyNonEmptyPaintForSameDocumentNavigation) {
   ASSERT_TRUE(embedded_test_server()->Start());
   GURL url_a_1(embedded_test_server()->GetURL(
       "a.com", "/accessibility/html/a-name.html"));
@@ -1184,7 +1164,7 @@ IN_PROC_BROWSER_TEST_F(
 
 // Make sure we fire DidFirstVisuallyNonEmptyPaint when restoring from bf-cache.
 // TODO(crbug.com/327195951): Re-enable this test
-#if BUILDFLAG(IS_CHROMEOS_LACROS) || BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_ANDROID)
 #define MAYBE_FiresDidFirstVisuallyNonEmptyPaintWhenRestoredFromCache \
   DISABLED_FiresDidFirstVisuallyNonEmptyPaintWhenRestoredFromCache
 #else
@@ -1218,8 +1198,7 @@ IN_PROC_BROWSER_TEST_F(
   EXPECT_TRUE(web_contents()->CompletedFirstVisuallyNonEmptyPaint());
   EXPECT_TRUE(observer.did_fire());
 }
-// TODO(crbug.com/330798156): Flaky on Lacros.
-#if BUILDFLAG(IS_CHROMEOS_LACROS) || BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_ANDROID)
 #define MAYBE_SetsThemeColorWhenRestoredFromCache \
   DISABLED_SetsThemeColorWhenRestoredFromCache
 #else
@@ -1311,13 +1290,12 @@ class BackForwardCacheBrowserTestForLowMemoryDevices
 
     // Set the value of memory threshold more than the physical memory and check
     // if back-forward cache is disabled or not.
-    std::string memory_threshold =
-        base::NumberToString(base::SysInfo::AmountOfPhysicalMemoryMB() + 1);
+    std::string memory_threshold = base::NumberToString(
+        base::SysInfo::AmountOfTotalPhysicalMemory().InMiB() + 1);
     scoped_feature_list_.InitWithFeaturesAndParameters(
         {{features::kBackForwardCacheMemoryControls,
           {{"memory_threshold_for_back_forward_cache_in_mb",
             memory_threshold}}},
-         {features::kBackForwardCache_NoMemoryLimit_Trial, {}},
          {blink::features::kLoadingTasksUnfreezable, {}}},
         {});
   }
@@ -1326,8 +1304,7 @@ class BackForwardCacheBrowserTestForLowMemoryDevices
   base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-// Ensure that the BackForwardCache trial is not activated and the
-// BackForwardCache_NoMemoryLimit_Trial trial got activated as expected on
+// Ensure that the BackForwardCache trial is not activated as expected on
 // low-memory devices.
 IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTestForLowMemoryDevices,
                        DisableBFCacheForLowEndDevices) {
@@ -1335,27 +1312,17 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTestForLowMemoryDevices,
   GURL url_a(embedded_test_server()->GetURL("a.com", "/title1.html"));
   GURL url_b(embedded_test_server()->GetURL("b.com", "/title1.html"));
 
-  // Ensure that the BackForwardCache trial starts inactive, and the
-  // BackForwardCache_NoMemoryLimit_Trial trial starts active.
+  // Ensure that the BackForwardCache trial starts inactive.
   EXPECT_FALSE(base::FieldTrialList::IsTrialActive(
       base::FeatureList::GetFieldTrial(features::kBackForwardCache)
-          ->trial_name()));
-  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
           ->trial_name()));
 
   EXPECT_FALSE(IsBackForwardCacheEnabled());
 
   // Ensure that we do not activate the BackForwardCache trial when querying
-  // bfcache status, and the BackForwardCache_NoMemoryLimit_Trial trial stays
-  // active.
+  // bfcache status.
   EXPECT_FALSE(base::FieldTrialList::IsTrialActive(
       base::FeatureList::GetFieldTrial(features::kBackForwardCache)
-          ->trial_name()));
-  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
           ->trial_name()));
 
   // 1) Navigate to A.
@@ -1383,22 +1350,17 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTestForLowMemoryDevices,
       },
       {}, {}, {}, {}, FROM_HERE);
 
-  // Ensure that the BackForwardCache trial still hasn't been activated, and the
-  // BackForwardCache_NoMemoryLimit_Trial trial stays active.
+  // Ensure that the BackForwardCache trial still hasn't been activated.
   EXPECT_FALSE(base::FieldTrialList::IsTrialActive(
       base::FeatureList::GetFieldTrial(features::kBackForwardCache)
-          ->trial_name()));
-  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
           ->trial_name()));
 }
 
 // Trigger network reqeuests, then navigate from A to B, then go back.
 IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTestForLowMemoryDevices,
                        DisableBFCacheForLowEndDevices_NetworkRequests) {
-  net::test_server::ControllableHttpResponse image_response(
-      embedded_test_server(), "/image.png");
+  net::test_server::ExpectationHandler handler(embedded_test_server());
+  handler.OnRequest("/image.png").RespondWith("image/png", "image_body");
   ASSERT_TRUE(embedded_test_server()->Start());
   GURL url_a(embedded_test_server()->GetURL("a.com", "/title1.html"));
   GURL url_b(embedded_test_server()->GetURL("b.com", "/title1.html"));
@@ -1437,10 +1399,6 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTestForLowMemoryDevices,
       image.src = "image.png";
       document.body.appendChild(image);
     )"));
-  image_response.WaitForRequest();
-  image_response.Send(net::HTTP_OK, "image/png");
-  image_response.Send("image_body");
-  image_response.Done();
 
   // 2) Navigate to B.
   EXPECT_TRUE(NavigateToURL(shell(), url_b));
@@ -1473,13 +1431,12 @@ class BackForwardCacheBrowserTestForHighMemoryDevices
 
     // Set the value of memory threshold less than the physical memory and check
     // if back-forward cache is enabled or not.
-    std::string memory_threshold =
-        base::NumberToString(base::SysInfo::AmountOfPhysicalMemoryMB() - 1);
+    std::string memory_threshold = base::NumberToString(
+        base::SysInfo::AmountOfTotalPhysicalMemory().InMiB() - 1);
     scoped_feature_list_.InitWithFeaturesAndParameters(
         {{features::kBackForwardCacheMemoryControls,
           {{"memory_threshold_for_back_forward_cache_in_mb",
             memory_threshold}}},
-         {features::kBackForwardCache_NoMemoryLimit_Trial, {}},
          {blink::features::kLoadingTasksUnfreezable, {}}},
         {});
   }
@@ -1488,35 +1445,23 @@ class BackForwardCacheBrowserTestForHighMemoryDevices
   base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-// Ensure that the BackForwardCache_NoMemoryLimit_Trial and the
-// BackForwardCache trials got activated as expected on high-memory devices
-// when the BackForwardCache feature is enabled.
+// Ensure that the BackForwardCache trial got activated as expected on
+// high-memory devices when the BackForwardCache feature is enabled.
 IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTestForHighMemoryDevices,
                        EnableBFCacheForHighMemoryDevices) {
-  // Ensure that the BackForwardCache and the
-  // BackForwardCache_NoMemoryLimit_Trial trials start active
-  // on high-memory devices when the BackForwardCache feature is enabled,
-  // because IsBackForwardCacheEnabled() got queried already before the test
-  // starts.
+  // Ensure that the BackForwardCache trial starts active on high-memory devices
+  // when the BackForwardCache feature is enabled, because
+  // IsBackForwardCacheEnabled() got queried already before the test starts.
   EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
       base::FeatureList::GetFieldTrial(features::kBackForwardCache)
-          ->trial_name()));
-  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
           ->trial_name()));
 
   EXPECT_TRUE(IsBackForwardCacheEnabled());
 
-  // Ensure that the BackForwardCache and the
-  // BackForwardCache_NoMemoryLimit_Trial trial stays active after
-  // querying IsBackForwardCacheEnabled().
+  // Ensure that the BackForwardCache trial stays active after querying
+  // IsBackForwardCacheEnabled().
   EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
       base::FeatureList::GetFieldTrial(features::kBackForwardCache)
-          ->trial_name()));
-  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
           ->trial_name()));
 
   ASSERT_TRUE(embedded_test_server()->Start());
@@ -1534,14 +1479,9 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTestForHighMemoryDevices,
   // greater than the memory threshold.
   EXPECT_TRUE(rfh_a->IsInBackForwardCache());
 
-  // Ensure that the BackForwardCache and the
-  // BackForwardCache_NoMemoryLimit_Trial trial stays active.
+  // Ensure that the BackForwardCache trial stays active.
   EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
       base::FeatureList::GetFieldTrial(features::kBackForwardCache)
-          ->trial_name()));
-  EXPECT_TRUE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
           ->trial_name()));
 }
 
@@ -1615,14 +1555,13 @@ class BackForwardCacheBrowserTestForHighMemoryDevicesWithBFCacheDisabled
 
     // Set the value of memory threshold less than the physical memory and check
     // if back-forward cache is enabled or not.
-    std::string memory_threshold =
-        base::NumberToString(base::SysInfo::AmountOfPhysicalMemoryMB() - 1);
+    std::string memory_threshold = base::NumberToString(
+        base::SysInfo::AmountOfTotalPhysicalMemory().InMiB() - 1);
     scoped_feature_list_.InitWithFeaturesAndParameters(
         /*enabled_features=*/
         {{features::kBackForwardCacheMemoryControls,
           {{"memory_threshold_for_back_forward_cache_in_mb",
             memory_threshold}}},
-         {features::kBackForwardCache_NoMemoryLimit_Trial, {}},
          {blink::features::kLoadingTasksUnfreezable, {}}},
         /*disabled_features=*/
         {features::kBackForwardCache});
@@ -1632,28 +1571,12 @@ class BackForwardCacheBrowserTestForHighMemoryDevicesWithBFCacheDisabled
   base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-// Ensure that the BackForwardCache_NoMemoryLimit_Trial does not get activated
-// on high-memory devices that have the BackForwardCache feature disabled.
 IN_PROC_BROWSER_TEST_F(
     BackForwardCacheBrowserTestForHighMemoryDevicesWithBFCacheDisabled,
     HighMemoryDevicesWithBFacheDisabled) {
-  // Ensure that BackForwardCache_NoMemoryLimit_Trial trials starts inactive
-  // on high-memory devices that have the BackForwardCache feature disabled.
-  EXPECT_FALSE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
-          ->trial_name()));
-
   // Ensure that IsBackForwardCacheEnabled() returns false, because the
   // BackForwardCache feature is disabled.
   EXPECT_FALSE(IsBackForwardCacheEnabled());
-
-  // Ensure that the BackForwardCache_NoMemoryLimit_Trial trial stays inactive
-  // after querying IsBackForwardCacheEnabled().
-  EXPECT_FALSE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
-          ->trial_name()));
 
   ASSERT_TRUE(embedded_test_server()->Start());
   GURL url_a(embedded_test_server()->GetURL("a.com", "/title1.html"));
@@ -1679,12 +1602,6 @@ IN_PROC_BROWSER_TEST_F(
           BackForwardCacheMetrics::NotRestoredReason::kBackForwardCacheDisabled,
       },
       {}, {}, {}, {}, FROM_HERE);
-
-  // Ensure that the BackForwardCache_NoMemoryLimit_Trial trial stays inactive.
-  EXPECT_FALSE(base::FieldTrialList::IsTrialActive(
-      base::FeatureList::GetFieldTrial(
-          features::kBackForwardCache_NoMemoryLimit_Trial)
-          ->trial_name()));
 }
 
 // Start an inifite dialogs in JS, yielding after each. The first dialog should
@@ -1806,8 +1723,6 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
 // Tests that pagehide handlers of the old RFH are run for bfcached pages even
 // if the page is already hidden (and visibilitychange won't run).
 // Disabled on Linux and Win because of flakiness, see crbug.com/40165901.
-// TODO(crbug.com/40118868): Revisit once build flag switch of lacros-chrome is
-// complete.
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
 #define MAYBE_PagehideRunsWhenPageIsHidden DISABLED_PagehideRunsWhenPageIsHidden
 #else
@@ -1883,7 +1798,7 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
 // Tests that we're getting the correct TextInputState and focus updates when a
 // page enters the back-forward cache and when it gets restored.
 // TODO(b/324570785): Re-enable the test for Android.
-#if BUILDFLAG(IS_ANDROID)
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_MAC)
 #define MAYBE_TextInputStateUpdated DISABLED_TextInputStateUpdated
 #else
 #define MAYBE_TextInputStateUpdated TextInputStateUpdated
@@ -1896,6 +1811,7 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
 
   // 1) Navigate to |url_1| and add a text input with "foo" as the value.
   EXPECT_TRUE(NavigateToURL(shell(), url_1));
+  SimulateEndOfPaintHoldingOnPrimaryMainFrame(web_contents());
   RenderFrameHostImpl* rfh_1 = current_frame_host();
   EXPECT_TRUE(ExecJs(rfh_1,
                      "document.title='bfcached';"
@@ -1928,8 +1844,7 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
     TextInputManagerValueObserver value_observer(web_contents(), "A");
     // 3) Press the "A" key to change the text input value. This should notify
     // the browser that the text input value has changed.
-    SimulateKeyPress(web_contents(), ui::DomKey::FromCharacter('A'),
-                     ui::DomCode::US_A, ui::VKEY_A, false, false, false, false);
+    SimulateCharTyped(web_contents(), 'A');
     value_observer.Wait();
 
     EXPECT_EQ(rfh_1, web_contents()->GetFocusedFrame());
@@ -1950,34 +1865,16 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
   }
 
   {
-    // 5) Navigating back to |url_1|, we shouldn't restore the focus to the
-    // text input, but |rfh_1| will be focused again as we will restore focus
-    // to main frame after navigation.
+    // 5) Navigating back to |url_1|, the focus on the <input> is preserved
+    // across BFCache, so no blur event should have been fired and the input
+    // should still be the active element.
     ASSERT_TRUE(HistoryGoBack(web_contents()));
 
     EXPECT_EQ(rfh_1, web_contents()->GetFocusedFrame());
     EXPECT_EQ(EvalJs(rfh_1, "focusCount").ExtractInt(), 1);
-    EXPECT_EQ(EvalJs(rfh_1, "blurCount").ExtractInt(), 1);
-  }
-
-  {
-    TextInputManagerTypeObserver type_observer(web_contents(),
-                                               ui::TEXT_INPUT_TYPE_TEXT);
-    TextInputManagerValueObserver value_observer(web_contents(), "A");
-    // 6) Press tab key to focus the <input> again. Note that we need to press
-    // the tab key twice here, because the last "tab focus" point was the
-    // <input> element. The first tab key press would focus on the UI/url bar,
-    // then the second tab key would go back to the <input>.
-    SimulateKeyPress(web_contents(), ui::DomKey::TAB, ui::DomCode::TAB,
-                     ui::VKEY_TAB, false, false, false, false);
-    SimulateKeyPress(web_contents(), ui::DomKey::TAB, ui::DomCode::TAB,
-                     ui::VKEY_TAB, false, false, false, false);
-    type_observer.Wait();
-    value_observer.Wait();
-
-    EXPECT_EQ(rfh_1, web_contents()->GetFocusedFrame());
-    EXPECT_EQ(EvalJs(rfh_1, "focusCount").ExtractInt(), 2);
-    EXPECT_EQ(EvalJs(rfh_1, "blurCount").ExtractInt(), 1);
+    EXPECT_EQ(EvalJs(rfh_1, "blurCount").ExtractInt(), 0);
+    EXPECT_TRUE(
+        EvalJs(rfh_1, "document.activeElement === input").ExtractBool());
   }
 }
 
@@ -1996,6 +1893,7 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
   // 1) Navigate to |url_1| and add a text input with "foo" as the value in the
   // a.com subframe.
   EXPECT_TRUE(NavigateToURL(shell(), url_1));
+  SimulateEndOfPaintHoldingOnPrimaryMainFrame(web_contents());
   RenderFrameHostImpl* rfh_a = current_frame_host();
   RenderFrameHostImpl* rfh_b = rfh_a->child_at(0)->current_frame_host();
   RenderFrameHostImpl* rfh_subframe_a =
@@ -2030,8 +1928,7 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
     TextInputManagerValueObserver value_observer(web_contents(), "A");
     // 3) Press the "A" key to change the text input value. This should notify
     // the browser that the text input value has changed.
-    SimulateKeyPress(web_contents(), ui::DomKey::FromCharacter('A'),
-                     ui::DomCode::US_A, ui::VKEY_A, false, false, false, false);
+    SimulateCharTyped(web_contents(), 'A');
     value_observer.Wait();
 
     EXPECT_EQ(rfh_subframe_a, web_contents()->GetFocusedFrame());
@@ -2055,30 +1952,148 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
   }
 
   {
-    // 5) Navigating back to |url_1|, we shouldn't restore the focus to the
-    // text input in the subframe (we will focus on the main frame |rfh_a|
-    // instead).
+    // 5) Navigating back to |url_1|, the focus on the subframe <input> is
+    // preserved across BFCache, so no blur event should have been fired and
+    // the subframe should be the focused frame.
     ASSERT_TRUE(HistoryGoBack(web_contents()));
 
-    EXPECT_EQ(rfh_a, web_contents()->GetFocusedFrame());
+    EXPECT_EQ(rfh_subframe_a, web_contents()->GetFocusedFrame());
     EXPECT_EQ(EvalJs(rfh_subframe_a, "focusCount").ExtractInt(), 1);
-    EXPECT_EQ(EvalJs(rfh_subframe_a, "blurCount").ExtractInt(), 1);
+    EXPECT_EQ(EvalJs(rfh_subframe_a, "blurCount").ExtractInt(), 0);
+    EXPECT_TRUE(EvalJs(rfh_subframe_a, "document.activeElement === input")
+                    .ExtractBool());
   }
+}
 
+// Tests that a page in the back-forward cache cannot take over the
+// TextInputManager's active view (the tab-wide IME target) from the primary
+// page by sending TextInputStateChanged while cached, and that a non-NONE
+// TextInputStateChanged from a cached page evicts it. See crbug.com/574410501.
+IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
+                       CachedPageCannotBecomeActiveTextInputView) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  GURL url_1(embedded_test_server()->GetURL("a.com", "/title1.html"));
+  GURL url_2(embedded_test_server()->GetURL("b.com", "/title2.html"));
+
+  // 1) Navigate to |url_1|, then to |url_2| so |rfh_1| enters the
+  // back-forward cache.
+  EXPECT_TRUE(NavigateToURL(shell(), url_1));
+  RenderFrameHostImplWrapper rfh_1(current_frame_host());
+  RenderWidgetHost* rwh_1 = rfh_1->GetRenderWidgetHost();
+  EXPECT_TRUE(NavigateToURL(shell(), url_2));
+  ASSERT_TRUE(rfh_1->IsInBackForwardCache());
+
+  // 2) Focus a password <input> on the primary page.
+  RenderFrameHostImpl* rfh_2 = current_frame_host();
+  SimulateEndOfPaintHoldingOnPrimaryMainFrame(web_contents());
+  EXPECT_TRUE(ExecJs(rfh_2,
+                     "var input = document.createElement('input');"
+                     "input.setAttribute('type', 'password');"
+                     "document.body.appendChild(input);"));
   {
     TextInputManagerTypeObserver type_observer(web_contents(),
-                                               ui::TEXT_INPUT_TYPE_TEXT);
-    TextInputManagerValueObserver value_observer(web_contents(), "A");
-    // 6) Press tab key to focus the <input> again.
+                                               ui::TEXT_INPUT_TYPE_PASSWORD);
     SimulateKeyPress(web_contents(), ui::DomKey::TAB, ui::DomCode::TAB,
                      ui::VKEY_TAB, false, false, false, false);
     type_observer.Wait();
-    value_observer.Wait();
-
-    EXPECT_EQ(rfh_subframe_a, web_contents()->GetFocusedFrame());
-    EXPECT_EQ(EvalJs(rfh_subframe_a, "focusCount").ExtractInt(), 2);
-    EXPECT_EQ(EvalJs(rfh_subframe_a, "blurCount").ExtractInt(), 1);
   }
+  ASSERT_EQ(rfh_2->GetView(), GetActiveViewFromWebContents(web_contents()));
+
+  // 3) A NONE TextInputState from the cached page is harmless and must not
+  // evict it.
+  {
+    auto none_state = ui::mojom::TextInputState::New();
+    none_state->type = ui::TEXT_INPUT_TYPE_NONE;
+    SendTextInputStateChangedToWidget(rwh_1, std::move(none_state));
+  }
+  EXPECT_TRUE(rfh_1->IsInBackForwardCache());
+  EXPECT_EQ(rfh_2->GetView(), GetActiveViewFromWebContents(web_contents()));
+
+  // 4) Send a non-NONE TextInputState on the cached page's main-frame widget.
+  // The primary page must remain the active text input view, and the cached
+  // page must be evicted.
+  auto state = ui::mojom::TextInputState::New();
+  state->type = ui::TEXT_INPUT_TYPE_TEXT;
+  SendTextInputStateChangedToWidget(rwh_1, std::move(state));
+
+  EXPECT_EQ(rfh_2->GetView(), GetActiveViewFromWebContents(web_contents()));
+  EXPECT_EQ(ui::TEXT_INPUT_TYPE_PASSWORD,
+            GetTextInputTypeFromWebContents(web_contents()));
+
+  ASSERT_TRUE(rfh_1.WaitUntilRenderFrameDeleted());
+  ASSERT_TRUE(HistoryGoBack(web_contents()));
+  ExpectNotRestored({NotRestoredReason::kIgnoreEventAndEvict}, {}, {}, {},
+                    {DisallowActivationReasonId::kTextInputStateChanged},
+                    FROM_HERE);
+}
+
+// Tests that a cross-site subframe widget in a back-forward cached page also
+// evicts the cached page if it sends a non-NONE TextInputStateChanged while
+// cached. See crbug.com/574410501.
+IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
+                       CachedSubframeNonNoneTextInputStateEvictsPage) {
+  IsolateAllSitesForTesting(base::CommandLine::ForCurrentProcess());
+  ASSERT_TRUE(embedded_test_server()->Start());
+  GURL url_1(embedded_test_server()->GetURL(
+      "a.com", "/cross_site_iframe_factory.html?a(b)"));
+  GURL url_2(embedded_test_server()->GetURL("c.com", "/title2.html"));
+
+  // 1) Navigate to |url_1| (with a cross-site subframe on b.com), then to
+  // |url_2| so |rfh_a| and |rfh_b| enter the back-forward cache.
+  EXPECT_TRUE(NavigateToURL(shell(), url_1));
+  RenderFrameHostImplWrapper rfh_a(current_frame_host());
+  RenderFrameHostImplWrapper rfh_b(rfh_a->child_at(0)->current_frame_host());
+  RenderWidgetHost* rwh_b = rfh_b->GetRenderWidgetHost();
+  ASSERT_NE(rwh_b, rfh_a->GetRenderWidgetHost());
+
+  EXPECT_TRUE(NavigateToURL(shell(), url_2));
+  ASSERT_TRUE(rfh_a->IsInBackForwardCache());
+  ASSERT_TRUE(rfh_b->IsInBackForwardCache());
+
+  // 2) Focus a password <input> on the primary page.
+  RenderFrameHostImpl* rfh_c = current_frame_host();
+  SimulateEndOfPaintHoldingOnPrimaryMainFrame(web_contents());
+  EXPECT_TRUE(ExecJs(rfh_c,
+                     "var input = document.createElement('input');"
+                     "input.setAttribute('type', 'password');"
+                     "document.body.appendChild(input);"));
+  {
+    TextInputManagerTypeObserver type_observer(web_contents(),
+                                               ui::TEXT_INPUT_TYPE_PASSWORD);
+    SimulateKeyPress(web_contents(), ui::DomKey::TAB, ui::DomCode::TAB,
+                     ui::VKEY_TAB, false, false, false, false);
+    type_observer.Wait();
+  }
+  ASSERT_EQ(rfh_c->GetView(), GetActiveViewFromWebContents(web_contents()));
+
+  // 3) A NONE TextInputState from the cached subframe is harmless and must not
+  // evict the page.
+  {
+    auto none_state = ui::mojom::TextInputState::New();
+    none_state->type = ui::TEXT_INPUT_TYPE_NONE;
+    SendTextInputStateChangedToWidget(rwh_b, std::move(none_state));
+  }
+  EXPECT_TRUE(rfh_a->IsInBackForwardCache());
+  EXPECT_TRUE(rfh_b->IsInBackForwardCache());
+  EXPECT_EQ(rfh_c->GetView(), GetActiveViewFromWebContents(web_contents()));
+
+  // 4) Send a non-NONE TextInputState on the cached subframe's widget. The
+  // primary page must remain the active text input view, and the cached page
+  // must be evicted.
+  auto state = ui::mojom::TextInputState::New();
+  state->type = ui::TEXT_INPUT_TYPE_TEXT;
+  SendTextInputStateChangedToWidget(rwh_b, std::move(state));
+
+  EXPECT_EQ(rfh_c->GetView(), GetActiveViewFromWebContents(web_contents()));
+  EXPECT_EQ(ui::TEXT_INPUT_TYPE_PASSWORD,
+            GetTextInputTypeFromWebContents(web_contents()));
+
+  ASSERT_TRUE(rfh_a.WaitUntilRenderFrameDeleted());
+  ASSERT_TRUE(rfh_b.WaitUntilRenderFrameDeleted());
+  ASSERT_TRUE(HistoryGoBack(web_contents()));
+  ExpectNotRestored({NotRestoredReason::kIgnoreEventAndEvict}, {}, {}, {},
+                    {DisallowActivationReasonId::kTextInputStateChanged},
+                    FROM_HERE);
 }
 
 // Tests that trying to focus on a BFCached cross-site iframe won't crash.
@@ -2553,7 +2568,8 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest, TreeResultFeatureUsage) {
       web_contents()
           ->GetController()
           .GetBackForwardCache()
-          .GetCurrentBackForwardCacheEligibility(rfh.get());
+          .GetCurrentBackForwardCacheEligibility(
+              rfh.get(), /*is_becoming_forward_entry=*/false);
   ASSERT_TRUE(NavigateToURL(shell(), url_b));
   ASSERT_TRUE(rfh.WaitUntilRenderFrameDeleted());
 
@@ -2878,12 +2894,12 @@ IN_PROC_BROWSER_TEST_P(BackForwardCacheBrowserUnloadHandlerTest,
   // 1) Navigate to A.
   EXPECT_TRUE(NavigateToURL(shell(), url_a));
 
-  std::vector<BackForwardCacheMetrics::NotRestoredReason>
+  BackForwardCacheCanStoreDocumentResult::NotRestoredReasons
       expected_blocking_reasons;
   std::vector<blink::scheduler::WebSchedulerTrackedFeature>
       expected_blocklisted_reason;
   if (IsUnloadBlocklisted()) {
-    expected_blocking_reasons.push_back(
+    expected_blocking_reasons.Put(
         BackForwardCacheMetrics::NotRestoredReason::kBlocklistedFeatures);
     expected_blocklisted_reason.push_back(
         blink::scheduler::WebSchedulerTrackedFeature::kUnloadHandler);
@@ -2891,15 +2907,13 @@ IN_PROC_BROWSER_TEST_P(BackForwardCacheBrowserUnloadHandlerTest,
   switch (GetTestFrameType()) {
     case content::TestFrameType::kMainFrame:
       InstallUnloadHandlerOnMainFrame();
-      expected_blocking_reasons.push_back(
-          BackForwardCacheMetrics::NotRestoredReason::
-              kUnloadHandlerExistsInMainFrame);
+      expected_blocking_reasons.Put(BackForwardCacheMetrics::NotRestoredReason::
+                                        kUnloadHandlerExistsInMainFrame);
       break;
     case content::TestFrameType::kSubFrame:
       InstallUnloadHandlerOnSubFrame();
-      expected_blocking_reasons.push_back(
-          BackForwardCacheMetrics::NotRestoredReason::
-              kUnloadHandlerExistsInSubFrame);
+      expected_blocking_reasons.Put(BackForwardCacheMetrics::NotRestoredReason::
+                                        kUnloadHandlerExistsInSubFrame);
       break;
     default:
       NOTREACHED();
@@ -2913,7 +2927,7 @@ IN_PROC_BROWSER_TEST_P(BackForwardCacheBrowserUnloadHandlerTest,
 
   bool unload_never_blocks = IsUnloadAllowed();
   bool unload_deprecated_and_not_opted_out =
-      (base::FeatureList::IsEnabled(blink::features::kDeprecateUnload) &&
+      (base::FeatureList::IsEnabled(network::features::kDeprecateUnload) &&
        !IsUnloadDeprecationOptedOut());
   if (unload_never_blocks || unload_deprecated_and_not_opted_out) {
     // Pages with unload handlers are eligible for bfcache only if it is
@@ -3034,7 +3048,8 @@ IN_PROC_BROWSER_TEST_P(
                 ->GetController()
                 .GetBackForwardCache()
                 .GetCurrentBackForwardCacheEligibility(
-                    static_cast<RenderFrameHostImpl*>(main_frame));
+                    static_cast<RenderFrameHostImpl*>(main_frame),
+                    /*is_becoming_forward_entry=*/false);
         EXPECT_TRUE(can_store_result.flattened_reasons.HasNotRestoredReason(
             BackForwardCacheMetrics::NotRestoredReason::kSubframeIsNavigating));
       }));
@@ -3110,9 +3125,7 @@ namespace {
 enum class SubframeNavigationType { WithoutURLLoader, WithURLLoader };
 }
 
-// Test for pages which has subframe(s) with ongoing navigation(s). In these
-// tests, we should enable kEnableBackForwardCacheForOngoingSubframeNavigation
-// flag.
+// Test for pages which has subframe(s) with ongoing navigation(s).
 class BackForwardCacheWithSubframeNavigationBrowserTest
     : public BackForwardCacheBrowserTest {
  protected:
@@ -3122,11 +3135,7 @@ class BackForwardCacheWithSubframeNavigationBrowserTest
   }
 
   void SetUpCommandLine(base::CommandLine* command_line) override {
-    EnableFeatureAndSetParams(
-        features::kEnableBackForwardCacheForOngoingSubframeNavigation, "",
-        "true");
-    EnableFeatureAndSetParams(features::kBackForwardCache, "cache_size",
-                              base::NumberToString(2));
+    EnableCacheSize(2, std::nullopt);
     BackForwardCacheBrowserTest::SetUpCommandLine(command_line);
   }
 
@@ -3681,57 +3690,6 @@ INSTANTIATE_TEST_SUITE_P(
     &BackForwardCacheWithSubframeNavigationWithParamBrowserTest::
         DescribeParams);
 
-class BackForwardCacheFencedFrameBrowserTest
-    : public BackForwardCacheBrowserTest {
- public:
-  BackForwardCacheFencedFrameBrowserTest() = default;
-  ~BackForwardCacheFencedFrameBrowserTest() override = default;
-  BackForwardCacheFencedFrameBrowserTest(
-      const BackForwardCacheFencedFrameBrowserTest&) = delete;
-
-  BackForwardCacheFencedFrameBrowserTest& operator=(
-      const BackForwardCacheFencedFrameBrowserTest&) = delete;
-
-  void SetUpCommandLine(base::CommandLine* command_line) override {
-    BackForwardCacheBrowserTest::SetUpCommandLine(command_line);
-    fenced_frame_helper_ = std::make_unique<test::FencedFrameTestHelper>();
-  }
-
-  test::FencedFrameTestHelper& fenced_frame_test_helper() {
-    return *fenced_frame_helper_;
-  }
-
- private:
-  std::unique_ptr<test::FencedFrameTestHelper> fenced_frame_helper_;
-};
-
-IN_PROC_BROWSER_TEST_F(BackForwardCacheFencedFrameBrowserTest,
-                       FencedFramePageNotStoredInBackForwardCache) {
-  ASSERT_TRUE(embedded_test_server()->Start());
-  GURL url_a(embedded_test_server()->GetURL("a.com", "/title1.html"));
-  GURL url_b(
-      embedded_test_server()->GetURL("b.com", "/fenced_frames/title1.html"));
-  GURL url_c(
-      embedded_test_server()->GetURL("c.com", "/fenced_frames/title1.html"));
-
-  // 1) Navigate to A.
-  EXPECT_TRUE(NavigateToURL(shell(), url_a));
-
-  // 2) Create a fenced frame.
-  content::RenderFrameHostImpl* fenced_frame_host =
-      static_cast<content::RenderFrameHostImpl*>(
-          fenced_frame_test_helper().CreateFencedFrame(
-              web_contents()->GetPrimaryMainFrame(), url_b));
-  RenderFrameHostWrapper fenced_frame_host_wrapper(fenced_frame_host);
-
-  // 3) Navigate to C on the fenced frame host.
-  fenced_frame_test_helper().NavigateFrameInFencedFrameTree(fenced_frame_host,
-                                                            url_c);
-  EXPECT_TRUE(WaitForLoadStop(shell()->web_contents()));
-
-  if (!fenced_frame_host_wrapper.IsRenderFrameDeleted())
-    EXPECT_FALSE(fenced_frame_host->IsInBackForwardCache());
-}
 
 IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
                        RendererInitiatedNavigateToSameUrl) {
@@ -3771,6 +3729,132 @@ IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
   ASSERT_TRUE(HistoryGoForward(shell()->web_contents()));
   EXPECT_EQ(current_frame_host(), rfh_b2.get());
   ExpectRestored(FROM_HERE);
+}
+
+// Regression test for https://crbug.com/520005624.
+// Ensures that receiving a DidConsumeHistoryUserActivation IPC from a subframe
+// that is in the BackForwardCache is ignored and does not clear history user
+// activation of the active page.
+IN_PROC_BROWSER_TEST_F(
+    BackForwardCacheBrowserTest,
+    DidConsumeHistoryUserActivationFromCachedSubframeIsIgnored) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  GURL url_ab(embedded_test_server()->GetURL(
+      "a.com", "/cross_site_iframe_factory.html?a(b)"));
+  GURL url_c(embedded_test_server()->GetURL("c.com", "/title1.html"));
+
+  // 1) Navigate to A(B).
+  ASSERT_TRUE(NavigateToURL(shell(), url_ab));
+  RenderFrameHostImplWrapper rfh_a(current_frame_host());
+  RenderFrameHostImplWrapper rfh_b(rfh_a->child_at(0)->current_frame_host());
+
+  // 2) Navigate to C.
+  ASSERT_TRUE(NavigateToURL(shell(), url_c));
+  RenderFrameHostImplWrapper rfh_c(current_frame_host());
+
+  // Verify A(B) is in the BackForwardCache.
+  ASSERT_TRUE(rfh_a->IsInBackForwardCache());
+  ASSERT_TRUE(rfh_b->IsInBackForwardCache());
+
+  // 3) Set history user activation active on the active page C.
+  rfh_c->UpdateUserActivationState(
+      blink::mojom::UserActivationUpdateType::kNotifyActivation,
+      blink::mojom::UserActivationNotificationType::kInteraction);
+  EXPECT_TRUE(rfh_c->IsHistoryUserActivationActive());
+
+  // 4) Simulate receiving DidConsumeHistoryUserActivation from B (which is in
+  // BFCache).
+  rfh_b->DidConsumeHistoryUserActivation();
+
+  // 5) The history user activation on active page C must NOT be consumed.
+  EXPECT_TRUE(rfh_c->IsHistoryUserActivationActive());
+}
+
+// Test that a nested Dedicated Worker created while the parent is waiting for
+// its script fetch is correctly frozen when the page enters the Back-Forward
+// Cache.
+IN_PROC_BROWSER_TEST_F(BackForwardCacheBrowserTest,
+                       BFCacheBypassViaUnfrozenNestedWorker) {
+  net::test_server::ControllableHttpResponse w2_response(embedded_test_server(),
+                                                         "/w2.js");
+
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  GURL url_a(embedded_test_server()->GetURL("a.com",
+                                            "/back_forward_cache/empty.html"));
+  GURL url_b(embedded_test_server()->GetURL("a.com", "/title1.html"));
+
+  // Navigate to A.
+  EXPECT_TRUE(NavigateToURL(shell(), url_a));
+  RenderFrameHostImpl* rfh_a = current_frame_host();
+  RenderFrameDeletedObserver deleted(rfh_a);
+
+  std::string w2_url = embedded_test_server()->GetURL("a.com", "/w2.js").spec();
+
+  // Create w1, which creates w2. Also set up a promise on A to listen for
+  // the message from w2 after we restore the page.
+  std::string js_script = R"(
+    window.receivedMsg = new Promise(resolve => {
+      const bc = new BroadcastChannel('bfcache_channel');
+      bc.onmessage = (e) => {
+        resolve(e.data);
+      };
+    });
+    const w1_code = `
+      const w2 = new Worker(')" +
+                          w2_url + R"(');
+    `;
+    const blob = new Blob([w1_code], {type: 'application/javascript'});
+    const w1 = new Worker(URL.createObjectURL(blob));
+    "done";
+  )";
+  EXPECT_TRUE(ExecJs(rfh_a, js_script));
+
+  // Wait for the request for w2.js to hit the server.
+  w2_response.WaitForRequest();
+
+  // Now w2 is pending fetch. Navigate to B to put A into BFCache.
+  EXPECT_TRUE(NavigateToURL(shell(), url_b));
+
+  // Ensure A is in BFCache.
+  EXPECT_FALSE(deleted.deleted());
+  EXPECT_TRUE(rfh_a->IsInBackForwardCache());
+
+  // In active page B, set up a BroadcastChannel to verify the message is not
+  // received.
+  RenderFrameHostImpl* rfh_b = current_frame_host();
+  EXPECT_TRUE(ExecJs(rfh_b, R"(
+    window.hasReceived = false;
+    const bc = new BroadcastChannel('bfcache_channel');
+    bc.onmessage = (e) => {
+      window.hasReceived = true;
+    };
+  )"));
+
+  // Now respond to the w2.js request.
+  w2_response.Send(
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: application/javascript\r\n"
+      "\r\n"
+      "const bc = new BroadcastChannel('bfcache_channel');\n"
+      "bc.postMessage('Hello from nested worker!');\n");
+  w2_response.Done();
+
+  // Allow any outstanding tasks to execute on the renderer.
+  EXPECT_TRUE(ExecJs(rfh_b, "true"));
+
+  // Since A is in BFCache, w2 should be frozen and NOT run or send messages.
+  EXPECT_FALSE(EvalJs(rfh_b, "window.hasReceived").ExtractBool());
+
+  // Go back to page A.
+  ASSERT_TRUE(HistoryGoBack(shell()->web_contents()));
+  ExpectRestored(FROM_HERE);
+
+  // Once page A is restored (and unfrozen), w2 should resume and send the
+  // message.
+  std::string result = EvalJs(rfh_a, "window.receivedMsg").ExtractString();
+  EXPECT_EQ("Hello from nested worker!", result);
 }
 
 // BEFORE ADDING A NEW TEST HERE

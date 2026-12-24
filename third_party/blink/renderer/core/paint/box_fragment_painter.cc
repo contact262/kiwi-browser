@@ -6,21 +6,27 @@
 
 #include <algorithm>
 #include <numeric>
+#include <ranges>
 #include <vector>
 
-#include "base/containers/adapters.h"
-#include "base/ranges/algorithm.h"
+#include "base/feature_list.h"
+#include "third_party/blink/public/common/features.h"
+#include "third_party/blink/renderer/core/css/css_font_selector.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
 #include "third_party/blink/renderer/core/editing/drag_caret.h"
 #include "third_party/blink/renderer/core/editing/frame_selection.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/pagination_state.h"
+#include "third_party/blink/renderer/core/html/html_element.h"
+#include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/layout/background_bleed_avoidance.h"
 #include "third_party/blink/renderer/core/layout/block_break_token.h"
 #include "third_party/blink/renderer/core/layout/fragmentation_utils.h"
 #include "third_party/blink/renderer/core/layout/geometry/box_strut.h"
+#include "third_party/blink/renderer/core/layout/grid/layout_grid.h"
 #include "third_party/blink/renderer/core/layout/hit_test_location.h"
 #include "third_party/blink/renderer/core/layout/hit_test_result.h"
+#include "third_party/blink/renderer/core/layout/inline/caret_rect.h"
 #include "third_party/blink/renderer/core/layout/inline/fragment_items.h"
 #include "third_party/blink/renderer/core/layout/inline/inline_cursor.h"
 #include "third_party/blink/renderer/core/layout/inline/physical_line_box_fragment.h"
@@ -32,23 +38,27 @@
 #include "third_party/blink/renderer/core/layout/pointer_events_hit_rules.h"
 #include "third_party/blink/renderer/core/layout/table/layout_table.h"
 #include "third_party/blink/renderer/core/layout/table/layout_table_cell.h"
+#include "third_party/blink/renderer/core/overscroll/overscroll_area_tracker.h"
 #include "third_party/blink/renderer/core/page/page.h"
+#include "third_party/blink/renderer/core/paint/border_shape_utils.h"
 #include "third_party/blink/renderer/core/paint/box_background_paint_context.h"
-#include "third_party/blink/renderer/core/paint/box_border_painter.h"
 #include "third_party/blink/renderer/core/paint/box_decoration_data.h"
 #include "third_party/blink/renderer/core/paint/box_painter.h"
+#include "third_party/blink/renderer/core/paint/contoured_border_geometry.h"
 #include "third_party/blink/renderer/core/paint/fieldset_painter.h"
 #include "third_party/blink/renderer/core/paint/fragment_painter.h"
 #include "third_party/blink/renderer/core/paint/frame_set_painter.h"
+#include "third_party/blink/renderer/core/paint/gap_decorations_painter.h"
 #include "third_party/blink/renderer/core/paint/inline_box_fragment_painter.h"
 #include "third_party/blink/renderer/core/paint/mathml_painter.h"
 #include "third_party/blink/renderer/core/paint/object_painter.h"
 #include "third_party/blink/renderer/core/paint/paint_auto_dark_mode.h"
 #include "third_party/blink/renderer/core/paint/paint_info.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
+#include "third_party/blink/renderer/core/paint/paint_layer_paint_order_iterator.h"
+#include "third_party/blink/renderer/core/paint/paint_layer_painter.h"
 #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
 #include "third_party/blink/renderer/core/paint/paint_phase.h"
-#include "third_party/blink/renderer/core/paint/rounded_border_geometry.h"
 #include "third_party/blink/renderer/core/paint/scoped_paint_state.h"
 #include "third_party/blink/renderer/core/paint/scoped_svg_paint_state.h"
 #include "third_party/blink/renderer/core/paint/scrollable_area_painter.h"
@@ -62,14 +72,37 @@
 #include "third_party/blink/renderer/core/paint/view_painter.h"
 #include "third_party/blink/renderer/core/scroll/scroll_types.h"
 #include "third_party/blink/renderer/core/view_transition/view_transition_utils.h"
+#include "third_party/blink/renderer/platform/font_family_names.h"
+#include "third_party/blink/renderer/platform/fonts/font.h"
+#include "third_party/blink/renderer/platform/fonts/plain_text_painter.h"
+#include "third_party/blink/renderer/platform/geometry/contoured_rect.h"
 #include "third_party/blink/renderer/platform/graphics/graphics_context_state_saver.h"
 #include "third_party/blink/renderer/platform/graphics/paint/display_item_cache_skipper.h"
 #include "third_party/blink/renderer/platform/graphics/paint/drawing_recorder.h"
 #include "third_party/blink/renderer/platform/graphics/paint/scoped_display_item_fragment.h"
+#include "third_party/blink/renderer/platform/text/text_run.h"
+#include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+#include "third_party/skia/include/utils/SkParsePath.h"
+#include "ui/gfx/geometry/size_conversions.h"
 
 namespace blink {
 
 namespace {
+
+// If |child_fragment| is a replaced normal-flow stacking context that should
+// be painted inline, paint it via its PaintLayer now.
+void MaybePaintReplacedNormalFlowInline(const PhysicalFragment& child_fragment,
+                                        const PaintInfo& paint_info) {
+  auto* layout_object = child_fragment.GetLayoutObject();
+  if (!layout_object || !layout_object->HasLayer()) {
+    return;
+  }
+  auto* layer = To<LayoutBoxModelObject>(layout_object)->Layer();
+  if (layer->ShouldPaintReplacedNormalFlowInline()) {
+    PaintLayerPainter(*layer).PaintLayerForReplacedNormalFlowStackingContext(
+        paint_info);
+  }
+}
 
 inline bool HasSelection(const LayoutObject* layout_object) {
   return layout_object->GetSelectionState() != SelectionState::kNone;
@@ -77,8 +110,9 @@ inline bool HasSelection(const LayoutObject* layout_object) {
 
 inline bool IsVisibleToPaint(const PhysicalFragment& fragment,
                              const ComputedStyle& style) {
-  if (fragment.IsHiddenForPaint())
+  if (fragment.IsHiddenDueToLayout()) {
     return false;
+  }
   if (style.Visibility() != EVisibility::kVisible) {
     auto display = style.Display();
     // Hidden section/row backgrounds still paint into cells.
@@ -89,18 +123,19 @@ inline bool IsVisibleToPaint(const PhysicalFragment& fragment,
     }
   }
 
-  // When |LineTruncator| sets |IsHiddenForPaint|, it sets to the fragment in
+  // When |LineTruncator| sets |IsHiddenDueToLayout|, it sets to the fragment in
   // the line. However, when it has self-painting layer, the fragment stored in
-  // |LayoutBlockFlow| will be painted. Check |IsHiddenForPaint| of the fragment
-  // in the inline formatting context.
+  // |LayoutBlockFlow| will be painted. Check |IsHiddenDueToLayout| of the
+  // fragment in the inline formatting context.
   if (fragment.IsAtomicInline() && fragment.HasSelfPaintingLayer())
       [[unlikely]] {
     const LayoutObject* layout_object = fragment.GetLayoutObject();
     if (layout_object->IsInLayoutNGInlineFormattingContext()) {
       InlineCursor cursor;
       cursor.MoveTo(*layout_object);
-      if (cursor && cursor.Current().IsHiddenForPaint())
+      if (cursor && cursor.Current().IsHiddenDueToLayout()) {
         return false;
+      }
     }
   }
 
@@ -109,7 +144,7 @@ inline bool IsVisibleToPaint(const PhysicalFragment& fragment,
 
 inline bool IsVisibleToPaint(const FragmentItem& item,
                              const ComputedStyle& style) {
-  return !item.IsHiddenForPaint() &&
+  return !item.IsHiddenDueToLayout() &&
          style.Visibility() == EVisibility::kVisible;
 }
 
@@ -126,8 +161,9 @@ inline bool IsVisibleToHitTest(const FragmentItem& item,
     return IsVisibleToPaint(item, style) && IsVisibleToHitTest(style, request);
   }
 
-  if (item.IsHiddenForPaint())
+  if (item.IsHiddenDueToLayout()) {
     return false;
+  }
   PointerEventsHitRules hit_rules(PointerEventsHitRules::kSvgTextHitTesting,
                                   request, style.UsedPointerEvents());
   if (hit_rules.require_visible &&
@@ -145,8 +181,19 @@ inline bool IsVisibleToHitTest(const FragmentItem& item,
 inline bool IsVisibleToHitTest(const PhysicalFragment& fragment,
                                const HitTestRequest& request) {
   const ComputedStyle& style = fragment.Style();
-  return IsVisibleToPaint(fragment, style) &&
-         IsVisibleToHitTest(style, request);
+  if (!IsVisibleToHitTest(style, request)) {
+    return false;
+  }
+  if (IsVisibleToPaint(fragment, style)) {
+    return true;
+  }
+  // Table parts that are not themselves visible can still contribute ink
+  // to visible descendants.
+  if (request.IsHitTestVisualOverflow() && fragment.IsTablePart())
+      [[unlikely]] {
+    return true;
+  }
+  return false;
 }
 
 // Hit tests inline ancestor elements of |fragment| who do not have their own
@@ -183,8 +230,10 @@ bool HitTestCulledInlineAncestors(
     const bool has_sibling =
         current->PreviousSibling() || current->NextSibling();
     if (has_sibling && previous_sibling &&
-        previous_sibling.GetLayoutObject()->IsDescendantOf(parent))
+        !previous_sibling.Item()->IsFloating() &&
+        previous_sibling.GetLayoutObject()->IsDescendantOf(parent)) {
       break;
+    }
 
     if (auto* parent_layout_inline = DynamicTo<LayoutInline>(parent)) {
       if (parent_layout_inline->HitTestCulledInline(result, hit_test_location,
@@ -262,8 +311,9 @@ Vector<PhysicalRect> BuildBackplate(InlineCursor* descendants,
   // inlines.
   for (; *descendants; descendants->MoveToNext()) {
     if (const FragmentItem* child_item = descendants->CurrentItem()) {
-      if (child_item->IsHiddenForPaint())
+      if (child_item->IsHiddenDueToLayout()) {
         continue;
+      }
       if (child_item->IsText()) {
         if (child_item->IsLineBreak()) {
           backplates.AddLineBreak();
@@ -311,6 +361,33 @@ bool HitTestAllPhasesInFragment(const PhysicalBoxFragment& fragment,
       .HitTestAllPhases(*result, hit_test_location, accumulated_offset);
 }
 
+bool HitTestReplacedNormalFlowInline(const PhysicalBoxFragment& child_fragment,
+                                     HitTestResult& result,
+                                     const HitTestLocation& hit_test_location,
+                                     PhysicalOffset accumulated_offset,
+                                     HitTestPhase phase) {
+  if (phase != HitTestPhase::kForeground) {
+    return false;
+  }
+
+  auto* layout_object = child_fragment.GetLayoutObject();
+  if (!layout_object || !layout_object->HasLayer()) {
+    return false;
+  }
+
+  auto* layer = To<LayoutBoxModelObject>(layout_object)->Layer();
+  if (!layer->ShouldPaintReplacedNormalFlowInline()) {
+    return false;
+  }
+
+  if (!child_fragment.MayIntersect(result, hit_test_location,
+                                   accumulated_offset)) {
+    return false;
+  }
+
+  return layer->HitTestReplacedNormalFlowInline(result, hit_test_location);
+}
+
 bool NodeAtPointInFragment(const PhysicalBoxFragment& fragment,
                            const HitTestLocation& hit_test_location,
                            PhysicalOffset accumulated_offset,
@@ -340,9 +417,28 @@ unsigned FragmentainerUniqueIdentifier(const PhysicalBoxFragment& fragment) {
   return 0;
 }
 
+const LayoutBlock* GetLayoutCaretBlockFromInnerEditor(
+    const LayoutObject* layout_object) {
+  if (!layout_object->IsTextControlInnerEditor()) {
+    return nullptr;
+  }
+  const LayoutBlock* caret_block =
+      layout_object->GetFrame()->Selection().GetCaretLayoutBlock();
+  if (!caret_block || caret_block == layout_object ||
+      caret_block->Parent() != layout_object) {
+    return nullptr;
+  }
+  return caret_block;
+}
+
 bool ShouldPaintCursorCaret(const PhysicalBoxFragment& fragment) {
-  return fragment.GetLayoutObject()->GetFrame()->Selection().ShouldPaintCaret(
-      fragment);
+  const auto* layout_object = fragment.GetLayoutObject();
+  // Defer caret painting until InnerEditor is painted.
+  // See:
+  // https://docs.google.com/document/d/1Op8-rI8Le4LHBfIYgXpGxvjPdj6CMxmmx_lvF1_kV4w
+  return (RuntimeEnabledFeatures::PaintCaretAfterInnerEditorPaintEnabled() &&
+          GetLayoutCaretBlockFromInnerEditor(layout_object)) ||
+         layout_object->GetFrame()->Selection().ShouldPaintCaret(fragment);
 }
 
 bool ShouldPaintDragCaret(const PhysicalBoxFragment& fragment) {
@@ -353,8 +449,18 @@ bool ShouldPaintDragCaret(const PhysicalBoxFragment& fragment) {
       .ShouldPaintCaret(fragment);
 }
 
+bool IsAnonymousLayoutInInnerEditor(const LayoutObject* layout_object) {
+  return layout_object->IsAnonymous() && layout_object->Parent() &&
+         layout_object->Parent()->IsTextControlInnerEditor();
+}
+
 bool ShouldPaintCarets(const PhysicalBoxFragment& fragment) {
-  return ShouldPaintCursorCaret(fragment) || ShouldPaintDragCaret(fragment);
+  // Defer caret painting until InnerEditor is painted.
+  // See:
+  // https://docs.google.com/document/d/1Op8-rI8Le4LHBfIYgXpGxvjPdj6CMxmmx_lvF1_kV4w
+  return !(RuntimeEnabledFeatures::PaintCaretAfterInnerEditorPaintEnabled() &&
+           IsAnonymousLayoutInInnerEditor(fragment.GetLayoutObject())) &&
+         (ShouldPaintCursorCaret(fragment) || ShouldPaintDragCaret(fragment));
 }
 
 PaintInfo FloatPaintInfo(const PaintInfo& paint_info) {
@@ -364,20 +470,323 @@ PaintInfo FloatPaintInfo(const PaintInfo& paint_info) {
   return float_paint_info;
 }
 
-// Helper function for painting a child fragment, when there's any likelihood
-// that we need legacy fallback. If it's guaranteed that legacy fallback won't
-// be necessary, on the other hand, there's no need to call this function. In
-// such cases, call sites may just as well invoke BoxFragmentPainter::Paint()
-// on their own.
-void PaintFragment(const PhysicalBoxFragment& fragment,
-                   const PaintInfo& paint_info) {
+bool ShouldDelegatePaintingToViewTransition(const PhysicalBoxFragment& fragment,
+                                            PaintPhase paint_phase) {
+  if (!fragment.GetLayoutObject()) {
+    return false;
+  }
+
+  switch (paint_phase) {
+    case PaintPhase::kSelfBlockBackgroundOnly:
+    case PaintPhase::kSelfOutlineOnly:
+    case PaintPhase::kBlockBackground:
+    case PaintPhase::kDescendantBlockBackgroundsOnly:
+    case PaintPhase::kForcedColorsModeBackplate:
+    case PaintPhase::kFloat:
+    case PaintPhase::kForeground:
+    case PaintPhase::kOutline:
+    case PaintPhase::kDescendantOutlinesOnly:
+    case PaintPhase::kOverlayOverflowControls:
+    case PaintPhase::kSelectionDragImage:
+    case PaintPhase::kTextClip:
+    case PaintPhase::kMask:
+      return false;
+  }
+}
+
+// Normally, a line box hits its container in the foreground phase when the
+// point is not on any of its children. Defer that to the self block background
+// phase if the container has negative z-index children. They are hit tested
+// between the two phases, and should win since the line box paints nothing
+// over them.
+bool ShouldDeferLineBoxHitToBackground(const PhysicalBoxFragment& container,
+                                       const PhysicalFragment& line_box,
+                                       const HitTestRequest& request) {
+  if (!RuntimeEnabledFeatures::DeferLineBoxHitTestToBackgroundEnabled()) {
+    return false;
+  }
+  const PaintLayer* layer = container.Layer();
+  if (!layer || !layer->GetLayoutObject().IsStackingContext() ||
+      request.IsHitTestVisualOverflow() ||
+      // A line box that paints is above negative z-index children.
+      LineBoxFragmentPainter::NeedsPaint(line_box) ||
+      !container.IsInSelfHitTestingPhase(HitTestPhase::kSelfBlockBackground)) {
+    return false;
+  }
+  return PaintLayerPaintOrderIterator(layer, kNegativeZOrderChildren).Next() !=
+         nullptr;
+}
+
+// Builds the font used by the ad label: `font_size`px regular-weight
+// `sans-serif`. The generic family is resolved through `font_selector`, so it
+// maps to the document's configured sans-serif font just as
+// `font-family: sans-serif` does in CSS.
+//
+// Note: the result must not be cached in a static. A `Font` holds
+// `SimpleFontData`, whose destructor is bound to the V8 isolate that allocated
+// it, so keeping one alive past the isolate is a use-after-free. Building it
+// per paint is cheap: the highlight is behind the display item cache, and text
+// shaping is cached by `PlainTextPainter`.
+Font* CreateAdLabelFont(float font_size, FontSelector* font_selector) {
+  FontDescription font_description;
+  font_description.SetFamily(FontFamily(font_family_names::kSansSerif,
+                                        FontFamily::Type::kGenericFamily));
+  font_description.SetSpecifiedSize(font_size);
+  font_description.SetComputedSize(font_size);
+  return MakeGarbageCollected<Font>(font_description, font_selector);
+}
+
+// Paints a label in the top-right corner of an ad highlight listing the kinds
+// of ad in `labels`, e.g. "popup" or "popup, video" (see
+// BoxFragmentPainter::AdLabelText()). Styled like the DevTools "Scrolling
+// performance issues" labels (HeadsUpDisplayLayerImpl::DrawDebugRect()): white
+// text on a solid dark red box that is flush with the corner of the highlight,
+// with no margin and no rounded corners. Paints nothing if `labels` is empty
+// or if the highlight is too small to fit the label.
+void PaintAdLabel(GraphicsContext& context,
+                  const gfx::Rect& paint_rect,
+                  FontSelector* font_selector,
+                  BoxFragmentPainter::AdLabelTypes labels) {
+  const String label_text = BoxFragmentPainter::AdLabelText(labels);
+  if (label_text.empty()) {
+    return;
+  }
+
+  // Label metrics, in CSS pixels. Same as the DevTools debug rect labels.
+  constexpr float kFontSize = 12;
+  constexpr float kPadding = 3;
+
+  // Google Red 700 (gfx::kGoogleRed700): an opaque, darker shade of the red
+  // highlight overlay, so the white text is readable over any ad content.
+  constexpr Color kLabelBackgroundColor = Color::FromRGB(0xC5, 0x22, 0x1F);
+
+  const Font* font = CreateAdLabelFont(kFontSize, font_selector);
+  const SimpleFontData* font_data = font->PrimaryFont();
+  if (!font_data) {
+    return;
+  }
+
+  TextRun text_run(label_text);
+  const float text_width =
+      PlainTextPainter::Shared().ComputeInlineSize(text_run, *font);
+  const FontMetrics& font_metrics = font_data->GetFontMetrics();
+
+  // The label's background box. It is snapped to whole pixels and sits flush
+  // with the top-right corner of the highlight.
+  const gfx::Size label_size = gfx::ToCeiledSize(gfx::SizeF(
+      text_width + 2 * kPadding, font_metrics.FloatHeight() + 2 * kPadding));
+  const gfx::Rect label_rect(
+      gfx::Point(paint_rect.right() - label_size.width(), paint_rect.y()),
+      label_size);
+
+  // Don't paint the label if the highlighted ad is too small to fit it.
+  if (!paint_rect.Contains(label_rect)) {
+    return;
+  }
+
+  // Center the text within the snapped box.
+  const gfx::PointF text_origin(
+      label_rect.x() + (label_rect.width() - text_width) / 2,
+      label_rect.y() + (label_rect.height() - font_metrics.FloatHeight()) / 2 +
+          font_metrics.FloatAscent());
+
+  GraphicsContextStateSaver state_saver(context);
+  context.FillRect(label_rect, kLabelBackgroundColor, AutoDarkMode::Disabled());
+  context.SetFillColor(Color::kWhite);
+  context.DrawBidiText(*font, text_run, text_origin, AutoDarkMode::Disabled());
+}
+
+}  // anonymous namespace
+
+// static
+String BoxFragmentPainter::AdLabelText(AdLabelTypes labels) {
+  // EnumSet iterates in enum order, so words appear in `AdLabelType` order
+  // regardless of the order they were added to `labels`.
+  StringBuilder builder;
+  for (AdLabelType label : labels) {
+    if (!builder.empty()) {
+      builder.Append(", ");
+    }
+    switch (label) {
+      case AdLabelType::kPopup:
+        builder.Append("popup");
+        break;
+      case AdLabelType::kSticky:
+        builder.Append("sticky");
+        break;
+      case AdLabelType::kVideo:
+        builder.Append("video");
+        break;
+    }
+  }
+  return builder.ReleaseString();
+}
+
+// static
+void BoxFragmentPainter::PaintAdHighlightIfNeeded(
+    const PaintInfo& paint_info,
+    const PhysicalOffset& paint_offset,
+    const PhysicalBoxFragment& fragment,
+    const DisplayItemClient& display_item_client,
+    PaintPhase phase) {
+  // The highlight is an overlay, so it should only be painted during the
+  // foreground phase, after all element content is drawn.
+  if (phase != PaintPhase::kForeground) {
+    return;
+  }
+
+  const LayoutObject* layout_object = fragment.GetLayoutObject();
+  if (!layout_object) {
+    return;
+  }
+
+  Element* element = DynamicTo<Element>(layout_object->GetNode());
+  if (!element) {
+    return;
+  }
+
+  if (!element->ShouldHighlightAd()) {
+    return;
+  }
+
+  // Get the bounds of the fragment to paint the overlay over.
+  gfx::Rect paint_rect(
+      ToEnclosingRect(PhysicalRect(paint_offset, fragment.Size())));
+
+  // Check if we can use a cached version of this display item.
+  if (DrawingRecorder::UseCachedDrawingIfPossible(paint_info.context,
+                                                  display_item_client,
+                                                  DisplayItem::kFrameOverlay)) {
+    return;
+  }
+
+  // Record these draw operations as a single display item.
+  DrawingRecorder ad_highlight_recorder(paint_info.context, display_item_client,
+                                        DisplayItem::kFrameOverlay, paint_rect);
+
+  GraphicsContext& context = paint_info.context;
+
+  // Paint a red tint overlay.
+  {
+    Color red_overlay(255, 0, 0, 128);
+    context.FillRect(paint_rect, red_overlay, AutoDarkMode::Disabled(),
+                     SkBlendMode::kHardLight);
+  }
+
+  // Ads detected as a notable kind (popup, sticky, video) get an additional
+  // label in the top-right corner of the highlight listing those kinds, e.g.
+  // "sticky" or "popup, video". An ad of several kinds gets one combined label,
+  // not one per kind.
+  if (base::FeatureList::IsEnabled(features::kAdHighlightLabel)) {
+    AdLabelTypes labels;
+    if (element->IsOverlayPopupAd()) {
+      labels.Put(AdLabelType::kPopup);
+    }
+    if (element->IsStickyAd()) {
+      labels.Put(AdLabelType::kSticky);
+    }
+    if (element->IsVideoAd()) {
+      labels.Put(AdLabelType::kVideo);
+    }
+    if (!labels.empty()) {
+      PaintAdLabel(context, paint_rect,
+                   element->GetDocument().GetStyleEngine().GetFontSelector(),
+                   labels);
+    }
+  }
+
+  // Paint an "AD" text overlay.
+  {
+    DEFINE_STATIC_LOCAL(SkPath, ad_label_path, ());
+
+    // Check if we have parsed the path yet.
+    if (ad_label_path.isEmpty()) {
+      const char kAdLabelSvgPath[] =
+          "M36.6 62H21.9l-2.3 6.6H10.1L23.6 32.2h11.2L48.4 "
+          "68.7H38.9zm-12.3-6.7h10L 29.3 40.8zM62.6 39.3v22.2h3.4q5.7 0 "
+          "8.8-2.8 3-2.9 3-8.3 0-5.4-3-8.3-3-2.8-8.8-2.8zM53.2 32.2h9.9q8.3 0 "
+          "12.4 1.2 4.1 1.2 7 4 2.5 2.5 3.8 5.7 1.2 3.2 1.2 7.3 0 4.1-1.2 "
+          "7.4-1.3 3.2-3.8 5.7-3 2.8-7 4-4.1 1.2-12.3 1.2h-9.9z";
+
+      bool success =
+          SkParsePath::FromSVGString(kAdLabelSvgPath, &ad_label_path);
+
+      DCHECK(success) << "Internal Ad Highlight SVG string failed to parse.";
+    }
+
+    // Calculate the scale and offset to fit the 100x100 SVG path within
+    // the element's paint_rect, matching CSS
+    // 'preserveAspectRatio="xMidYMid meet"'.
+    const float kViewBoxSize = 100.0f;
+    float target_width = paint_rect.width();
+    float target_height = paint_rect.height();
+
+    // 'meet': Scale down to fit, preserving aspect ratio.
+    float scale =
+        std::min(target_width / kViewBoxSize, target_height / kViewBoxSize);
+
+    // Don't render the label if it's too small to be legible.
+    const float kMinPixelHeight = 10.0f;
+    float scaled_box_height = kViewBoxSize * scale;
+    if (scaled_box_height < kMinPixelHeight) {
+      return;
+    }
+
+    // 'xMidYMid': Center the scaled SVG path within the target rect.
+    float scaled_box_width = kViewBoxSize * scale;
+    float offset_x = paint_rect.x() + (target_width - scaled_box_width) / 2.0f;
+    float offset_y =
+        paint_rect.y() + (target_height - scaled_box_height) / 2.0f;
+
+    // Create the transformation matrix:
+    // 1. Scale the 100x100 path down.
+    // 2. Translate it to the center of the paint_rect.
+    AffineTransform transform;
+    transform.Translate(offset_x, offset_y);
+    transform.Scale(scale);
+
+    // Set up paint flags for the text.
+    // Corresponds to CSS: fill="#fff" opacity=".8"
+    cc::PaintFlags ad_label_flags;
+    ad_label_flags.setStyle(cc::PaintFlags::kFill_Style);
+    ad_label_flags.setAntiAlias(true);
+    ad_label_flags.setColor(SkColorSetARGB(204, 255, 255, 255));
+
+    // Apply the transform and draw the path.
+    GraphicsContextStateSaver state_saver(context);
+    context.ConcatCTM(transform);
+    context.DrawPath(ad_label_path, ad_label_flags, AutoDarkMode::Disabled());
+  }
+}
+
+PhysicalRect BoxFragmentPainter::InkOverflowIncludingFilters() const {
+  if (box_item_) {
+    return To<LayoutBoxModelObject>(GetPhysicalFragment().GetLayoutObject())
+        ->ApplyFiltersToRect(box_item_->SelfInkOverflowRect());
+  }
+  const auto& fragment = GetPhysicalFragment();
+  DCHECK(!fragment.IsInlineBox());
+  return To<LayoutBoxModelObject>(fragment.GetLayoutObject())
+      ->VisualOverflowRectIncludingFilters();
+}
+
+InlinePaintContext& BoxFragmentPainter::EnsureInlineContext() {
+  if (!inline_context_)
+    inline_context_ = &inline_context_storage_.emplace();
+  return *inline_context_;
+}
+
+void BoxFragmentPainter::PaintFragment(const PhysicalBoxFragment& fragment,
+                                       const PaintInfo& paint_info) {
   if (fragment.CanTraverse()) {
     BoxFragmentPainter(fragment).Paint(paint_info);
     return;
   }
 
-  if (!fragment.IsFirstForNode() && !CanPaintMultipleFragments(fragment))
+  if (fragment.IsHiddenDueToLayout() ||
+      (!fragment.IsFirstForNode() && !CanPaintMultipleFragments(fragment))) {
     return;
+  }
 
   // We are about to enter legacy paint code. This means that the node is
   // monolithic. However, that doesn't necessarily mean that it only has one
@@ -395,52 +804,8 @@ void PaintFragment(const PhysicalBoxFragment& fragment,
   }
 }
 
-bool ShouldDelegatePaintingToViewTransition(const PhysicalBoxFragment& fragment,
-                                            PaintPhase paint_phase) {
-  if (!fragment.GetLayoutObject()) {
-    return false;
-  }
-
-  switch (paint_phase) {
-    case PaintPhase::kSelfBlockBackgroundOnly:
-    case PaintPhase::kSelfOutlineOnly:
-      return ViewTransitionUtils::
-          ShouldDelegateEffectsAndBoxDecorationsToViewTransitionGroup(
-              *fragment.GetLayoutObject());
-    case PaintPhase::kBlockBackground:
-    case PaintPhase::kDescendantBlockBackgroundsOnly:
-    case PaintPhase::kForcedColorsModeBackplate:
-    case PaintPhase::kFloat:
-    case PaintPhase::kForeground:
-    case PaintPhase::kOutline:
-    case PaintPhase::kDescendantOutlinesOnly:
-    case PaintPhase::kOverlayOverflowControls:
-    case PaintPhase::kSelectionDragImage:
-    case PaintPhase::kTextClip:
-    case PaintPhase::kMask:
-      return false;
-  }
-}
-
-}  // anonymous namespace
-
-PhysicalRect BoxFragmentPainter::InkOverflowIncludingFilters() const {
-  if (box_item_)
-    return box_item_->SelfInkOverflowRect();
-  const auto& fragment = GetPhysicalFragment();
-  DCHECK(!fragment.IsInlineBox());
-  return To<LayoutBox>(fragment.GetLayoutObject())
-      ->VisualOverflowRectIncludingFilters();
-}
-
-InlinePaintContext& BoxFragmentPainter::EnsureInlineContext() {
-  if (!inline_context_)
-    inline_context_ = &inline_context_storage_.emplace();
-  return *inline_context_;
-}
-
 void BoxFragmentPainter::Paint(const PaintInfo& paint_info) {
-  if (GetPhysicalFragment().IsHiddenForPaint()) {
+  if (GetPhysicalFragment().IsHiddenDueToLayout()) {
     return;
   }
   auto* layout_object = box_fragment_.GetLayoutObject();
@@ -449,7 +814,10 @@ void BoxFragmentPainter::Paint(const PaintInfo& paint_info) {
       paint_info.phase != PaintPhase::kOverlayOverflowControls) {
     PaintAllPhasesAtomically(paint_info);
   } else if (layout_object && layout_object->IsSVGForeignObject()) {
-    ScopedSVGPaintState paint_state(*layout_object, paint_info);
+    // SVG foreign object paints its filter as part of PaintLayerPainter.
+    ScopedSVGPaintState paint_state(
+        *layout_object, paint_info,
+        {ScopedSVGPaintState::PaintComponent::kContent});
     PaintTiming::From(layout_object->GetDocument()).MarkFirstContentfulPaint();
     PaintInternal(paint_info);
   } else {
@@ -513,19 +881,23 @@ void BoxFragmentPainter::PaintInternal(const PaintInfo& paint_info) {
     // We need to call PaintObject twice: one for painting background in the
     // border box space, and the other for painting background in the scrolling
     // contents space.
+    // If there's overflow, we paint the gap decorations in the scrolling
+    // contents space, so we skip painting them in the first call to
+    // `PaintObject`.
     const LayoutBox& box = To<LayoutBox>(*box_fragment_.GetLayoutObject());
     auto paint_location = box.GetBackgroundPaintLocation();
     if (!(paint_location & kBackgroundPaintInBorderBoxSpace))
       info.SetSkipsBackground(true);
+    bool has_overflow = box.ScrollsOverflow();
+    info.SetSkipsGapDecorations(has_overflow);
     PaintObject(info, paint_offset);
     info.SetSkipsBackground(false);
+    info.SetSkipsGapDecorations(false);
 
-    if ((RuntimeEnabledFeatures::HitTestOpaquenessEnabled() &&
-         // We need to record hit test data for the scrolling contents.
-         box.ScrollsOverflow()) ||
+    // We need to record hit test data for the scrolling contents.
+    if (box.ScrollsOverflow() ||
         (paint_location & kBackgroundPaintInContentsSpace)) {
       if (!(paint_location & kBackgroundPaintInContentsSpace)) {
-        DCHECK(RuntimeEnabledFeatures::HitTestOpaquenessEnabled());
         info.SetSkipsBackground(true);
       }
       // If possible, paint overflow controls before scrolling background to
@@ -533,16 +905,20 @@ void BoxFragmentPainter::PaintInternal(const PaintInfo& paint_info) {
       // into the same layer. The function checks if it's appropriate to paint
       // overflow controls now.
       painted_overflow_controls = PaintOverflowControls(info, paint_offset);
-
+      info.SetSkipsGapDecorations(!has_overflow);
       info.SetIsPaintingBackgroundInContentsSpace(true);
       PaintObject(info, paint_offset);
       info.SetIsPaintingBackgroundInContentsSpace(false);
       info.SetSkipsBackground(false);
+      info.SetSkipsGapDecorations(false);
     }
 
     if (ShouldPaintDescendantBlockBackgrounds(original_phase))
       info.phase = PaintPhase::kDescendantBlockBackgroundsOnly;
   }
+
+  LocalFrame* frame = box_fragment_.GetLayoutObject()->GetFrame();
+  CaretShape shape = frame->Selection().GetCaretShape();
 
   if (original_phase != PaintPhase::kSelfBlockBackgroundOnly &&
       original_phase != PaintPhase::kSelfOutlineOnly &&
@@ -553,6 +929,17 @@ void BoxFragmentPainter::PaintInternal(const PaintInfo& paint_info) {
         !box_fragment_.GetLayoutObject()->IsBox()) {
       PaintObject(info, paint_offset);
     } else {
+      // Paint the caret before text when caret-shape is block as text insertion
+      // of block caret is a rectangle overlapping the visible text character.
+      // If the caret's node's fragment's containing block is this block, and
+      // the paint action is PaintPhaseForeground, then paint the caret.
+      if (original_phase == PaintPhase::kForeground &&
+          shape == CaretShape::kBlock) {
+        if (!recorder) [[likely]] {
+          DCHECK(!text_combine || !text_combine->NeedsAffineTransformInPaint());
+          PaintCaretsIfNeeded(paint_state, paint_info, paint_offset);
+        }
+      }
       ScopedBoxContentsPaintState contents_paint_state(
           paint_state, To<LayoutBox>(*box_fragment_.GetLayoutObject()));
       PaintObject(contents_paint_state.GetPaintInfo(),
@@ -560,9 +947,9 @@ void BoxFragmentPainter::PaintInternal(const PaintInfo& paint_info) {
     }
   }
 
-  // If the caret's node's fragment's containing block is this block, and
-  // the paint action is PaintPhaseForeground, then paint the caret.
-  if (original_phase == PaintPhase::kForeground) {
+  // Paint the caret when the shape is bar or underscore.
+  if (original_phase == PaintPhase::kForeground &&
+      shape != CaretShape::kBlock) {
     if (!recorder) [[likely]] {
       DCHECK(!text_combine || !text_combine->NeedsAffineTransformInPaint());
       PaintCaretsIfNeeded(paint_state, paint_info, paint_offset);
@@ -597,6 +984,10 @@ void BoxFragmentPainter::PaintInternal(const PaintInfo& paint_info) {
     info.phase = original_phase;
     PaintOverflowControls(info, paint_offset);
   }
+
+  // Paint the ad highlight last.
+  PaintAdHighlightIfNeeded(info, paint_offset, box_fragment_,
+                           GetDisplayItemClient(), original_phase);
 }
 
 bool BoxFragmentPainter::PaintOverflowControls(
@@ -651,8 +1042,9 @@ void BoxFragmentPainter::PaintObject(const PaintInfo& paint_info,
                                    suppress_box_decoration_background);
     }
     // We're done. We don't bother painting any children.
-    if (paint_phase == PaintPhase::kSelfBlockBackgroundOnly)
+    if (paint_phase == PaintPhase::kSelfBlockBackgroundOnly) {
       return;
+    }
   }
 
   if (paint_phase == PaintPhase::kMask && is_visible) {
@@ -670,8 +1062,9 @@ void BoxFragmentPainter::PaintObject(const PaintInfo& paint_info,
             .AddURLRectIfNeeded(paint_info, paint_offset);
       }
     }
-    if (is_visible && fragment.HasExtraMathMLPainting())
+    if (is_visible && fragment.HasExtraMathMLPainting()) {
       MathMLPainter(fragment).Paint(paint_info, paint_offset);
+    }
   }
 
   // Paint children.
@@ -679,12 +1072,6 @@ void BoxFragmentPainter::PaintObject(const PaintInfo& paint_info,
       (!fragment.Children().empty() || fragment.HasItems() ||
        inline_box_cursor_) &&
       !paint_info.DescendantPaintingBlocked()) {
-    if (paint_phase == PaintPhase::kDescendantBlockBackgroundsOnly &&
-        is_visible && fragment.IsCSSBox() && style.HasColumnRule())
-        [[unlikely]] {
-      PaintColumnRules(paint_info, paint_offset);
-    }
-
     if (paint_phase != PaintPhase::kFloat) {
       if (inline_box_cursor_) [[unlikely]] {
         // Use the descendants cursor for this painter if it is given.
@@ -756,8 +1143,17 @@ void BoxFragmentPainter::PaintCaretsIfNeeded(
   }
 
   LocalFrame* frame = box_fragment_.GetLayoutObject()->GetFrame();
-  if (ShouldPaintCursorCaret(box_fragment_))
-    frame->Selection().PaintCaret(paint_info.context, paint_offset);
+  if (ShouldPaintCursorCaret(box_fragment_)) {
+    PhysicalOffset block_offset;
+    if (const auto* caret_block = GetLayoutCaretBlockFromInnerEditor(
+            box_fragment_.GetLayoutObject())) {
+      block_offset = caret_block->LocalToAncestorPoint(
+          PhysicalOffset(),
+          To<LayoutBoxModelObject>(box_fragment_.GetLayoutObject()));
+    }
+    frame->Selection().PaintCaret(paint_info.context,
+                                  paint_offset + block_offset);
+  }
 
   if (ShouldPaintDragCaret(box_fragment_)) {
     frame->GetPage()->GetDragCaret().PaintDragCaret(frame, paint_info.context,
@@ -807,8 +1203,11 @@ void BoxFragmentPainter::PaintLineBoxes(const PaintInfo& paint_info,
   EnsureInlineContext();
   InlineCursor children(box_fragment_, *items_);
   std::optional<ScopedSVGPaintState> paint_state;
-  if (box_fragment_.IsSvgText())
-    paint_state.emplace(*box_fragment_.GetLayoutObject(), paint_info);
+  if (box_fragment_.IsSvgText()) {
+    // This uses all components as the SVG text fragment paints its own filter.
+    paint_state.emplace(*box_fragment_.GetLayoutObject(), paint_info,
+                        ScopedSVGPaintState::PaintBehavior::All());
+  }
 
   PaintInfo child_paint_info(paint_info.ForDescendants());
 
@@ -832,8 +1231,8 @@ void BoxFragmentPainter::PaintLineBoxes(const PaintInfo& paint_info,
   if (child_paint_info.phase == PaintPhase::kForeground &&
       child_paint_info.ShouldAddUrlMetadata()) {
     // TODO(crbug.com/1392701): Avoid walking the LayoutObject tree (which is
-    // what AddURLRectsForInlineChildrenRecursively() does). We should walk the
-    // fragment tree instead (if we can figure out how to deal with culled
+    // what AddURLRectsForInlineChildrenRecursively() does). We should walk
+    // the fragment tree instead (if we can figure out how to deal with culled
     // inlines - or get rid of them). Walking the LayoutObject tree means that
     // we'll visit every link in the container for each fragment generated,
     // leading to duplicate entries. This is only fine as long as the absolute
@@ -848,8 +1247,9 @@ void BoxFragmentPainter::PaintLineBoxes(const PaintInfo& paint_info,
   }
 
   // If we have no lines then we have no work to do.
-  if (!children)
+  if (!children) {
     return;
+  }
 
   if (child_paint_info.phase == PaintPhase::kForcedColorsModeBackplate &&
       box_fragment_.GetDocument().InForcedColorsMode()) {
@@ -920,9 +1320,30 @@ void BoxFragmentPainter::PaintBlockChildren(const PaintInfo& paint_info,
   PaintInfo paint_info_for_descendants = paint_info.ForDescendants();
   for (const PhysicalFragmentLink& child : box_fragment_.Children()) {
     const PhysicalFragment& child_fragment = *child;
+    CHECK(!child_fragment.IsLayoutObjectDestroyedOrMoved());
     DCHECK(child_fragment.IsBox());
-    if (child_fragment.HasSelfPaintingLayer() || child_fragment.IsFloating())
+    if (child_fragment.HasSelfPaintingLayer()) {
+      if (paint_info.phase != PaintPhase::kTextClip) {
+        // Replaced normal flow stacking contexts (like <video>) need to be
+        // painted inline to maintain correct paint order with siblings.
+        // They will be skipped in PaintLayerPainter::PaintChildren.
+        MaybePaintReplacedNormalFlowInline(child_fragment, paint_info);
+      } else if (!child_fragment.IsFloating()) {
+        // Self-painting-layer descendants are skipped by the layer-tree walk
+        // during kTextClip, so visit them here to get their glyphs into the
+        // mask. The mask is pure text geometry, so don't apply the
+        // descendant's opacity (or other compositing effects): that's not part
+        // of the "geometry of the text" and would wrongly dim the ancestor's
+        // revealed background.
+        BoxFragmentPainter(To<PhysicalBoxFragment>(child_fragment))
+            .PaintObject(paint_info_for_descendants,
+                         paint_offset + child.offset);
+      }
       continue;
+    }
+    if (child_fragment.IsFloating()) {
+      continue;
+    }
     PaintBlockChild(child, paint_info, paint_info_for_descendants,
                     paint_offset);
   }
@@ -971,6 +1392,7 @@ void BoxFragmentPainter::PaintFloatingItems(const PaintInfo& paint_info,
   while (*cursor) {
     const FragmentItem* item = cursor->Current().Item();
     DCHECK(item);
+    CHECK(!item->IsLayoutObjectDestroyedOrMoved());
     const PhysicalBoxFragment* child_fragment = item->BoxFragment();
     if (!child_fragment) {
       cursor->MoveToNext();
@@ -993,7 +1415,7 @@ void BoxFragmentPainter::PaintFloatingItems(const PaintInfo& paint_info,
 }
 
 void BoxFragmentPainter::PaintFloatingChildren(
-    const PhysicalFragment& container,
+    const PhysicalBoxFragment& container,
     const PaintInfo& paint_info) {
   DCHECK(container.HasFloatingDescendantsForPaint());
   const PaintInfo* local_paint_info = &paint_info;
@@ -1009,6 +1431,7 @@ void BoxFragmentPainter::PaintFloatingChildren(
 
   for (const PhysicalFragmentLink& child : container.Children()) {
     const PhysicalFragment& child_fragment = *child;
+    CHECK(!child_fragment.IsLayoutObjectDestroyedOrMoved());
     if (child_fragment.HasSelfPaintingLayer())
       continue;
 
@@ -1031,26 +1454,30 @@ void BoxFragmentPainter::PaintFloatingChildren(
     if (!child_fragment.HasFloatingDescendantsForPaint())
       continue;
 
-    if (child_fragment.HasNonVisibleOverflow()) {
-      // We need to properly visit this fragment for painting, rather than
-      // jumping directly to its children (which is what we normally do when
-      // looking for floats), in order to set up the clip rectangle.
-      BoxFragmentPainter(To<PhysicalBoxFragment>(child_fragment))
-          .Paint(*local_paint_info);
+    const auto* box_child_fragment =
+        DynamicTo<PhysicalBoxFragment>(&child_fragment);
+    if (!box_child_fragment) {
       continue;
     }
 
-    if (child_fragment.IsFragmentainerBox()) {
+    if (box_child_fragment->HasNonVisibleOverflow()) {
+      // We need to properly visit this fragment for painting, rather than
+      // jumping directly to its children (which is what we normally do when
+      // looking for floats), in order to set up the clip rectangle.
+      BoxFragmentPainter(*box_child_fragment).Paint(*local_paint_info);
+      continue;
+    }
+
+    if (box_child_fragment->IsFragmentainerBox()) {
       // This is a fragmentainer, and when node inside a fragmentation context
       // paints multiple block fragments, we need to distinguish between them
-      // somehow, for paint caching to work. Therefore, establish a display item
-      // scope here.
-      unsigned identifier = FragmentainerUniqueIdentifier(
-          To<PhysicalBoxFragment>(child_fragment));
+      // somehow, for paint caching to work. Therefore, establish a display
+      // item scope here.
+      unsigned identifier = FragmentainerUniqueIdentifier(*box_child_fragment);
       ScopedDisplayItemFragment scope(paint_info.context, identifier);
-      PaintFloatingChildren(child_fragment, *local_paint_info);
+      PaintFloatingChildren(*box_child_fragment, *local_paint_info);
     } else {
-      PaintFloatingChildren(child_fragment, *local_paint_info);
+      PaintFloatingChildren(*box_child_fragment, *local_paint_info);
     }
   }
 
@@ -1060,21 +1487,18 @@ void BoxFragmentPainter::PaintFloatingChildren(
   // inline formatting context when fragmented, we should only have to one of
   // these things; either walk the inline items, OR walk the box fragment
   // children (above).
-  if (const PhysicalBoxFragment* box =
-          DynamicTo<PhysicalBoxFragment>(&container)) {
-    if (const FragmentItems* items = box->Items()) {
-      InlineCursor cursor(*box, *items);
-      PaintFloatingItems(*local_paint_info, &cursor);
-      return;
-    }
-    if (inline_box_cursor_) {
-      DCHECK(box->IsInlineBox());
-      InlineCursor descendants = inline_box_cursor_->CursorForDescendants();
-      PaintFloatingItems(*local_paint_info, &descendants);
-      return;
-    }
-    DCHECK(!box->IsInlineBox());
+  if (const FragmentItems* items = container.Items()) {
+    InlineCursor cursor(container, *items);
+    PaintFloatingItems(*local_paint_info, &cursor);
+    return;
   }
+  if (inline_box_cursor_) {
+    DCHECK(container.IsInlineBox());
+    InlineCursor descendants = inline_box_cursor_->CursorForDescendants();
+    PaintFloatingItems(*local_paint_info, &descendants);
+    return;
+  }
+  DCHECK(!container.IsInlineBox());
 }
 
 void BoxFragmentPainter::PaintFloats(const PaintInfo& paint_info) {
@@ -1117,7 +1541,6 @@ void BoxFragmentPainter::PaintBoxDecorationBackground(
     const PaintInfo& paint_info,
     const PhysicalOffset& paint_offset,
     bool suppress_box_decoration_background) {
-  // TODO(mstensho): Break dependency on LayoutObject functionality.
   const LayoutObject& layout_object = *box_fragment_.GetLayoutObject();
 
   if (IsA<LayoutView>(layout_object) ||
@@ -1168,11 +1591,17 @@ void BoxFragmentPainter::PaintBoxDecorationBackground(
         visual_rect, paint_rect, *background_client);
 
     Element* element = DynamicTo<Element>(layout_object.GetNode());
-    if (element && element->GetRegionCaptureCropId()) {
-      paint_info.context.GetPaintController().RecordRegionCaptureData(
-          *background_client, *(element->GetRegionCaptureCropId()),
-          ToPixelSnappedRect(paint_rect));
-    }
+    RecordRegionCaptureAndTrackedElementData(element, paint_info, paint_rect,
+                                             *background_client);
+  }
+
+  if (!suppress_box_decoration_background && box_fragment_.GetGapGeometry() &&
+      !paint_info.ShouldSkipGapDecorations()) {
+    // TODO(crbug.com/357648037): Currently painting gap decorations after
+    // the background and borders. This is likely to change following the
+    // resolution of the paint order issue for gap decorations.
+    PaintGapDecorations(paint_info, paint_offset, background_client,
+                        contents_paint_state);
   }
 
   if (ShouldRecordHitTestData(paint_info)) {
@@ -1251,7 +1680,8 @@ void BoxFragmentPainter::PaintCompositeBackgroundAttachmentFixed(
           .Effect());
   const ScrollableArea* layout_viewport = box.GetFrameView()->LayoutViewport();
   DCHECK(layout_viewport);
-  gfx::Rect background_rect(layout_viewport->VisibleContentRect().size());
+  gfx::Rect background_rect(
+      layout_viewport->VisibleContentRect(kExcludeScrollbars).size());
   ScopedPaintChunkProperties fixed_background_properties(
       paint_info.context.GetPaintController(), state, background_client,
       DisplayItem::kFixedAttachmentBackground);
@@ -1305,6 +1735,76 @@ void BoxFragmentPainter::PaintBoxDecorationBackgroundWithDecorationData(
   }
 }
 
+void BoxFragmentPainter::PaintGapDecorations(
+    const PaintInfo& paint_info,
+    const PhysicalOffset& paint_offset,
+    const DisplayItemClient* background_client,
+    const std::optional<ScopedBoxContentsPaintState>& contents_paint_state) {
+  const GapGeometry* gap_geometry = box_fragment_.GetGapGeometry();
+  CHECK(gap_geometry);
+  CHECK(background_client);
+  PhysicalRect paint_rect;
+  gfx::Rect visual_rect;
+
+  const LayoutObject& layout_object = *box_fragment_.GetLayoutObject();
+  const LayoutBox& layout_box = To<LayoutBox>(layout_object);
+
+  std::optional<ScopedBoxContentsPaintState> contents_paint_state_for_hidden;
+  // We only want to create a ScopedBoxContentsPaintState for painting gap
+  // decorations when we don't already have created one for background, since we
+  // create them in the same manner and don't want to duplicate paint chunks.
+  // This boils down to only creating one when we are in overflow: hidden, which
+  // is when GapDecorations need it but background doesn't
+  if (layout_box.IsScrollContainer() && !contents_paint_state) {
+    contents_paint_state_for_hidden.emplace(
+        paint_info, paint_offset, layout_box, box_fragment_.GetFragmentData());
+
+    // For the case where we are painting the decorations in the contents
+    // space, we need to use the overflow rect size for the scrollable extent.
+    paint_rect.size = layout_box.ScrollableOverflowRect().size;
+    paint_rect.offset = contents_paint_state_for_hidden->PaintOffset();
+
+    visual_rect = layout_box.GetScrollableArea()->ScrollingBackgroundVisualRect(
+        paint_offset);
+  } else {
+    paint_rect.offset = paint_offset;
+    paint_rect.size = box_fragment_.Size();
+    visual_rect = VisualRect(paint_offset);
+  }
+
+  const PaintInfo* final_paint_info = &paint_info;
+  if (contents_paint_state_for_hidden) {
+    final_paint_info = &contents_paint_state_for_hidden->GetPaintInfo();
+  } else if (contents_paint_state) {
+    final_paint_info = &contents_paint_state->GetPaintInfo();
+  }
+
+  if (DrawingRecorder::UseCachedDrawingIfPossible(final_paint_info->context,
+                                                  *background_client,
+                                                  DisplayItem::kGapRules)) {
+    return;
+  }
+
+  DrawingRecorder recorder(final_paint_info->context, *background_client,
+                           DisplayItem::kGapRules, visual_rect);
+
+  ERuleOverlap paint_order = box_fragment_.Style().RuleOverlap();
+  // `rule-overlap` dictates whether to paint the columns over the
+  // rows, or the rows over the columns. The default is to paint the rows over
+  // the columns.
+  if (paint_order == ERuleOverlap::kColumnOverRow) {
+    GapDecorationsPainter(box_fragment_)
+        .Paint(kForRows, *final_paint_info, paint_rect, *gap_geometry);
+    GapDecorationsPainter(box_fragment_)
+        .Paint(kForColumns, *final_paint_info, paint_rect, *gap_geometry);
+  } else {
+    GapDecorationsPainter(box_fragment_)
+        .Paint(kForColumns, *final_paint_info, paint_rect, *gap_geometry);
+    GapDecorationsPainter(box_fragment_)
+        .Paint(kForRows, *final_paint_info, paint_rect, *gap_geometry);
+  }
+}
+
 // TODO(kojii): This logic is kept in sync with BoxPainter. Not much efforts to
 // eliminate LayoutObject dependency were done yet.
 void BoxFragmentPainter::PaintBoxDecorationBackgroundWithRectImpl(
@@ -1319,7 +1819,9 @@ void BoxFragmentPainter::PaintBoxDecorationBackgroundWithRectImpl(
   GraphicsContextStateSaver state_saver(paint_info.context, false);
 
   if (box_decoration_data.ShouldPaintShadow()) {
-    PaintNormalBoxShadow(paint_info, paint_rect, style,
+    std::optional<BorderShapeReferenceRects> border_shape_rects =
+        ComputeBorderShapeReferenceRects(paint_rect, style, layout_object);
+    PaintNormalBoxShadow(paint_info, paint_rect, style, border_shape_rects,
                          box_fragment_.SidesToInclude(),
                          !box_decoration_data.ShouldPaintBackground());
   }
@@ -1329,9 +1831,10 @@ void BoxFragmentPainter::PaintBoxDecorationBackgroundWithRectImpl(
       BleedAvoidanceIsClipping(
           box_decoration_data.GetBackgroundBleedAvoidance())) {
     state_saver.Save();
-    FloatRoundedRect border = RoundedBorderGeometry::PixelSnappedRoundedBorder(
+
+    ContouredRect border = ContouredBorderGeometry::PixelSnappedContouredBorder(
         style, paint_rect, box_fragment_.SidesToInclude());
-    paint_info.context.ClipRoundedRect(border);
+    paint_info.context.ClipContouredRect(border);
 
     if (box_decoration_data.GetBackgroundBleedAvoidance() ==
         kBackgroundBleedClipLayer) {
@@ -1340,7 +1843,8 @@ void BoxFragmentPainter::PaintBoxDecorationBackgroundWithRectImpl(
     }
   }
 
-  gfx::Rect snapped_paint_rect = ToPixelSnappedRect(paint_rect);
+  gfx::Rect snapped_paint_rect =
+      ThemePainter::SnapRectForPaint(paint_rect, style.EffectiveAppearance());
   ThemePainter& theme_painter = LayoutTheme::GetTheme().Painter();
   bool theme_painted =
       box_decoration_data.HasAppearance() &&
@@ -1370,7 +1874,10 @@ void BoxFragmentPainter::PaintBoxDecorationBackgroundWithRectImpl(
       BoxPainterBase::PaintInsetBoxShadowWithInnerRect(paint_info, inner_rect,
                                                        style);
     } else {
+      std::optional<BorderShapeReferenceRects> border_shape_rects =
+          ComputeBorderShapeReferenceRects(paint_rect, style, layout_object);
       PaintInsetBoxShadowWithBorderRect(paint_info, paint_rect, style,
+                                        border_shape_rects,
                                         box_fragment_.SidesToInclude());
     }
   }
@@ -1387,10 +1894,13 @@ void BoxFragmentPainter::PaintBoxDecorationBackgroundWithRectImpl(
     if (!theme_painted) {
       Node* generating_node = layout_object.GeneratingNode();
       const Document& document = layout_object.GetDocument();
+      std::optional<BorderShapeReferenceRects> border_shape_rects =
+          ComputeBorderShapeReferenceRects(paint_rect, style, layout_object);
       PaintBorder(*box_fragment_.GetLayoutObject(), document, generating_node,
                   paint_info, paint_rect, style,
                   box_decoration_data.GetBackgroundBleedAvoidance(),
-                  box_fragment_.SidesToInclude());
+                  box_fragment_.SidesToInclude(),
+                  border_shape_rects ? &*border_shape_rects : nullptr);
     }
   }
 
@@ -1404,6 +1914,7 @@ void BoxFragmentPainter::PaintBoxDecorationBackgroundForBlockInInline(
     const PhysicalOffset& paint_offset) {
   while (*children) {
     const FragmentItem* item = children->Current().Item();
+    CHECK(!item->IsLayoutObjectDestroyedOrMoved());
     if (const PhysicalLineBoxFragment* line = item->LineBoxFragment()) {
       if (!line->IsBlockInInline()) {
         children->MoveToNextSkippingChildren();
@@ -1414,162 +1925,11 @@ void BoxFragmentPainter::PaintBoxDecorationBackgroundForBlockInInline(
         children->MoveToNextSkippingChildren();
         continue;
       }
-      if (fragment->IsBlockInInline() && !fragment->IsHiddenForPaint()) {
+      if (fragment->IsBlockInInline() && !fragment->IsHiddenDueToLayout()) {
         PaintBoxItem(*item, *fragment, *children, paint_info, paint_offset);
       }
     }
     children->MoveToNext();
-  }
-}
-
-void BoxFragmentPainter::PaintColumnRules(const PaintInfo& paint_info,
-                                          const PhysicalOffset& paint_offset) {
-  const ComputedStyle& style = box_fragment_.Style();
-  DCHECK(box_fragment_.IsCSSBox());
-  DCHECK(style.HasColumnRule());
-
-  // https://www.w3.org/TR/css-multicol-1/#propdef-column-rule-style
-  // interpret column-rule-style as in the collapsing border model
-  EBorderStyle rule_style =
-      ComputedStyle::CollapsedBorderStyle(style.ColumnRuleStyle());
-
-  if (DrawingRecorder::UseCachedDrawingIfPossible(paint_info.context,
-                                                  GetDisplayItemClient(),
-                                                  DisplayItem::kColumnRules))
-    return;
-
-  DrawingRecorder recorder(paint_info.context, GetDisplayItemClient(),
-                           DisplayItem::kColumnRules, gfx::Rect());
-
-  const Color& rule_color =
-      LayoutObject::ResolveColor(style, GetCSSPropertyColumnRuleColor());
-  LayoutUnit rule_thickness(style.ColumnRuleWidth());
-
-  // Count all the spanners
-  int span_count = 0;
-  for (const PhysicalFragmentLink& child : box_fragment_.Children()) {
-    if (!child->IsColumnBox()) {
-      span_count++;
-    }
-  }
-
-  PhysicalRect previous_column;
-  bool past_first_column_in_row = false;
-  AutoDarkMode auto_dark_mode(
-      PaintAutoDarkMode(style, DarkModeFilter::ElementRole::kBackground));
-  for (const PhysicalFragmentLink& child : box_fragment_.Children()) {
-    if (!child->IsColumnBox()) {
-      // Column spanner. Continue in the next row, if there are 2 columns or
-      // more there.
-      past_first_column_in_row = false;
-      previous_column = PhysicalRect();
-
-      span_count--;
-      CHECK_GE(span_count, 0);
-      continue;
-    }
-
-    PhysicalRect current_column(child.offset, child->Size());
-    if (!past_first_column_in_row) {
-      // Rules are painted *between* columns. Need to see if we have a second
-      // one before painting anything.
-      past_first_column_in_row = true;
-      previous_column = current_column;
-      continue;
-    }
-
-    PhysicalRect rule;
-    BoxSide box_side;
-    if (style.IsHorizontalWritingMode()) {
-      LayoutUnit center;
-      if (style.IsLeftToRightDirection()) {
-        center = (previous_column.X() + current_column.Right()) / 2;
-        box_side = BoxSide::kLeft;
-      } else {
-        center = (current_column.X() + previous_column.Right()) / 2;
-        box_side = BoxSide::kRight;
-      }
-
-      // Paint column rules as tall as the entire multicol container, but only
-      // when we're past all spanners.
-      LayoutUnit rule_length;
-      if (!span_count) {
-        const LayoutUnit column_box_bottom = box_fragment_.Size().height -
-                                             box_fragment_.Borders().bottom -
-                                             box_fragment_.Padding().bottom -
-                                             box_fragment_.OwnerLayoutBox()
-                                                 ->ComputeLogicalScrollbars()
-                                                 .block_end;
-        rule_length = column_box_bottom - previous_column.offset.top;
-        // For the case when the border or the padding is included in the
-        // multicol container.
-        // TODO(layout-dev): Get rid of this clamping, and fix any underlying
-        // issues
-        rule_length = std::max(rule_length, previous_column.Height());
-      } else {
-        rule_length = previous_column.Height();
-      }
-
-      DCHECK_GE(rule_length, current_column.Height());
-      rule.offset.top = previous_column.offset.top;
-      rule.size.height = rule_length;
-      rule.offset.left = center - rule_thickness / 2;
-      rule.size.width = rule_thickness;
-    } else {
-      // Vertical writing-mode.
-      const auto writing_direction = style.GetWritingDirection();
-      LayoutUnit center;
-      if (writing_direction.InlineEnd() == PhysicalDirection::kDown) {
-        // Top to bottom.
-        center = (previous_column.Y() + current_column.Bottom()) / 2;
-        box_side = BoxSide::kTop;
-      } else {
-        // Bottom to top.
-        center = (current_column.Y() + previous_column.Bottom()) / 2;
-        box_side = BoxSide::kBottom;
-      }
-
-      LayoutUnit rule_length;
-      LayoutUnit rule_left = previous_column.offset.left;
-      if (!span_count) {
-        if (writing_direction.BlockEnd() == PhysicalDirection::kRight) {
-          const LayoutUnit column_box_right = box_fragment_.Size().width -
-                                              box_fragment_.Borders().right -
-                                              box_fragment_.Padding().right -
-                                              box_fragment_.OwnerLayoutBox()
-                                                  ->ComputeLogicalScrollbars()
-                                                  .block_end;
-          rule_length = column_box_right - previous_column.offset.left;
-        } else {
-          // Vertical-rl or sideways-rl writing-mode
-          const LayoutUnit column_box_left = box_fragment_.ContentOffset().left;
-          rule_length = previous_column.Width() +
-                        (previous_column.offset.left - column_box_left);
-          rule_left = column_box_left;
-        }
-
-        // TODO(layout-dev): Get rid of this clamping, and fix any underlying
-        // issues
-        rule_length = std::max(rule_length, previous_column.Width());
-        rule_left = std::min(rule_left, previous_column.offset.left);
-      } else {
-        rule_length = previous_column.Width();
-      }
-
-      DCHECK_GE(rule_length, current_column.Width());
-      rule.offset.left = rule_left;
-      rule.size.width = rule_length;
-      rule.offset.top = center - rule_thickness / 2;
-      rule.size.height = rule_thickness;
-    }
-
-    rule.Move(paint_offset);
-    gfx::Rect snapped_rule = ToPixelSnappedRect(rule);
-    BoxBorderPainter::DrawBoxSide(paint_info.context, snapped_rule, box_side,
-                                  rule_color, rule_style, auto_dark_mode);
-    recorder.UniteVisualRect(snapped_rule);
-
-    previous_column = current_column;
   }
 }
 
@@ -1598,7 +1958,7 @@ void BoxFragmentPainter::PaintBackground(
       // If there's no such thing, we have nothing to paint.
       return;
     }
-    style_to_use = document.GetLayoutView()->Style();
+    style_to_use = &document.GetLayoutView()->Style();
     background_color_to_use =
         style_to_use->VisitedDependentColor(GetCSSPropertyBackgroundColor());
   }
@@ -1629,8 +1989,10 @@ void BoxFragmentPainter::PaintAllPhasesAtomically(const PaintInfo& paint_info) {
   local_paint_info.phase = PaintPhase::kBlockBackground;
   PaintInternal(local_paint_info);
 
-  local_paint_info.phase = PaintPhase::kForcedColorsModeBackplate;
-  PaintInternal(local_paint_info);
+  if (box_fragment_.GetDocument().InForcedColorsMode()) {
+    local_paint_info.phase = PaintPhase::kForcedColorsModeBackplate;
+    PaintInternal(local_paint_info);
+  }
 
   local_paint_info.phase = PaintPhase::kFloat;
   PaintInternal(local_paint_info);
@@ -1649,21 +2011,19 @@ void BoxFragmentPainter::PaintInlineItems(const PaintInfo& paint_info,
   while (*cursor) {
     const FragmentItem* item = cursor->CurrentItem();
     DCHECK(item);
-    if (item->IsLayoutObjectDestroyedOrMoved()) [[unlikely]] {
-      // TODO(crbug.com/1099613): This should not happen, as long as it is
-      // really layout-clean.
-      NOTREACHED();
-    }
+    CHECK(!item->IsLayoutObjectDestroyedOrMoved());
     switch (item->Type()) {
       case FragmentItem::kText:
       case FragmentItem::kGeneratedText:
-        if (!item->IsHiddenForPaint())
+        if (!item->IsHiddenDueToLayout()) {
           PaintTextItem(*cursor, paint_info, paint_offset, parent_offset);
+        }
         cursor->MoveToNext();
         break;
       case FragmentItem::kBox:
-        if (!item->IsHiddenForPaint())
+        if (!item->IsHiddenDueToLayout()) {
           PaintBoxItem(*item, *cursor, paint_info, paint_offset, parent_offset);
+        }
         cursor->MoveToNextSkippingChildren();
         break;
       case FragmentItem::kLine: {
@@ -1701,21 +2061,9 @@ inline void BoxFragmentPainter::PaintLineBox(
   ScopedDisplayItemFragment display_item_fragment(paint_info.context,
                                                   line_fragment_id);
 
-  bool paints_hit_test_data =
-      !RuntimeEnabledFeatures::HitTestOpaquenessEnabled() ||
-      !RuntimeEnabledFeatures::HitTestOpaquenessOmitLineBoxEnabled();
-  if (paints_hit_test_data && ShouldRecordHitTestData(paint_info)) {
-    ObjectPainter(*GetPhysicalFragment().GetLayoutObject())
-        .RecordHitTestData(paint_info, ToPixelSnappedRect(border_box),
-                           display_item_client);
-  }
-
   Element* element = DynamicTo<Element>(line_box_fragment.GetNode());
-  if (element && element->GetRegionCaptureCropId()) {
-    paint_info.context.GetPaintController().RecordRegionCaptureData(
-        display_item_client, *(element->GetRegionCaptureCropId()),
-        ToPixelSnappedRect(border_box));
-  }
+  RecordRegionCaptureAndTrackedElementData(element, paint_info, border_box,
+                                           display_item_client);
 
   // Paint the background of the `::first-line` line box.
   if (LineBoxFragmentPainter::NeedsPaint(line_box_fragment)) {
@@ -1733,6 +2081,7 @@ void BoxFragmentPainter::PaintLineBoxChildItems(
   for (; *children; children->MoveToNextSkippingChildren()) {
     const FragmentItem* child_item = children->CurrentItem();
     DCHECK(child_item);
+    CHECK(!child_item->IsLayoutObjectDestroyedOrMoved());
     if (child_item->IsFloating())
       continue;
 
@@ -1858,9 +2207,22 @@ void BoxFragmentPainter::PaintBoxItem(const FragmentItem& item,
   DCHECK_EQ(item.Type(), FragmentItem::kBox);
   DCHECK_EQ(&item, cursor.Current().Item());
   DCHECK_EQ(item.PostLayoutBoxFragment(), &child_fragment);
-  DCHECK(!child_fragment.IsHiddenForPaint());
-  if (child_fragment.HasSelfPaintingLayer() || child_fragment.IsFloating())
+  DCHECK(!child_fragment.IsHiddenDueToLayout());
+  if (child_fragment.HasSelfPaintingLayer()) {
+    if (paint_info.phase != PaintPhase::kTextClip) {
+      // Replaced normal flow stacking contexts (like <video>) need to be
+      // painted inline to maintain correct paint order with siblings.
+      // They will be skipped in PaintLayerPainter::PaintChildren.
+      MaybePaintReplacedNormalFlowInline(child_fragment, paint_info);
+      return;
+    }
+    // During kTextClip we fall through into self-painting-layer inline boxes
+    // (e.g. <span style="position:relative">) so their glyphs contribute to the
+    // text mask; the layer-tree walk has no kTextClip pass.
+  }
+  if (child_fragment.IsFloating()) {
     return;
+  }
 
   // Skip if this child does not intersect with CullRect.
   if (!paint_info.IntersectsCullRect(
@@ -1934,7 +2296,8 @@ bool BoxFragmentPainter::ShouldPaint(
   if (box_fragment_.IsPaginatedRoot())
     return true;
   return paint_state.LocalRectIntersectsCullRect(
-      box_fragment_.InkOverflowRect());
+      To<LayoutBoxModelObject>(box_fragment_.GetLayoutObject())
+          ->ApplyFiltersToRect(box_fragment_.InkOverflowRect()));
 }
 
 void BoxFragmentPainter::PaintTextClipMask(const PaintInfo& paint_info,
@@ -1943,7 +2306,10 @@ void BoxFragmentPainter::PaintTextClipMask(const PaintInfo& paint_info,
                                            bool object_has_multiple_boxes) {
   PaintInfo mask_paint_info(paint_info.context, CullRect(mask_rect),
                             PaintPhase::kTextClip,
-                            paint_info.DescendantPaintingBlocked());
+                            paint_info.DescendantPaintingBlocked(),
+                            paint_info.IsReadBackAllowedRendering()
+                                ? PaintFlag::kReadBackAllowedRendering
+                                : PaintFlag::kNoFlag);
   if (!object_has_multiple_boxes) {
     PaintObject(mask_paint_info, paint_offset);
     return;
@@ -1983,14 +2349,22 @@ PhysicalRect BoxFragmentPainter::AdjustRectForScrolledContent(
     const PhysicalRect& rect) const {
   const PhysicalBoxFragment& physical = GetPhysicalFragment();
 
+  // TODO(crbug.com/539155974): Properly snap to pixels.
   // Clip to the overflow area.
-  context.Clip(gfx::RectF(physical.OverflowClipRect(rect.offset)));
+  PhysicalRect clip_rect = physical.OverflowClipRect();
+  clip_rect.Move(rect.offset);
+  context.Clip(gfx::RectF(clip_rect));
 
   PhysicalRect scrolled_paint_rect = rect;
+
   // Adjust the paint rect to reflect a scrolled content box with borders at
   // the ends.
-  scrolled_paint_rect.offset -=
-      PhysicalOffset(physical.PixelSnappedScrolledContentOffset());
+  if (PaintLayerScrollableArea* scrollable_area =
+          To<LayoutBox>(physical.GetLayoutObject())->GetScrollableArea()) {
+    scrolled_paint_rect.offset -=
+        PhysicalOffset::FromPointFFloor(scrollable_area->ScrollPosition());
+  }
+
   scrolled_paint_rect.size =
       physical.ScrollSize() +
       PhysicalSize(borders.HorizontalSum(), borders.VerticalSum());
@@ -2001,14 +2375,15 @@ BoxPainterBase::FillLayerInfo BoxFragmentPainter::GetFillLayerInfo(
     const Color& color,
     const FillLayer& bg_layer,
     BackgroundBleedAvoidance bleed_avoidance,
-    bool is_painting_background_in_contents_space) const {
+    bool is_painting_background_in_contents_space,
+    PaintFlags paint_flags) const {
   const PhysicalBoxFragment& fragment = GetPhysicalFragment();
   return BoxPainterBase::FillLayerInfo(
       fragment.GetLayoutObject()->GetDocument(), fragment.Style(),
       fragment.IsScrollContainer(), color, bg_layer, bleed_avoidance,
       box_fragment_.SidesToInclude(),
       fragment.GetLayoutObject()->IsLayoutInline(),
-      is_painting_background_in_contents_space);
+      is_painting_background_in_contents_space, paint_flags);
 }
 
 template <typename T>
@@ -2029,8 +2404,11 @@ bool BoxFragmentPainter::HitTestContext::AddNodeToResultWithContentOffset(
     const PhysicalBoxFragment& container,
     const T& bounds_rect,
     PhysicalOffset offset) const {
-  if (container.IsScrollContainer())
-    offset += PhysicalOffset(container.PixelSnappedScrolledContentOffset());
+  if (container.IsScrollContainer()) {
+    offset += PhysicalOffset(To<LayoutBox>(*container.GetLayoutObject())
+                                 .GetScrollableArea()
+                                 ->PixelSnappedScrollOffset());
+  }
   return AddNodeToResult(node, &container, bounds_rect, offset);
 }
 
@@ -2080,28 +2458,43 @@ bool BoxFragmentPainter::NodeAtPoint(const HitTestContext& hit_test,
     // PaintLayer::HitTestFragmentsWithPhase() checked the fragments'
     // foreground rect for intersection if a layer is self painting,
     // so only do the overflow clip check here for non-self-painting layers.
-    if (!box_fragment_.HasSelfPaintingLayer() &&
-        !hit_test.location.Intersects(GetPhysicalFragment().OverflowClipRect(
-            physical_offset, kExcludeOverlayScrollbarSizeForHitTesting))) {
-      skip_children = true;
+    if (!box_fragment_.HasSelfPaintingLayer()) {
+      PhysicalRect clip_rect = GetPhysicalFragment().OverflowClipRect(
+          kExcludeOverlayScrollbarSizeForHitTesting);
+      clip_rect.Move(physical_offset);
+      if (!hit_test.location.Intersects(clip_rect)) {
+        skip_children = true;
+      }
     }
-    if (!skip_children && style.HasBorderRadius()) {
+    // Also check border-radius and border-shape clipping.
+    if (!skip_children && style.HasBorderShape()) {
+      PhysicalRect rect(physical_offset, size);
+      if (const auto* layout_box =
+              DynamicTo<LayoutBox>(box_fragment_.GetLayoutObject())) {
+        if (layout_box->ShouldApplyOverflowClipMargin()) {
+          rect.Expand(layout_box->BorderOutsetsForClipping());
+        }
+      }
+      const Path outer_path = ComputeBorderShapeOuterPath(
+          style, rect, box_fragment_.GetLayoutObject());
+      skip_children = !hit_test.location.Intersects(outer_path);
+    } else if (!skip_children && style.HasBorderRadius()) {
       PhysicalRect bounds_rect(physical_offset, size);
       skip_children = !hit_test.location.Intersects(
-          RoundedBorderGeometry::PixelSnappedRoundedInnerBorder(style,
-                                                                bounds_rect));
+          ContouredBorderGeometry::PixelSnappedContouredInnerBorder(
+              style, bounds_rect));
     }
   }
 
   if (!skip_children) {
-    if (!box_fragment_.IsScrollContainer()) {
+    if (!box_fragment_.IsScrollContainer() &&
+        !box_fragment_.IsNonOverlayOverscrollScrollContainer()) {
       if (HitTestChildren(hit_test, physical_offset))
         return true;
     } else {
       const PhysicalOffset scrolled_offset =
-          physical_offset -
-          PhysicalOffset(
-              GetPhysicalFragment().PixelSnappedScrolledContentOffset());
+          physical_offset - PhysicalOffset(PixelSnappedOverscrollOffset()) -
+          PhysicalOffset(PixelSnappedScrollOffset());
       HitTestContext adjusted_hit_test{hit_test.phase, hit_test.location,
                                        scrolled_offset, hit_test.result};
       if (HitTestChildren(adjusted_hit_test, scrolled_offset))
@@ -2109,22 +2502,38 @@ bool BoxFragmentPainter::NodeAtPoint(const HitTestContext& hit_test,
     }
   }
 
-  if (style.HasBorderRadius() &&
-      HitTestClippedOutByBorder(hit_test.location, physical_offset))
-    return false;
+  if (!hit_test.result->GetHitTestRequest().IsHitTestVisualOverflow()) {
+    // Check if the location is outside any border-shape or border-radius.
+    if (style.HasBorderShape()) {
+      PhysicalRect rect(physical_offset, size);
+      const Path outer_path = ComputeBorderShapeOuterPath(
+          style, rect, box_fragment_.GetLayoutObject());
+      if (!hit_test.location.Intersects(outer_path)) {
+        return false;
+      }
+    } else if (style.HasBorderRadius()) {
+      if (HitTestClippedOutByBorder(hit_test.location, physical_offset)) {
+        return false;
+      }
+    }
+  }
 
   bool pointer_events_bounding_box = false;
   bool hit_test_self = fragment.IsInSelfHitTestingPhase(hit_test.phase);
   if (hit_test_self) {
-    // Table row and table section are never a hit target.
+    // Table row and table section are never a hit target for regular hit test,
+    // but they are targets when testing for occlusion.
     // SVG <text> is not a hit target except if 'pointer-events: bounding-box'.
     if (GetPhysicalFragment().IsTableRow() ||
         GetPhysicalFragment().IsTableSection()) {
-      hit_test_self = false;
+      hit_test_self =
+          hit_test.result->GetHitTestRequest().IsHitTestVisualOverflow();
     } else if (fragment.IsSvgText()) {
       pointer_events_bounding_box =
           fragment.Style().UsedPointerEvents() == EPointerEvents::kBoundingBox;
-      hit_test_self = pointer_events_bounding_box;
+      hit_test_self =
+          pointer_events_bounding_box ||
+          hit_test.result->GetHitTestRequest().IsHitTestVisualOverflow();
     }
   }
 
@@ -2149,15 +2558,9 @@ bool BoxFragmentPainter::NodeAtPoint(const HitTestContext& hit_test,
     PhysicalRect bounds_rect(physical_offset, size);
     if (hit_test.result->GetHitTestRequest().IsHitTestVisualOverflow())
         [[unlikely]] {
-      // We'll include overflow from children here (in addition to self-overflow
-      // caused by filters), because we want to record a match if we hit the
-      // overflow of a child below the stop node. This matches legacy behavior
-      // in LayoutBox::NodeAtPoint(); see call to
-      // PhysicalVisualOverflowRectIncludingFilters().
       bounds_rect = InkOverflowIncludingFilters();
       bounds_rect.Move(physical_offset);
-    }
-    if (pointer_events_bounding_box) [[unlikely]] {
+    } else if (pointer_events_bounding_box) [[unlikely]] {
       bounds_rect = PhysicalRect::EnclosingRect(
           GetPhysicalFragment().GetLayoutObject()->ObjectBoundingBox());
     }
@@ -2202,7 +2605,7 @@ bool BoxFragmentPainter::UpdateHitTestResultForView(
   if (!element)
     return false;
   const auto children = GetPhysicalFragment().Children();
-  auto it = base::ranges::find(children, element, &PhysicalFragment::GetNode);
+  auto it = std::ranges::find(children, element, &PhysicalFragment::GetNode);
   if (it == children.end())
     return false;
   return hit_test.AddNodeToResultWithContentOffset(
@@ -2292,8 +2695,32 @@ bool BoxFragmentPainter::HitTestLineBoxFragment(
     return true;
   }
 
-  if (hit_test.phase != HitTestPhase::kForeground)
+  if (hit_test.phase != HitTestPhase::kForeground &&
+      hit_test.phase != HitTestPhase::kSelfBlockBackground) {
     return false;
+  }
+
+  const bool defer_to_background = ShouldDeferLineBoxHitToBackground(
+      box_fragment_, fragment, hit_test.result->GetHitTestRequest());
+  if (defer_to_background) {
+    if (hit_test.phase == HitTestPhase::kForeground) {
+      return false;
+    }
+    if (box_fragment_.ShouldClipOverflowAlongEitherAxis()) {
+      // PaintLayer doesn't apply our own overflow clip in the background phase.
+      // Undo the scroll, since `inline_root_offset` is scrolled.
+      PhysicalRect clip_rect = box_fragment_.OverflowClipRect(
+          kExcludeOverlayScrollbarSizeForHitTesting);
+      clip_rect.Move(hit_test.inline_root_offset +
+                     PhysicalOffset(PixelSnappedScrollOffset()) +
+                     PhysicalOffset(PixelSnappedOverscrollOffset()));
+      if (!hit_test.location.Intersects(clip_rect)) {
+        return false;
+      }
+    }
+  } else if (hit_test.phase == HitTestPhase::kSelfBlockBackground) {
+    return false;
+  }
 
   if (!IsVisibleToHitTest(box_fragment_, hit_test.result->GetHitTestRequest()))
     return false;
@@ -2307,9 +2734,10 @@ bool BoxFragmentPainter::HitTestLineBoxFragment(
   const ComputedStyle& containing_box_style = box_fragment_.Style();
   if (containing_box_style.HasBorderRadius() &&
       !hit_test.location.Intersects(
-          RoundedBorderGeometry::PixelSnappedRoundedBorder(containing_box_style,
-                                                           bounds_rect)))
+          ContouredBorderGeometry::PixelSnappedContouredBorder(
+              containing_box_style, bounds_rect))) {
     return false;
+  }
 
   if (cursor.ContainerFragment().IsSvgText())
     return false;
@@ -2478,15 +2906,23 @@ bool BoxFragmentPainter::HitTestBlockChildren(
   if (phase == HitTestPhase::kDescendantBlockBackgrounds)
     phase = HitTestPhase::kSelfBlockBackground;
   auto children = box_fragment_.Children();
-  for (const PhysicalFragmentLink& child : base::Reversed(children)) {
+  for (const PhysicalFragmentLink& child : std::views::reverse(children)) {
     const auto& block_child = To<PhysicalBoxFragment>(*child);
     if (block_child.IsLayoutObjectDestroyedOrMoved()) [[unlikely]] {
       continue;
     }
-    if (block_child.HasSelfPaintingLayer() || block_child.IsFloating())
-      continue;
-
     const PhysicalOffset child_offset = accumulated_offset + child.offset;
+
+    if (block_child.HasSelfPaintingLayer()) {
+      if (HitTestReplacedNormalFlowInline(
+              block_child, result, hit_test_location, child_offset, phase)) {
+        return true;
+      }
+      continue;
+    }
+    if (block_child.IsFloating()) {
+      continue;
+    }
 
     if (block_child.IsPaintedAtomically()) {
       if (phase != HitTestPhase::kForeground)
@@ -2517,10 +2953,7 @@ bool BoxFragmentPainter::HitTestBlockChildren(
 
     // Note: |accumulated_offset| includes container scrolled offset added
     // in |BoxFragmentPainter::NodeAtPoint()|. See http://crbug.com/1268782
-    const PhysicalOffset scrolled_offset =
-        box_fragment_.IsScrollContainer()
-            ? PhysicalOffset(box_fragment_.PixelSnappedScrolledContentOffset())
-            : PhysicalOffset();
+    const PhysicalOffset scrolled_offset(PixelSnappedScrollOffset());
     result.SetNodeAndPosition(
         node, &box_fragment_,
         hit_test_location.Point() - accumulated_offset - scrolled_offset);
@@ -2570,11 +3003,26 @@ bool BoxFragmentPainter::HitTestItemsChildren(
     }
 
     if (item->HasSelfPaintingLayer()) {
-      cursor.MoveToPreviousSibling();
-      continue;
-    }
-
-    if (item->IsText()) {
+      if (const PhysicalBoxFragment* child_fragment = item->BoxFragment()) {
+        const PhysicalOffset child_offset =
+            hit_test.inline_root_offset + item->OffsetInContainerFragment();
+        if (HitTestReplacedNormalFlowInline(*child_fragment, *hit_test.result,
+                                            hit_test.location, child_offset,
+                                            hit_test.phase)) {
+          return true;
+        }
+      }
+      // The item's layer is hit-tested on its own and does not add the culled
+      // inline ancestors outside that layer. List-based hit tests, such as
+      // elementsFromPoint(), still need them, so they fall through to the
+      // culled inline check below.
+      if (!RuntimeEnabledFeatures::
+              HitTestCulledInlineOfSelfPaintingChildEnabled() ||
+          !hit_test.result->GetHitTestRequest().ListBased()) {
+        cursor.MoveToPreviousSibling();
+        continue;
+      }
+    } else if (item->IsText()) {
       if (HitTestTextItem(hit_test, *item, cursor))
         return true;
     } else if (item->Type() == FragmentItem::kLine) {
@@ -2618,7 +3066,7 @@ bool BoxFragmentPainter::HitTestItemsChildren(
 
 bool BoxFragmentPainter::HitTestFloatingChildren(
     const HitTestContext& hit_test,
-    const PhysicalFragment& container,
+    const PhysicalBoxFragment& container,
     const PhysicalOffset& accumulated_offset) {
   DCHECK_EQ(hit_test.phase, HitTestPhase::kFloat);
   DCHECK(container.HasFloatingDescendantsForPaint());
@@ -2636,7 +3084,7 @@ bool BoxFragmentPainter::HitTestFloatingChildren(
   }
 
   auto children = container.Children();
-  for (const PhysicalFragmentLink& child : base::Reversed(children)) {
+  for (const PhysicalFragmentLink& child : std::views::reverse(children)) {
     const PhysicalFragment& child_fragment = *child.fragment;
     if (child_fragment.IsLayoutObjectDestroyedOrMoved()) [[unlikely]] {
       continue;
@@ -2646,35 +3094,42 @@ bool BoxFragmentPainter::HitTestFloatingChildren(
 
     const PhysicalOffset child_offset = accumulated_offset + child.offset;
 
-    if (child_fragment.IsFloating()) {
-      if (HitTestAllPhasesInFragment(To<PhysicalBoxFragment>(child_fragment),
-                                     hit_test.location, child_offset,
-                                     hit_test.result)) {
+    const auto* box_child_fragment =
+        DynamicTo<PhysicalBoxFragment>(&child_fragment);
+    if (!box_child_fragment) {
+      continue;
+    }
+    if (box_child_fragment->IsFloating()) {
+      if (HitTestAllPhasesInFragment(*box_child_fragment, hit_test.location,
+                                     child_offset, hit_test.result)) {
         return true;
       }
       continue;
     }
 
-    if (child_fragment.IsPaintedAtomically())
+    if (box_child_fragment->IsPaintedAtomically()) {
       continue;
+    }
 
-    if (!child_fragment.HasFloatingDescendantsForPaint())
+    if (!box_child_fragment->HasFloatingDescendantsForPaint()) {
       continue;
+    }
 
-    if (child_fragment.HasNonVisibleOverflow()) {
+    if (box_child_fragment->HasNonVisibleOverflow()) {
       // We need to properly visit this fragment for hit-testing, rather than
       // jumping directly to its children (which is what we normally do when
       // looking for floats), in order to set up the clip rectangle.
-      if (NodeAtPointInFragment(To<PhysicalBoxFragment>(child_fragment),
-                                hit_test.location, child_offset,
-                                HitTestPhase::kFloat, hit_test.result)) {
+      if (NodeAtPointInFragment(*box_child_fragment, hit_test.location,
+                                child_offset, HitTestPhase::kFloat,
+                                hit_test.result)) {
         return true;
       }
       continue;
     }
 
-    if (HitTestFloatingChildren(hit_test, child_fragment, child_offset))
+    if (HitTestFloatingChildren(hit_test, *box_child_fragment, child_offset)) {
       return true;
+    }
   }
   return false;
 }
@@ -2745,7 +3200,7 @@ bool BoxFragmentPainter::HitTestClippedOutByBorder(
   PhysicalRect rect(PhysicalOffset(), GetPhysicalFragment().Size());
   rect.Move(border_box_location);
   return !hit_test_location.Intersects(
-      RoundedBorderGeometry::PixelSnappedRoundedBorder(
+      ContouredBorderGeometry::PixelSnappedContouredBorder(
           style, rect, box_fragment_.SidesToInclude()));
 }
 
@@ -2768,6 +3223,56 @@ gfx::Rect BoxFragmentPainter::VisualRect(const PhysicalOffset& paint_offset) {
   PhysicalRect ink_overflow = box_item_->InkOverflowRect();
   ink_overflow.Move(paint_offset);
   return ToEnclosingRect(ink_overflow);
+}
+
+void BoxFragmentPainter::RecordRegionCaptureAndTrackedElementData(
+    Element* element,
+    const PaintInfo& paint_info,
+    const PhysicalRect& paint_rect,
+    const DisplayItemClient& display_item_client) {
+  if (element && element->GetRegionCaptureCropId()) {
+    paint_info.context.GetPaintController().RecordRegionCaptureData(
+        display_item_client, *(element->GetRegionCaptureCropId()),
+        ToPixelSnappedRect(paint_rect));
+  }
+
+  if (element && element->GetTrackedElementSubRects()) {
+    const auto* sub_rects = element->GetTrackedElementSubRects();
+    paint_info.context.GetPaintController().RecordTrackedElementData(
+        display_item_client, ToPixelSnappedRect(paint_rect), *sub_rects);
+  }
+}
+
+gfx::Vector2d BoxFragmentPainter::PixelSnappedOverscrollOffset() const {
+  if (!box_fragment_.IsNonOverlayOverscrollScrollContainer()) {
+    // This intentionally skips the ::-internal-overscroll-area-parents as they
+    // are self painting layers so we rely on the layer position to account
+    // for their overscroll offset.
+    return gfx::Vector2d();
+  }
+  gfx::Vector2d offset;
+  const auto* layout_object = box_fragment_.GetLayoutObject();
+  CHECK(layout_object);
+  if (auto* tracker =
+          To<Element>(layout_object->GetNode())->GetOverscrollAreaTracker()) {
+    for (const Element* element : tracker->DOMSortedElements()) {
+      PseudoElement* pseudo =
+          element->GetPseudoElement(kPseudoIdOverscrollAreaParent);
+      if (LayoutBox* layout_box = pseudo ? pseudo->GetLayoutBox() : nullptr) {
+        offset += layout_box->GetScrollableArea()->PixelSnappedScrollOffset();
+      }
+    }
+  }
+  return offset;
+}
+
+gfx::Vector2d BoxFragmentPainter::PixelSnappedScrollOffset() const {
+  if (box_fragment_.IsScrollContainer()) {
+    return To<LayoutBox>(box_fragment_.GetLayoutObject())
+        ->GetScrollableArea()
+        ->PixelSnappedScrollOffset();
+  }
+  return gfx::Vector2d();
 }
 
 }  // namespace blink

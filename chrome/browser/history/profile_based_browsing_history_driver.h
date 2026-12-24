@@ -26,7 +26,6 @@ class ProfileBasedBrowsingHistoryDriver
       const std::vector<history::ExpireHistoryArgs>& expire_list) override;
   bool AllowHistoryDeletions() override;
   bool ShouldHideWebHistoryUrl(const GURL& url) override;
-  history::WebHistoryService* GetWebHistoryService() override;
   void ShouldShowNoticeAboutOtherFormsOfBrowsingHistory(
       const syncer::SyncService* sync_service,
       history::WebHistoryService* history_service,
@@ -35,7 +34,7 @@ class ProfileBasedBrowsingHistoryDriver
   virtual Profile* GetProfile() = 0;
 
  protected:
-  ProfileBasedBrowsingHistoryDriver() {}
+  ProfileBasedBrowsingHistoryDriver() = default;
 };
 
 #endif  // CHROME_BROWSER_HISTORY_PROFILE_BASED_BROWSING_HISTORY_DRIVER_H_

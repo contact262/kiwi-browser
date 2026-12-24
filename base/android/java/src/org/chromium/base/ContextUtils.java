@@ -17,27 +17,21 @@ import android.os.Handler;
 import android.os.Process;
 import android.preference.PreferenceManager;
 
-import androidx.annotation.Nullable;
-
 import org.jni_zero.JNINamespace;
 
 import org.chromium.build.BuildConfig;
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 
 /** This class provides Android application context related utility methods. */
 @JNINamespace("base::android")
+@NullMarked
 public class ContextUtils {
     private static final String TAG = "ContextUtils";
-    private static Context sApplicationContext;
+    private static @Nullable Context sApplicationContext;
 
-    /**
-     * Flag for {@link Context#registerReceiver}: The receiver can receive broadcasts from other
-     * Apps. Has the same behavior as marking a statically registered receiver with "exported=true".
-     *
-     * TODO(mthiesse): Move to ApiHelperForT when we build against T SDK.
-     */
-    public static final int RECEIVER_EXPORTED = 0x2;
-
-    public static final int RECEIVER_NOT_EXPORTED = 0x4;
+    // Used to allow test classes to set the command-line before feature list is initialized.
+    public static @Nullable Runnable sDoFeatureListInitHookForTesting;
 
     /** Initialization-on-demand holder. This exists for thread-safe lazy initialization. */
     private static class Holder {
@@ -48,23 +42,35 @@ public class ContextUtils {
     /**
      * Get the Android application context.
      *
-     * Under normal circumstances there is only one application context in a process, so it's safe
-     * to treat this as a global. In WebView it's possible for more than one app using WebView to be
-     * running in a single process, but this mechanism is rarely used and this is not the only
+     * <p>Under normal circumstances there is only one application context in a process, so it's
+     * safe to treat this as a global. In WebView it's possible for more than one app using WebView
+     * to be running in a single process, but this mechanism is rarely used and this is not the only
      * problem in that scenario, so we don't currently forbid using it as a global.
      *
-     * Do not downcast the context returned by this method to Application (or any subclass). It may
-     * not be an Application object; it may be wrapped in a ContextWrapper. The only assumption you
-     * may make is that it is a Context whose lifetime is the same as the lifetime of the process.
+     * <p>Do not downcast the context returned by this method to Application (or any subclass). It
+     * may not be an Application object; it may be wrapped in a ContextWrapper. The only assumption
+     * you may make is that it is a Context whose lifetime is the same as the lifetime of the
+     * process.
      */
     public static Context getApplicationContext() {
+        assert sApplicationContext != null;
+        return sApplicationContext;
+    }
+
+    /**
+     * A version of getApplicationContext which does not assert non-null.
+     *
+     * <p>Only use in extremely odd cases, for example you are unsure if our Application class has
+     * been instantiated.
+     */
+    public static @Nullable Context getApplicationContextUnsafe() {
         return sApplicationContext;
     }
 
     /**
      * Initializes the java application context.
      *
-     * This should be called exactly once early on during startup, before native is loaded and
+     * <p>This should be called exactly once early on during startup, before native is loaded and
      * before any other clients make use of the application context through this class.
      *
      * @param appContext The application context.
@@ -88,7 +94,7 @@ public class ContextUtils {
         // This may need to create the prefs directory if we've never used shared prefs before, so
         // allow disk writes. This is rare but can happen if code used early in startup reads prefs.
         try (StrictModeContext ignored = StrictModeContext.allowDiskWrites()) {
-            return PreferenceManager.getDefaultSharedPreferences(sApplicationContext);
+            return PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
         }
     }
 
@@ -101,6 +107,14 @@ public class ContextUtils {
      */
     public static SharedPreferences getAppSharedPreferences() {
         return Holder.sSharedPreferences;
+    }
+
+    /**
+     * Returns the default file name (without the ".xml" suffix) of the application-wide shared
+     * preferences.
+     */
+    public static String getDefaultSharedPreferencesName() {
+        return PreferenceManager.getDefaultSharedPreferencesName(getApplicationContext());
     }
 
     /**
@@ -135,18 +149,14 @@ public class ContextUtils {
         sApplicationContext = appContext;
     }
 
-    /**
-     * @return Whether the process is isolated.
-     */
+    /** Returns whether the process is isolated. */
     @SuppressWarnings("NewApi")
     public static boolean isIsolatedProcess() {
         // Was not made visible until Android P, but the method has always been there.
         return Process.isIsolated();
     }
 
-    /**
-     * @return if current process is SdkSandbox process.
-     */
+    /** Returns whether current process is SdkSandbox process. */
     public static boolean isSdkSandboxProcess() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return Process.isSdkSandbox();
@@ -155,9 +165,7 @@ public class ContextUtils {
         }
     }
 
-    /**
-     * @return The name of the current process. E.g. "org.chromium.chrome:privileged_process0".
-     */
+    /** Returns the name of the current process. E.g. "org.chromium.chrome:privileged_process0". */
     public static String getProcessName() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             return Application.getProcessName();
@@ -172,9 +180,7 @@ public class ContextUtils {
         }
     }
 
-    /**
-     * @return Whether the current process is 64-bit.
-     */
+    /** Returns whether the current process is 64-bit. */
     public static boolean isProcess64Bit() {
         return Process.is64Bit();
     }
@@ -188,23 +194,55 @@ public class ContextUtils {
     public static @Nullable Activity activityFromContext(@Nullable Context context) {
         // Only retrieves the base context if the supplied context is a ContextWrapper but not an
         // Activity, because Activity is a subclass of ContextWrapper.
-        while (context instanceof ContextWrapper) {
-            if (context instanceof Activity) return (Activity) context;
+        while (context instanceof ContextWrapper wrapper) {
+            if (context instanceof Activity activity) return activity;
 
-            context = ((ContextWrapper) context).getBaseContext();
+            context = wrapper.getBaseContext();
         }
 
         return null;
     }
 
     /**
+     * Unwraps any {@link ContextWrapper} instances to retrieve the innermost base {@link Context}.
+     *
+     * @param context The context to unwrap.
+     * @return The innermost base context.
+     */
+    public static Context getBaseContext(Context context) {
+        Context current = context;
+        while (current instanceof ContextWrapper wrapper) {
+            Context base = wrapper.getBaseContext();
+            if (base == null) break;
+            current = base;
+        }
+        return current;
+    }
+
+    /**
+     * Checks whether two {@link Context} instances belong to the same {@link Activity}.
+     *
+     * @param context1 The first context to compare.
+     * @param context2 The second context to compare.
+     * @return True if both contexts belong to the same non-null Activity.
+     */
+    public static boolean isSameActivity(@Nullable Context context1, @Nullable Context context2) {
+        Activity activity1 = activityFromContext(context1);
+        return activity1 != null && activity1 == activityFromContext(context2);
+    }
+
+    /**
      * Register a broadcast receiver that may only accept protected broadcasts.
      *
-     * You should (only) use this method when:
-     * <p><ul>
-     * <li>You need to receive protected broadcasts.
-     * </ul><p>
-     * This method does not presently verify that the provided IntentFilter covers only protected
+     * <p>You should (only) use this method when:
+     *
+     * <p>
+     *
+     * <ul>
+     *   <li>You need to receive protected broadcasts.
+     * </ul>
+     *
+     * <p>This method does not presently verify that the provided IntentFilter covers only protected
      * broadcasts, so you should make sure that the broadcasts you register for are in fact
      * protected broadcasts. The Android platform's <a
      * href="https://android.googlesource.com/platform/frameworks/base/+/refs/heads/master/core/res/AndroidManifest.xml">
@@ -213,17 +251,20 @@ public class ContextUtils {
      * in the platform's manifest, as they may not be protected on all devices. Different versions
      * or builds of Android may have different sets of protected broadcasts, so add appropriate
      * guards if needed.
-     * <p>
-     * You can unregister receivers using the normal {@link Context#unregisterReceiver} method.
+     *
+     * <p>You can unregister receivers using the normal {@link Context#unregisterReceiver} method.
      */
-    public static Intent registerProtectedBroadcastReceiver(
-            Context context, BroadcastReceiver receiver, IntentFilter filter) {
+    public static @Nullable Intent registerProtectedBroadcastReceiver(
+            Context context, @Nullable BroadcastReceiver receiver, IntentFilter filter) {
         return registerBroadcastReceiver(
                 context, receiver, filter, /* permission= */ null, /* scheduler= */ null, 0);
     }
 
-    public static Intent registerProtectedBroadcastReceiver(
-            Context context, BroadcastReceiver receiver, IntentFilter filter, Handler scheduler) {
+    public static @Nullable Intent registerProtectedBroadcastReceiver(
+            Context context,
+            @Nullable BroadcastReceiver receiver,
+            IntentFilter filter,
+            Handler scheduler) {
         return registerBroadcastReceiver(
                 context, receiver, filter, /* permission= */ null, scheduler, 0);
     }
@@ -231,19 +272,32 @@ public class ContextUtils {
     /**
      * Register a broadcast receiver that may accept broadcasts from any UID.
      *
-     * You should (only) use exported receivers when:
-     * <p><ul>
-     * <li>You need to receive unprotected broadcasts from other applications.
-     * <li>Using unprotected sticky broadcasts - either from this application or another.
-     * </ul><p>
-     * Broadcasts received by exported receivers are untrustworthy and must be treated with caution.
+     * <p>You should (only) use exported receivers when:
+     *
      * <p>
-     * You can unregister receivers using the normal {@link Context#unregisterReceiver} method.
+     *
+     * <ul>
+     *   <li>You need to receive unprotected broadcasts from other applications.
+     *   <li>Using unprotected sticky broadcasts - either from this application or another.
+     * </ul>
+     *
+     * <p>Broadcasts received by exported receivers are untrustworthy and must be treated with
+     * caution.
+     *
+     * <p>You can unregister receivers using the normal {@link Context#unregisterReceiver} method.
      */
-    public static Intent registerExportedBroadcastReceiver(
-            Context context, BroadcastReceiver receiver, IntentFilter filter, String permission) {
+    public static @Nullable Intent registerExportedBroadcastReceiver(
+            Context context,
+            @Nullable BroadcastReceiver receiver,
+            IntentFilter filter,
+            @Nullable String permission) {
         return registerBroadcastReceiver(
-                context, receiver, filter, permission, /* scheduler= */ null, RECEIVER_EXPORTED);
+                context,
+                receiver,
+                filter,
+                permission,
+                /* scheduler= */ null,
+                Context.RECEIVER_EXPORTED);
     }
 
     /**
@@ -278,34 +332,37 @@ public class ContextUtils {
      * <p>
      * You can unregister receivers using the normal {@link Context#unregisterReceiver} method.
      */
-    public static Intent registerNonExportedBroadcastReceiver(
-            Context context, BroadcastReceiver receiver, IntentFilter filter) {
+    public static @Nullable Intent registerNonExportedBroadcastReceiver(
+            Context context, @Nullable BroadcastReceiver receiver, IntentFilter filter) {
         return registerBroadcastReceiver(
                 context,
                 receiver,
                 filter,
                 /* permission= */ null,
                 /* scheduler= */ null,
-                RECEIVER_NOT_EXPORTED);
+                Context.RECEIVER_NOT_EXPORTED);
     }
 
-    public static Intent registerNonExportedBroadcastReceiver(
-            Context context, BroadcastReceiver receiver, IntentFilter filter, Handler scheduler) {
+    public static @Nullable Intent registerNonExportedBroadcastReceiver(
+            Context context,
+            @Nullable BroadcastReceiver receiver,
+            IntentFilter filter,
+            @Nullable Handler scheduler) {
         return registerBroadcastReceiver(
                 context,
                 receiver,
                 filter,
                 /* permission= */ null,
                 scheduler,
-                RECEIVER_NOT_EXPORTED);
+                Context.RECEIVER_NOT_EXPORTED);
     }
 
-    private static Intent registerBroadcastReceiver(
+    private static @Nullable Intent registerBroadcastReceiver(
             Context context,
-            BroadcastReceiver receiver,
+            @Nullable BroadcastReceiver receiver,
             IntentFilter filter,
-            String permission,
-            Handler scheduler,
+            @Nullable String permission,
+            @Nullable Handler scheduler,
             int flags) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             return context.registerReceiver(receiver, filter, permission, scheduler, flags);

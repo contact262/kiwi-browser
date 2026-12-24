@@ -24,8 +24,22 @@ BASE_EXPORT std::string Base64Encode(span<const uint8_t> input);
 BASE_EXPORT void Base64EncodeAppend(span<const uint8_t> input,
                                     std::string* output);
 
+// Exposes Base64EncodeAppend() implementations so they can be tested directly.
+BASE_EXPORT void Base64EncodeAppendModpB64ForTesting(span<const uint8_t> input,
+                                                     std::string* output);
+BASE_EXPORT void Base64EncodeAppendBase64SimdForTesting(
+    span<const uint8_t> input,
+    std::string* output);
+
 // Encodes the input string in base64.
 BASE_EXPORT std::string Base64Encode(std::string_view input);
+
+// Same as Base64Encode(), but does not access any base::Feature. This is only
+// necessary for code that runs at early startup before base::FeatureList
+// registration. As such, there is only a span version.
+// TODO(crbug.com/468035603): Remove this once Base64Encode() stops accessing
+// base::Feature.
+BASE_EXPORT std::string Base64EncodeEarlyStartup(span<const uint8_t> input);
 
 // Decodes the base64 input string.  Returns true if successful and false
 // otherwise. The output string is only modified if successful. The decoding can

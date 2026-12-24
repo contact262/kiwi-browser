@@ -5,29 +5,39 @@
 #include "chrome/browser/signin/signin_ui_delegate.h"
 
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/ui/scoped_tabbed_browser_displayer.h"
+#include "chrome/browser/ui/webui/signin/history_sync_optin_service.h"
+#include "chrome/browser/ui/webui/signin/history_sync_optin_service_factory.h"
+#include "components/signin/public/identity_manager/identity_manager.h"
+#include "components/sync/base/features.h"
 
 namespace signin_ui_util {
 
-void SigninUiDelegate::ShowTurnSyncOnUI(
+void SigninUiDelegate::ShowHistorySyncOptinUI(
     Profile* profile,
-    signin_metrics::AccessPoint access_point,
-    signin_metrics::PromoAction promo_action,
     const CoreAccountId& account_id,
-    TurnSyncOnHelper::SigninAbortedMode signin_aborted_mode,
-    bool is_sync_promo) {
-  // TurnSyncOnHelper is suicidal (it will delete itself once it finishes
-  // enabling sync).
-  new TurnSyncOnHelper(profile, EnsureBrowser(profile), access_point,
-                       promo_action, account_id, signin_aborted_mode,
-                       is_sync_promo);
+    signin_metrics::AccessPoint access_point) {
+  CHECK(syncer::IsReplaceSyncPromosWithSignInPromosEnabled());
+  HistorySyncOptinService* history_sync_optin_service =
+      HistorySyncOptinServiceFactory::GetForProfile(profile);
+  CHECK(history_sync_optin_service);
+  signin::IdentityManager* identity_manager =
+      IdentityManagerFactory::GetForProfile(profile);
+  CHECK(identity_manager);
+  auto extended_account_info =
+      identity_manager->FindExtendedAccountInfoByAccountId(account_id);
+
+  history_sync_optin_service->StartHistorySyncOptinFlow(
+      extended_account_info,
+      std::make_unique<HistorySyncOptinServiceDefaultDelegate>(), access_point);
 }
 
 // static
-Browser* SigninUiDelegate::EnsureBrowser(Profile* profile) {
-  DCHECK(profile);
+BrowserWindowInterface* SigninUiDelegate::EnsureBrowser(Profile* profile) {
+  CHECK(profile, base::NotFatalUntil::M162);
   chrome::ScopedTabbedBrowserDisplayer displayer(profile);
-  return displayer.browser();
+  return displayer.browser_window_interface();
 }
 
 }  // namespace signin_ui_util

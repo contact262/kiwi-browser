@@ -7,17 +7,16 @@ package org.chromium.chrome.browser.omnibox;
 import android.content.Context;
 import android.text.Editable;
 import android.text.Selection;
-import android.text.SpannableString;
+import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.BackgroundColorSpan;
 import android.text.style.CharacterStyle;
 import android.text.style.ForegroundColorSpan;
 import android.view.inputmethod.BaseInputConnection;
 
-import androidx.annotation.NonNull;
-
 import org.chromium.base.Log;
-import org.chromium.chrome.browser.omnibox.styles.OmniboxResourceProvider;
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.components.browser_ui.styles.SemanticColorUtils;
 import org.chromium.components.omnibox.OmniboxFeatures;
 
 import java.util.Locale;
@@ -27,59 +26,79 @@ import java.util.Locale;
  * text that will be appended to the user text. In addition, cursor will be hidden whenever we are
  * showing span to the user.
  */
+@NullMarked
 class SpanCursorController {
     private static final String TAG = "SpanCursorController";
-    private static final boolean DEBUG = false;
+    private static final boolean DEBUG = OmniboxFeatures.sDiagInputConnection.getValue();
 
-    private final @NonNull AutocompleteEditTextModelBase.Delegate mDelegate;
-    private final @NonNull BackgroundColorSpan mAutocompleteBgColorSpan;
-    private final @NonNull ForegroundColorSpan mAdditionalTextFgColorSpan;
+    private final AutocompleteEditTextModelBase.Delegate mDelegate;
+    private final BackgroundColorSpan mAutocompleteBgColorSpan;
+    private final ForegroundColorSpan mAdditionalTextFgColorSpan;
 
     public SpanCursorController(AutocompleteEditTextModelBase.Delegate delegate, Context context) {
         mDelegate = delegate;
         mAutocompleteBgColorSpan = new BackgroundColorSpan(mDelegate.getHighlightColor());
         mAdditionalTextFgColorSpan =
-                new ForegroundColorSpan(OmniboxResourceProvider.getAdditionalTextColor(context));
+                new ForegroundColorSpan(SemanticColorUtils.getDefaultTextColorSecondary(context));
     }
 
     public void setSpan(AutocompleteState state) {
-        int sel = state.getSelStart();
+        int sel = state.getSelection().from;
 
-        Editable editable = mDelegate.getEditableText();
-
-        if (state.getAutocompleteText().isPresent()) {
-            SpannableString spanString = new SpannableString(state.getAutocompleteText().get());
+        // Build the whole suffix (autocomplete text + optional additional text) up front and
+        // append it in a single Editable mutation. Every mutation of the Editable forces the
+        // TextView's DynamicLayout to regenerate the StaticLayout for the full (single-line)
+        // text, so two appends cost two full relayouts. See b/576773721.
+        SpannableStringBuilder suffix = new SpannableStringBuilder();
+        String autocompleteText = state.getAutocompleteText();
+        if (autocompleteText != null) {
             // The flag here helps make sure that span does not get spill to other part of the
             // text.
-            spanString.setSpan(
-                    mAutocompleteBgColorSpan,
-                    0,
-                    state.getAutocompleteText().map(t -> t.length()).orElse(0),
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            editable.append(spanString);
+            suffix.append(
+                    autocompleteText, mAutocompleteBgColorSpan, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
 
-        if (state.getAdditionalText().isPresent()
+        String additionalTextStr = state.getAdditionalText();
+        if (additionalTextStr != null
                 && OmniboxFeatures.shouldShowRichInlineAutocompleteUrl(
                         state.getUserText().length())) {
-            String additionalText = " - " + state.getAdditionalText().get();
-            SpannableString additionalTextSpanString = new SpannableString(additionalText);
-            additionalTextSpanString.setSpan(
+            suffix.append(
+                    " - " + additionalTextStr,
                     mAdditionalTextFgColorSpan,
-                    0,
-                    additionalText.length(),
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            editable.append(additionalTextSpanString);
+        }
+
+        Editable editable = mDelegate.getEditableText();
+        if (suffix.length() > 0) {
+            try (var capture = new UndoStackCapture(editable)) {
+                editable.append(suffix);
+            }
         }
 
         // Keep the original selection before adding spannable string.
-        Selection.setSelection(editable, sel, sel);
+        int clampedSel = Math.min(sel, editable.length());
+        Selection.setSelection(editable, clampedSel, clampedSel);
         setCursorVisible(false);
         if (DEBUG) Log.i(TAG, "setSpan: " + toDebugString(editable));
     }
 
     private void setCursorVisible(boolean visible) {
         if (mDelegate.isFocused()) mDelegate.setCursorVisible(visible);
+    }
+
+    /**
+     * Re-applies the cursor visibility that {@link #setSpan} establishes while autocomplete text is
+     * shown, without touching the {@link Editable}.
+     */
+    public void hideCursorForSpan() {
+        setCursorVisible(false);
+    }
+
+    /**
+     * @return Whether the autocomplete span is currently attached to the {@link Editable}.
+     */
+    public boolean hasAutocompleteSpan() {
+        return getAutocompleteSpanIndex(mDelegate.getEditableText()) != -1;
     }
 
     private int getAutocompleteSpanIndex(Editable editable) {
@@ -132,8 +151,10 @@ class SpanCursorController {
         int idx = getSpanIndex(editable, span);
         if (idx == -1) return false;
         if (DEBUG) Log.i(TAG, "removeSpan IDX[%d]", idx);
-        editable.removeSpan(span);
-        editable.delete(idx, editable.length());
+        try (var capture = new UndoStackCapture(editable)) {
+            editable.removeSpan(span);
+            editable.delete(idx, editable.length());
+        }
         if (DEBUG) {
             Log.i(TAG, "removeSpan - after removal: " + toDebugString(editable));
         }
@@ -148,8 +169,7 @@ class SpanCursorController {
     }
 
     public void reflectTextUpdateInState(AutocompleteState state, CharSequence text) {
-        if (text instanceof Editable) {
-            Editable editable = (Editable) text;
+        if (text instanceof Editable editable) {
             int idx = getAutocompleteSpanIndex(editable);
             if (idx != -1) {
                 // We do not set autocomplete text here as model should solely control it.
@@ -162,7 +182,7 @@ class SpanCursorController {
 
     /**
      * @param editable The editable.
-     * @return Debug string for the given {@Editable}.
+     * @return Debug string for the given {@link Editable}.
      */
     private static String toDebugString(Editable editable) {
         return String.format(

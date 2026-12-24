@@ -5,9 +5,12 @@
 #include "chrome/browser/search/most_visited_iframe_source.h"
 
 #include <memory>
+#include <string>
+#include <string_view>
 
 #include "base/functional/bind.h"
 #include "base/memory/ref_counted_memory.h"
+#include "base/strings/string_view_util.h"
 #include "chrome/browser/search/instant_service.h"
 #include "chrome/browser/search/instant_service_factory.h"
 #include "chrome/grit/new_tab_page_instant_resources.h"
@@ -15,7 +18,6 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/test/browser_task_environment.h"
 #include "content/public/test/mock_render_process_host.h"
-#include "ipc/ipc_message.h"
 #include "net/base/request_priority.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "net/url_request/url_request.h"
@@ -24,8 +26,8 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
 
-const char kNonInstantOrigin[] = "http://evil";
-const char kInstantOrigin[] = "chrome-search://instant";
+constexpr std::string_view kNonInstantOrigin = "http://evil";
+constexpr std::string_view kInstantOrigin = "chrome-search://instant";
 
 class TestMostVisitedIframeSource : public MostVisitedIframeSource {
  public:
@@ -34,12 +36,12 @@ class TestMostVisitedIframeSource : public MostVisitedIframeSource {
   using MostVisitedIframeSource::SendResource;
   using MostVisitedIframeSource::ShouldServiceRequest;
 
-  void set_origin(std::string origin) { origin_ = origin; }
+  void set_origin(std::string_view origin) { origin_ = origin; }
 
  protected:
   std::string GetSource() override { return "test"; }
 
-  bool ServesPath(const std::string& path) const override {
+  bool ServesPath(std::string_view path) const override {
     return path == "/valid.html" || path == "/valid.js";
   }
 
@@ -69,9 +71,11 @@ class MostVisitedIframeSourceTest : public testing::Test {
       : task_environment_(content::BrowserTaskEnvironment::IO_MAINLOOP),
         response_(nullptr) {}
 
-  int GetInstantRendererPID() const { return mock_host_.GetID(); }
-  int GetNonInstantRendererPID() const { return mock_host_.GetID() + 1; }
-  int GetInvalidRendererPID() const { return mock_host_.GetID() + 2; }
+  int GetInstantRendererPID() const { return mock_host_.GetDeprecatedID(); }
+  int GetNonInstantRendererPID() const {
+    return mock_host_.GetDeprecatedID() + 1;
+  }
+  int GetInvalidRendererPID() const { return mock_host_.GetDeprecatedID() + 2; }
 
   TestMostVisitedIframeSource* source() { return source_.get(); }
 
@@ -95,7 +99,7 @@ class MostVisitedIframeSourceTest : public testing::Test {
                        base::Unretained(this)));
   }
 
-  bool ShouldService(const std::string& path, int process_id) {
+  bool ShouldService(std::string_view path, int process_id) {
     return source()->ShouldServiceRequest(GURL(path), &profile_, process_id);
   }
 

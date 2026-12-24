@@ -2,39 +2,49 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "third_party/blink/renderer/core/loader/document_loader.h"
 
+#include <string_view>
 #include <utility>
 
 #include "base/auto_reset.h"
 #include "base/containers/span.h"
+#include "base/memory/raw_ptr.h"
 #include "base/rand_util.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/unguessable_token.h"
+#include "gin/public/gin_embedders.h"
+#include "net/base/features.h"
 #include "net/storage_access_api/status.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/platform/platform.h"
 #include "third_party/blink/public/platform/web_encoding_data.h"
 #include "third_party/blink/public/platform/web_navigation_body_loader.h"
+#include "third_party/blink/public/platform/web_policy_container.h"
 #include "third_party/blink/public/platform/web_security_origin.h"
 #include "third_party/blink/public/platform/web_string.h"
+#include "third_party/blink/renderer/core/dom/document.h"
+#include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/core/dom/node.h"
 #include "third_party/blink/renderer/core/dom/visited_link_state.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+#include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
 #include "third_party/blink/renderer/core/html/html_iframe_element.h"
+#include "third_party/blink/renderer/core/html/html_object_element.h"
 #include "third_party/blink/renderer/core/inspector/console_message.h"
+#include "third_party/blink/renderer/core/loader/frame_loader.h"
 #include "third_party/blink/renderer/core/page/page.h"
+#include "third_party/blink/renderer/core/page/scoped_page_pauser.h"
+#include "third_party/blink/renderer/core/testing/mock_policy_container_host.h"
 #include "third_party/blink/renderer/core/testing/scoped_fake_plugin_registry.h"
+#include "third_party/blink/renderer/core/testing/sim/sim_compositor.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_request.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_test.h"
+#include "third_party/blink/renderer/platform/loader/fetch/resource_response.h"
 #include "third_party/blink/renderer/platform/loader/fetch/url_loader/url_loader_client.h"
 #include "third_party/blink/renderer/platform/loader/static_data_navigation_body_loader.h"
 #include "third_party/blink/renderer/platform/network/blink_schemeful_site.h"
@@ -43,6 +53,8 @@
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/url_loader_mock_factory.h"
 #include "third_party/blink/renderer/platform/testing/url_test_helpers.h"
+#include "third_party/blink/renderer/platform/weborigin/kurl.h"
+#include "third_party/blink/renderer/platform/wtf/casting.h"
 #include "third_party/blink/renderer/platform/wtf/deque.h"
 
 namespace blink {
@@ -63,7 +75,7 @@ class DecodedBodyLoader : public StaticDataNavigationBodyLoader {
 
     void BodyDataReceived(base::span<const char> data) override {
       client_->DecodedBodyDataReceived(
-          String(base::as_bytes(data)).UpperASCII(),
+          String(base::as_bytes(data)).ToAsciiUpper(),
           WebEncodingData{.encoding = "utf-8"}, base::SpanOrSize(data));
     }
 
@@ -85,7 +97,7 @@ class DecodedBodyLoader : public StaticDataNavigationBodyLoader {
     }
 
    private:
-    Client* client_;
+    raw_ptr<Client, UnprotectedInRelease | DanglingUntriaged> client_;
   };
 
   std::unique_ptr<DecodedDataPassthroughClient> client_;
@@ -107,15 +119,17 @@ class BodyLoaderTestDelegate : public URLLoaderTestDelegate {
     return true;
   }
 
-  void Write(const char* data) {
-    body_loader_raw_->Write(base::make_span(data, strlen(data)));
+  void Write(std::string_view data) {
+    body_loader_raw_->Write(base::span(data));
   }
 
   void Finish() { body_loader_raw_->Finish(); }
 
  private:
   std::unique_ptr<StaticDataNavigationBodyLoader> body_loader_;
-  StaticDataNavigationBodyLoader* body_loader_raw_;
+  raw_ptr<StaticDataNavigationBodyLoader,
+          UnprotectedInRelease | DanglingUntriaged>
+      body_loader_raw_;
 };
 
 // This struct contains the three elements of the :visited links
@@ -241,13 +255,9 @@ class VisitedLinkPlatform : public TestingPlatformSupport {
 
 enum TestMode {
   kUnpartitionedStorageAndLinks,
-  kUnpartitionedStoragePartitionedNoSelfLinks,
   kUnpartitionedStorageParttionedWithSelfLinks,
-  kUnpartitionedStoragePartitionedLinksBothEnabled,
   kPartitionedStorageUnpartitionedLinks,
-  kPartitionedStorageAndLinksNoSelfLinks,
-  kPartitionedStorageAndLinksWithSelfLinks,
-  kPartitionedAllEnabled
+  kPartitionedStorageAndLinksWithSelfLinks
 };
 
 class DocumentLoaderTest : public testing::Test,
@@ -258,49 +268,21 @@ class DocumentLoaderTest : public testing::Test,
       case TestMode::kUnpartitionedStorageAndLinks:
         scoped_feature_list_.InitWithFeatures(
             {}, {net::features::kThirdPartyStoragePartitioning,
-                 blink::features::kPartitionVisitedLinkDatabase,
                  blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks});
-        break;
-      case TestMode::kUnpartitionedStoragePartitionedNoSelfLinks:
-        scoped_feature_list_.InitWithFeatures(
-            {blink::features::kPartitionVisitedLinkDatabase},
-            {net::features::kThirdPartyStoragePartitioning,
-             blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks});
         break;
       case TestMode::kUnpartitionedStorageParttionedWithSelfLinks:
         scoped_feature_list_.InitWithFeatures(
             {blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks},
-            {net::features::kThirdPartyStoragePartitioning,
-             blink::features::kPartitionVisitedLinkDatabase});
-        break;
-      case TestMode::kUnpartitionedStoragePartitionedLinksBothEnabled:
-        scoped_feature_list_.InitWithFeatures(
-            {blink::features::kPartitionVisitedLinkDatabase,
-             blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks},
             {net::features::kThirdPartyStoragePartitioning});
         break;
       case TestMode::kPartitionedStorageUnpartitionedLinks:
         scoped_feature_list_.InitWithFeatures(
             {net::features::kThirdPartyStoragePartitioning},
-            {blink::features::kPartitionVisitedLinkDatabase,
-             blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks});
-        break;
-      case TestMode::kPartitionedStorageAndLinksNoSelfLinks:
-        scoped_feature_list_.InitWithFeatures(
-            {net::features::kThirdPartyStoragePartitioning,
-             blink::features::kPartitionVisitedLinkDatabase},
             {blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks});
         break;
       case TestMode::kPartitionedStorageAndLinksWithSelfLinks:
         scoped_feature_list_.InitWithFeatures(
             {net::features::kThirdPartyStoragePartitioning,
-             blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks},
-            {blink::features::kPartitionVisitedLinkDatabase});
-        break;
-      case TestMode::kPartitionedAllEnabled:
-        scoped_feature_list_.InitWithFeatures(
-            {net::features::kThirdPartyStoragePartitioning,
-             blink::features::kPartitionVisitedLinkDatabase,
              blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks},
             {});
         break;
@@ -327,19 +309,19 @@ class DocumentLoaderTest : public testing::Test,
         test::CoreTestDataPath("foo.html"));
     url_test_helpers::RegisterMockedURLLoad(
         url_test_helpers::ToKURL("http://192.168.1.1/foo.html"),
-        test::CoreTestDataPath("foo.html"), WebString::FromUTF8("text/html"),
-        URLLoaderMockFactory::GetSingletonInstance(),
-        network::mojom::IPAddressSpace::kPrivate);
-    url_test_helpers::RegisterMockedURLLoad(
-        url_test_helpers::ToKURL("https://192.168.1.1/foo.html"),
-        test::CoreTestDataPath("foo.html"), WebString::FromUTF8("text/html"),
-        URLLoaderMockFactory::GetSingletonInstance(),
-        network::mojom::IPAddressSpace::kPrivate);
-    url_test_helpers::RegisterMockedURLLoad(
-        url_test_helpers::ToKURL("http://somethinglocal/foo.html"),
-        test::CoreTestDataPath("foo.html"), WebString::FromUTF8("text/html"),
+        test::CoreTestDataPath("foo.html"), WebString("text/html"),
         URLLoaderMockFactory::GetSingletonInstance(),
         network::mojom::IPAddressSpace::kLocal);
+    url_test_helpers::RegisterMockedURLLoad(
+        url_test_helpers::ToKURL("https://192.168.1.1/foo.html"),
+        test::CoreTestDataPath("foo.html"), WebString("text/html"),
+        URLLoaderMockFactory::GetSingletonInstance(),
+        network::mojom::IPAddressSpace::kLocal);
+    url_test_helpers::RegisterMockedURLLoad(
+        url_test_helpers::ToKURL("http://somethinglocal/foo.html"),
+        test::CoreTestDataPath("foo.html"), WebString("text/html"),
+        URLLoaderMockFactory::GetSingletonInstance(),
+        network::mojom::IPAddressSpace::kLoopback);
   }
 
   void TearDown() override {
@@ -347,12 +329,8 @@ class DocumentLoaderTest : public testing::Test,
   }
 
   bool are_visited_links_partitioned() {
-    return GetParam() == kUnpartitionedStoragePartitionedNoSelfLinks ||
-           (GetParam() == kUnpartitionedStorageParttionedWithSelfLinks) ||
-           (GetParam() == kUnpartitionedStoragePartitionedLinksBothEnabled) ||
-           (GetParam() == kPartitionedStorageAndLinksNoSelfLinks) ||
-           (GetParam() == kPartitionedStorageAndLinksWithSelfLinks) ||
-           (GetParam() == kPartitionedAllEnabled);
+    return GetParam() == kUnpartitionedStorageParttionedWithSelfLinks ||
+           (GetParam() == kPartitionedStorageAndLinksWithSelfLinks);
   }
 
   class ScopedLoaderDelegate {
@@ -375,150 +353,9 @@ INSTANTIATE_TEST_SUITE_P(
     DocumentLoaderTest,
     DocumentLoaderTest,
     testing::Values(TestMode::kUnpartitionedStorageAndLinks,
-                    TestMode::kUnpartitionedStoragePartitionedNoSelfLinks,
                     TestMode::kUnpartitionedStorageParttionedWithSelfLinks,
-                    TestMode::kUnpartitionedStoragePartitionedLinksBothEnabled,
                     TestMode::kPartitionedStorageUnpartitionedLinks,
-                    TestMode::kPartitionedStorageAndLinksNoSelfLinks,
-                    TestMode::kPartitionedStorageAndLinksWithSelfLinks,
-                    TestMode::kPartitionedAllEnabled));
-
-TEST_P(DocumentLoaderTest, SingleChunk) {
-  class TestDelegate : public URLLoaderTestDelegate {
-   public:
-    void DidReceiveData(URLLoaderClient* original_client,
-                        base::span<const char> data) override {
-      EXPECT_EQ(34u, data.size())
-          << "foo.html was not served in a single chunk";
-      original_client->DidReceiveDataForTesting(data);
-    }
-  } delegate;
-
-  ScopedLoaderDelegate loader_delegate(&delegate);
-  frame_test_helpers::LoadFrame(MainFrame(), "https://example.com/foo.html");
-
-  // TODO(dcheng): How should the test verify that the original callback is
-  // invoked? The test currently still passes even if the test delegate
-  // forgets to invoke the callback.
-}
-
-// Test normal case of DocumentLoader::dataReceived(): data in multiple chunks,
-// with no reentrancy.
-TEST_P(DocumentLoaderTest, MultiChunkNoReentrancy) {
-  class TestDelegate : public URLLoaderTestDelegate {
-   public:
-    void DidReceiveData(URLLoaderClient* original_client,
-                        base::span<const char> data) override {
-      EXPECT_EQ(34u, data.size())
-          << "foo.html was not served in a single chunk";
-      // Chunk the reply into one byte chunks.
-      for (size_t i = 0; i < data.size(); ++i) {
-        original_client->DidReceiveDataForTesting(data.subspan(i, 1));
-      }
-    }
-  } delegate;
-
-  ScopedLoaderDelegate loader_delegate(&delegate);
-  frame_test_helpers::LoadFrame(MainFrame(), "https://example.com/foo.html");
-}
-
-// Finally, test reentrant callbacks to DocumentLoader::BodyDataReceived().
-TEST_P(DocumentLoaderTest, MultiChunkWithReentrancy) {
-  // This test delegate chunks the response stage into three distinct stages:
-  // 1. The first BodyDataReceived() callback, which triggers frame detach
-  //    due to committing a provisional load.
-  // 2. The middle part of the response, which is dispatched to
-  //    BodyDataReceived() reentrantly.
-  // 3. The final chunk, which is dispatched normally at the top-level.
-  class MainFrameClient : public URLLoaderTestDelegate,
-                          public frame_test_helpers::TestWebFrameClient {
-   public:
-    // URLLoaderTestDelegate overrides:
-    bool FillNavigationParamsResponse(WebNavigationParams* params) override {
-      params->response = WebURLResponse(params->url);
-      params->response.SetMimeType("application/x-webkit-test-webplugin");
-      params->response.SetHttpStatusCode(200);
-
-      String data("<html><body>foo</body></html>");
-      for (wtf_size_t i = 0; i < data.length(); i++)
-        data_.push_back(data[i]);
-
-      auto body_loader = std::make_unique<StaticDataNavigationBodyLoader>();
-      body_loader_ = body_loader.get();
-      params->body_loader = std::move(body_loader);
-      return true;
-    }
-
-    void Serve() {
-      {
-        // Serve the first byte to the real URLLoaderClient, which should
-        // trigger frameDetach() due to committing a provisional load.
-        base::AutoReset<bool> dispatching(&dispatching_did_receive_data_, true);
-        DispatchOneByte();
-      }
-
-      // Serve the remaining bytes to complete the load.
-      EXPECT_FALSE(data_.empty());
-      while (!data_.empty())
-        DispatchOneByte();
-
-      body_loader_->Finish();
-      body_loader_ = nullptr;
-    }
-
-    // WebLocalFrameClient overrides:
-    void RunScriptsAtDocumentElementAvailable() override {
-      if (dispatching_did_receive_data_) {
-        // This should be called by the first BodyDataReceived() call, since
-        // it should create a plugin document structure and trigger this.
-        EXPECT_GT(data_.size(), 10u);
-        // Dispatch BodyDataReceived() callbacks for part of the remaining
-        // data, saving the rest to be dispatched at the top-level as
-        // normal.
-        while (data_.size() > 10)
-          DispatchOneByte();
-        served_reentrantly_ = true;
-      }
-      TestWebFrameClient::RunScriptsAtDocumentElementAvailable();
-    }
-
-    void DispatchOneByte() {
-      char c = data_.TakeFirst();
-      body_loader_->Write(base::make_span(&c, static_cast<size_t>(1)));
-    }
-
-    bool ServedReentrantly() const { return served_reentrantly_; }
-
-   private:
-    Deque<char> data_;
-    bool dispatching_did_receive_data_ = false;
-    bool served_reentrantly_ = false;
-    StaticDataNavigationBodyLoader* body_loader_ = nullptr;
-  };
-
-  // We use a plugin document triggered by "application/x-webkit-test-webplugin"
-  // mime type, because that gives us reliable way to get a WebLocalFrameClient
-  // callback from inside BodyDataReceived() call.
-  ScopedFakePluginRegistry fake_plugins;
-  MainFrameClient main_frame_client;
-  web_view_helper_.Initialize(&main_frame_client);
-  web_view_helper_.GetWebView()->GetPage()->GetSettings().SetPluginsEnabled(
-      true);
-
-  {
-    ScopedLoaderDelegate loader_delegate(&main_frame_client);
-    frame_test_helpers::LoadFrameDontWait(
-        MainFrame(), url_test_helpers::ToKURL("https://example.com/foo.html"));
-    main_frame_client.Serve();
-    frame_test_helpers::PumpPendingRequestsForFrameToLoad(MainFrame());
-  }
-
-  // Sanity check that we did actually test reeentrancy.
-  EXPECT_TRUE(main_frame_client.ServedReentrantly());
-
-  // MainFrameClient is stack-allocated, so manually Reset to avoid UAF.
-  web_view_helper_.Reset();
-}
+                    TestMode::kPartitionedStorageAndLinksWithSelfLinks));
 
 TEST_P(DocumentLoaderTest, isCommittedButEmpty) {
   WebViewImpl* web_view_impl =
@@ -529,7 +366,160 @@ TEST_P(DocumentLoaderTest, isCommittedButEmpty) {
                   ->IsCommittedButEmpty());
 }
 
-class DocumentLoaderSimTest : public SimTest {};
+class DocumentLoaderSimTest : public SimTest {
+ protected:
+  void InstallReenterHelper(WebLocalFrameImpl& frame) {
+    v8::Isolate* isolate = frame.GetAgentGroupScheduler()->Isolate();
+    v8::HandleScope handle_scope(isolate);
+    v8::Local<v8::Context> context = frame.MainWorldScriptContext();
+    v8::Context::Scope context_scope(context);
+    v8::MicrotasksScope microtasks_scope(
+        isolate, context->GetMicrotaskQueue(),
+        v8::MicrotasksScope::kDoNotRunMicrotasks);
+
+    v8::Local<v8::External> external_this = v8::External::New(
+        isolate, this, gin::kExternalPointerTypeTagDefaultTag);
+
+    context->Global()
+        ->Set(context,
+              v8::String::NewFromUtf8(isolate, "reenter").ToLocalChecked(),
+              v8::Function::New(context, &DocumentLoaderSimTest::ReenterThunk,
+                                external_this)
+                  .ToLocalChecked())
+        .ToChecked();
+  }
+
+  raw_ptr<SimRequest, UnprotectedInRelease | DanglingUntriaged>
+      main_resource_for_reenter_ = nullptr;
+  int reenter_call_count_ = 0;
+
+ private:
+  static void ReenterThunk(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Local<v8::External> external_that = info.DataV2().As<v8::External>();
+    DocumentLoaderSimTest* that = static_cast<DocumentLoaderSimTest*>(
+        external_that->Value(gin::kExternalPointerTypeTagDefaultTag));
+    that->Reenter();
+  }
+
+  void Reenter() {
+    ++reenter_call_count_;
+    LocalFrame* frame = GetDocument().GetFrame();
+    DocumentLoader* loader = frame->Loader().GetDocumentLoader();
+
+    EXPECT_TRUE(loader->IsInCommitDataForTesting());
+
+    // Operations like print preview or a devtools debugger breakpoint
+    // instantiate a `ScopedPagePauser` to prevent loading and other work from
+    // making forward progress inside a nested loop.
+    ScopedPagePauser pauser;
+
+    if (main_resource_for_reenter_) {
+      main_resource_for_reenter_->Write("<div id='reentered'></div>");
+
+      // The reentered chunk should be buffered, not processed yet.
+      EXPECT_FALSE(
+          frame->GetDocument()->getElementById(AtomicString("reentered")));
+    }
+
+    // If any writes to the main resource were queued above, destroying the
+    // ScopedPagePauser will undefer loading–which will immediately flush any
+    // pending received data to DocumentLoader while DocumentLoader is still
+    // in the `CommitData()` call.
+  }
+};
+
+// Standard case: each chunk arrives and is processed immediately in its own
+// top-level commit call.
+TEST_F(DocumentLoaderSimTest, ProcessDataBuffer_Streaming) {
+  SimRequest main_resource("https://example.com", "text/html");
+  LoadURL("https://example.com");
+
+  main_resource.Write("<html><body><div id='a'></div>");
+  EXPECT_TRUE(GetElementById("a"));
+
+  main_resource.Write("<div id='b'></div>");
+  EXPECT_TRUE(GetElementById("b"));
+
+  main_resource.Write("</body></html>");
+  main_resource.Finish();
+}
+
+// Test the case where multiple chunks arrive while the parser is blocked.
+// They should be accumulated and then processed in a single 'drain' iteration.
+TEST_F(DocumentLoaderSimTest, ProcessDataBuffer_Buffered) {
+  SimRequest main_resource("https://example.com", "text/html");
+  LoadURL("https://example.com");
+
+  // BlockParser() ensures chunks are accumulated in DocumentLoader's buffer.
+  GetDocument().Loader()->BlockParser();
+
+  main_resource.Write("<html><body><div id='a'></div>");
+  main_resource.Write("<div id='b'></div>");
+  main_resource.Finish();
+
+  // Chunks should be buffered, not processed yet.
+  EXPECT_FALSE(GetElementById("a"));
+  EXPECT_FALSE(GetElementById("b"));
+
+  GetDocument().Loader()->ResumeParser();
+
+  // All chunks should have been processed now.
+  EXPECT_TRUE(GetElementById("a"));
+  EXPECT_TRUE(GetElementById("b"));
+}
+
+// Test reentrancy into DocumentLoader during the initial `CommitData()` call.
+TEST_F(DocumentLoaderSimTest, ProcessDataBuffer_ReentrancyFromInitialCommit) {
+  SimRequest main_resource("https://example.com", "text/html");
+  base::AutoReset<raw_ptr<SimRequest, UnprotectedInRelease | DanglingUntriaged>>
+      main_resource_reset(&main_resource_for_reenter_, &main_resource);
+  LoadURL("https://example.com");
+
+  InstallReenterHelper(MainFrame());
+
+  main_resource.Write("<html><body><script>reenter();</script>");
+  EXPECT_EQ(1, reenter_call_count_);
+
+  main_resource.Finish();
+
+  EXPECT_TRUE(GetElementById("reentered"));
+}
+
+// Test reentrancy into DocumentLoader from a `CommitData()` call while draining
+// buffered data.
+TEST_F(DocumentLoaderSimTest, ProcessDataBuffer_ReentrancyDuringIteration) {
+  SimRequest main_resource("https://example.com", "text/html");
+  base::AutoReset<raw_ptr<SimRequest, UnprotectedInRelease | DanglingUntriaged>>
+      main_resource_reset(&main_resource_for_reenter_, &main_resource);
+  LoadURL("https://example.com");
+
+  // `BlockParser()` ensures DocumentLoader buffers data, which is necessary to
+  // trigger reentrancy in a `CommitData()` call while draining buffered data:
+  // this is somewhat of an edge case, but can happen if an OOPIF local root
+  // hasn't received its size yet.
+  //
+  // This is different from "normal" parser-blocking for scripts or stylesheets,
+  // which buffer inside `HTMLDocumentParser`.
+  GetDocument().Loader()->BlockParser();
+
+  InstallReenterHelper(MainFrame());
+
+  main_resource.Write("<html><body><script>reenter();</script>");
+  // Queue a second distinct chunk; if reentrancy in `DocumentLoader` is not
+  // correctly handled, this will trigger iterator invalidation DCHECKs (and
+  // potentially ASan failures if the Vector's backing store is resized).
+  main_resource.Write("<div id='chunk2'></div>");
+  // Since `DocumentLoader` is buffering, the chunks written above should not
+  // have been parsed yet.
+  EXPECT_EQ(0, reenter_call_count_);
+
+  GetDocument().Loader()->ResumeParser();
+  EXPECT_EQ(1, reenter_call_count_);
+  main_resource.Finish();
+
+  EXPECT_TRUE(GetElementById("chunk2"));
+  EXPECT_TRUE(GetElementById("reentered"));
+}
 
 TEST_F(DocumentLoaderSimTest, DocumentOpenUpdatesUrl) {
   SimRequest main_resource("https://example.com", "text/html");
@@ -560,6 +550,70 @@ TEST_F(DocumentLoaderSimTest, DocumentOpenUpdatesUrl) {
   EXPECT_EQ(KURL("https://example.com"), child_document->Loader()->Url());
 }
 
+TEST_F(DocumentLoaderSimTest, ObjectElementStaticDataHttpUrl) {
+  SimRequest main_resource("https://example.com", "text/html");
+  LoadURL("https://example.com");
+  main_resource.Write("<object id='target' data='about:blank'></object>");
+  Compositor().BeginFrame();
+  test::RunPendingTasks();
+
+  main_resource.Complete(
+      "<script>"
+      "const doc = document.getElementById('target').contentDocument;"
+      "doc.open();"
+      "doc.close();"
+      "</script>");
+
+  auto* object_frame = To<WebLocalFrameImpl>(MainFrame().FirstChild());
+  ASSERT_TRUE(object_frame);
+  LocalFrame* child = object_frame->GetFrame();
+  ASSERT_TRUE(IsA<HTMLObjectElement>(child->Owner()));
+  ASSERT_EQ(KURL("https://example.com"), child->GetDocument()->Url());
+  ASSERT_EQ(
+      0, child->Loader().GetDocumentLoader()->GetResponse().HttpStatusCode());
+
+  child->LoadJavaScriptURL(url_test_helpers::ToKURL("javascript:'<p>ok</p>'"));
+  Element* body = child->GetDocument()->body();
+  ASSERT_TRUE(body);
+  EXPECT_EQ("ok", body->textContent());
+}
+
+// A same-origin commit from an initial empty document keeps the window, so
+// the value must be set on a kept window too.
+TEST_F(DocumentLoaderSimTest, CanUseDeviceBoundSessionJsApiOnReusedWindow) {
+  SimRequest main_resource("https://example.com", "text/html");
+  SimRequest child_resource("https://example.com/child.html", "text/html");
+  LoadURL("https://example.com");
+  main_resource.Complete("<iframe src='child.html'></iframe>");
+
+  LocalFrame* child =
+      To<WebLocalFrameImpl>(MainFrame().FirstChild())->GetFrame();
+  ASSERT_TRUE(child->GetDocument()->IsInitialEmptyDocument());
+  LocalDOMWindow* initial_window = child->DomWindow();
+
+  const KURL url("https://example.com/child.html");
+  std::unique_ptr<WebNavigationParams> params =
+      WebNavigationParams::CreateWithEmptyHTMLForTesting(url);
+  params->storage_key =
+      BlinkStorageKey::CreateFirstParty(SecurityOrigin::Create(url));
+  // A commit that keeps the window expects a policy container, which the
+  // browser always sends.
+  MockPolicyContainerHost mock_policy_container_host;
+  params->policy_container = std::make_unique<WebPolicyContainer>(
+      WebPolicyContainerPolicies(),
+      mock_policy_container_host.BindNewEndpointAndPassDedicatedRemote());
+  params->can_use_device_bound_session_js_api = true;
+  child->Loader().CommitNavigation(std::move(params), nullptr);
+
+  EXPECT_EQ(initial_window, child->DomWindow());
+  EXPECT_TRUE(child->DomWindow()->CanUseDeviceBoundSessionJsApi());
+
+  // The iframe's own navigation to child.html is still queued. Let it commit
+  // and finish, so that `child_resource` is not pending at teardown.
+  test::RunPendingTasks();
+  child_resource.Complete("");
+}
+
 TEST_F(DocumentLoaderSimTest, FramePolicyIntegrityOnNavigationCommit) {
   SimRequest main_resource("https://example.com", "text/html");
   SimRequest iframe_resource("https://example.com/foo.html", "text/html");
@@ -582,17 +636,17 @@ TEST_F(DocumentLoaderSimTest, FramePolicyIntegrityOnNavigationCommit) {
   auto* child_window = child_frame->GetFrame()->DomWindow();
 
   EXPECT_TRUE(child_window->IsFeatureEnabled(
-      mojom::blink::PermissionsPolicyFeature::kPayment));
+      network::mojom::PermissionsPolicyFeature::kPayment));
 }
 
 TEST_P(DocumentLoaderTest, CommitsDeferredOnSameOriginNavigation) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com/foo.html");
+      KURL(NullUrl(), "https://www.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
   const KURL& same_origin_url =
-      KURL(NullURL(), "https://www.example.com/bar.html");
+      KURL(NullUrl(), "https://www.example.com/bar.html");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(same_origin_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -605,12 +659,12 @@ TEST_P(DocumentLoaderTest, CommitsDeferredOnSameOriginNavigation) {
 
 TEST_P(DocumentLoaderTest, CommitsDeferredOnDifferentOriginNavigation) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com/foo.html");
+      KURL(NullUrl(), "https://www.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
   const KURL& other_origin_url =
-      KURL(NullURL(), "https://www.another.com/bar.html");
+      KURL(NullUrl(), "https://www.another.com/bar.html");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(other_origin_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -623,12 +677,12 @@ TEST_P(DocumentLoaderTest, CommitsDeferredOnDifferentOriginNavigation) {
 
 TEST_P(DocumentLoaderTest, CommitsDeferredOnDifferentPortNavigation) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com:8000/foo.html");
+      KURL(NullUrl(), "https://www.example.com:8000/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com:8000/foo.html");
 
   const KURL& different_port_url =
-      KURL(NullURL(), "https://www.example.com:8080/bar.html");
+      KURL(NullUrl(), "https://www.example.com:8080/bar.html");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(different_port_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -641,11 +695,11 @@ TEST_P(DocumentLoaderTest, CommitsDeferredOnDifferentPortNavigation) {
 
 TEST_P(DocumentLoaderTest, CommitsNotDeferredOnDataURLNavigation) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com/foo.html");
+      KURL(NullUrl(), "https://www.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
-  const KURL& data_url = KURL(NullURL(), "data:,Hello%2C%20World!");
+  const KURL& data_url = KURL(NullUrl(), "data:,Hello%2C%20World!");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(data_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -658,11 +712,11 @@ TEST_P(DocumentLoaderTest, CommitsNotDeferredOnDataURLNavigation) {
 
 TEST_P(DocumentLoaderTest, NavigationToAboutBlank) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://subdomain.example.com/foo.html");
+      KURL(NullUrl(), "https://subdomain.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
-  const KURL& about_blank_url = KURL(NullURL(), "about:blank");
+  const KURL& about_blank_url = KURL(NullUrl(), "about:blank");
   std::unique_ptr<WebNavigationParams> params =
       std::make_unique<WebNavigationParams>();
   params->url = about_blank_url;
@@ -679,12 +733,12 @@ TEST_P(DocumentLoaderTest, NavigationToAboutBlank) {
 
 TEST_P(DocumentLoaderTest, SameOriginNavigation) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com/foo.html");
+      KURL(NullUrl(), "https://www.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
   const KURL& same_origin_url =
-      KURL(NullURL(), "https://www.example.com/bar.html");
+      KURL(NullUrl(), "https://www.example.com/bar.html");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(same_origin_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -708,12 +762,12 @@ TEST_P(DocumentLoaderTest, SameOriginNavigation) {
 
 TEST_P(DocumentLoaderTest, SameOriginNavigation_WithStorageAccess) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com/foo.html");
+      KURL(NullUrl(), "https://www.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
   const KURL& same_origin_url =
-      KURL(NullURL(), "https://www.example.com/bar.html");
+      KURL(NullUrl(), "https://www.example.com/bar.html");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(same_origin_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -731,21 +785,38 @@ TEST_P(DocumentLoaderTest, SameOriginNavigation_WithStorageAccess) {
                   ->LastNavigationHadTrustedInitiator());
 
   histogram_tester.ExpectUniqueSample(
-      "API.StorageAccess.DocumentLoadedWithStorageAccess", /*sample=*/true,
-      /*expected_bucket_count=*/1);
-  histogram_tester.ExpectUniqueSample(
       "API.StorageAccess.DocumentInheritedStorageAccess", /*sample=*/true,
       /*expected_bucket_count=*/1);
 }
 
+TEST_P(DocumentLoaderTest, CanUseDeviceBoundSessionJsApiFromCommitParams) {
+  WebViewImpl* web_view_impl =
+      web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
+  LocalFrame* local_frame =
+      To<LocalFrame>(web_view_impl->GetPage()->MainFrame());
+  EXPECT_FALSE(local_frame->DomWindow()->CanUseDeviceBoundSessionJsApi());
+
+  const KURL url(NullUrl(), "https://example.com/bar.html");
+  std::unique_ptr<WebNavigationParams> params =
+      WebNavigationParams::CreateWithEmptyHTMLForTesting(url);
+  params->can_use_device_bound_session_js_api = true;
+  local_frame->Loader().CommitNavigation(std::move(params), nullptr);
+  EXPECT_TRUE(local_frame->DomWindow()->CanUseDeviceBoundSessionJsApi());
+
+  // Each new document gets its own value.
+  local_frame->Loader().CommitNavigation(
+      WebNavigationParams::CreateWithEmptyHTMLForTesting(url), nullptr);
+  EXPECT_FALSE(local_frame->DomWindow()->CanUseDeviceBoundSessionJsApi());
+}
+
 TEST_P(DocumentLoaderTest, CrossOriginNavigation) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com/foo.html");
+      KURL(NullUrl(), "https://www.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
   const KURL& other_origin_url =
-      KURL(NullURL(), "https://www.another.com/bar.html");
+      KURL(NullUrl(), "https://www.another.com/bar.html");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(other_origin_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -765,21 +836,18 @@ TEST_P(DocumentLoaderTest, CrossOriginNavigation) {
                    ->LastNavigationHadTrustedInitiator());
 
   histogram_tester.ExpectUniqueSample(
-      "API.StorageAccess.DocumentLoadedWithStorageAccess", /*sample=*/false,
-      /*expected_bucket_count=*/1);
-  histogram_tester.ExpectUniqueSample(
       "API.StorageAccess.DocumentInheritedStorageAccess", /*sample=*/false,
       /*expected_bucket_count=*/1);
 }
 
 TEST_P(DocumentLoaderTest, StorageKeyFromNavigationParams) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com/foo.html");
+      KURL(NullUrl(), "https://www.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
   const KURL& other_origin_url =
-      KURL(NullURL(), "https://www.another.com/bar.html");
+      KURL(NullUrl(), "https://www.another.com/bar.html");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(other_origin_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -801,12 +869,12 @@ TEST_P(DocumentLoaderTest, StorageKeyFromNavigationParams) {
 
 TEST_P(DocumentLoaderTest, StorageKeyCrossSiteFromNavigationParams) {
   const KURL& requestor_url =
-      KURL(NullURL(), "https://www.example.com/foo.html");
+      KURL(NullUrl(), "https://www.example.com/foo.html");
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://example.com/foo.html");
 
   const KURL& other_origin_url =
-      KURL(NullURL(), "https://www.another.com/bar.html");
+      KURL(NullUrl(), "https://www.another.com/bar.html");
   std::unique_ptr<WebNavigationParams> params =
       WebNavigationParams::CreateWithEmptyHTMLForTesting(other_origin_url);
   params->requestor_origin = WebSecurityOrigin::Create(WebURL(requestor_url));
@@ -889,8 +957,8 @@ TEST_P(DocumentLoaderTest, PublicNonSecureNotCounted) {
       WebFeature::kMainFrameNonSecurePrivateAddressSpace));
 }
 
-TEST_P(DocumentLoaderTest, PrivateSecureNotCounted) {
-  // Checking to make sure secure pages served in the private address space
+TEST_P(DocumentLoaderTest, LocalSecureNotCounted) {
+  // Checking to make sure secure pages served in the local address space
   // aren't counted for WebFeature::kMainFrameNonSecurePrivateAddressSpace
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("https://192.168.1.1/foo.html");
@@ -900,8 +968,8 @@ TEST_P(DocumentLoaderTest, PrivateSecureNotCounted) {
       WebFeature::kMainFrameNonSecurePrivateAddressSpace));
 }
 
-TEST_P(DocumentLoaderTest, PrivateNonSecureIsCounted) {
-  // Checking to make sure non-secure pages served in the private address space
+TEST_P(DocumentLoaderTest, LocalNonSecureIsCounted) {
+  // Checking to make sure non-secure pages served in the local address space
   // are counted for WebFeature::kMainFrameNonSecurePrivateAddressSpace
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("http://192.168.1.1/foo.html");
@@ -911,8 +979,8 @@ TEST_P(DocumentLoaderTest, PrivateNonSecureIsCounted) {
       WebFeature::kMainFrameNonSecurePrivateAddressSpace));
 }
 
-TEST_P(DocumentLoaderTest, LocalNonSecureIsCounted) {
-  // Checking to make sure non-secure pages served in the local address space
+TEST_P(DocumentLoaderTest, LoopbackNonSecureIsCounted) {
+  // Checking to make sure non-secure pages served in the loopback address space
   // are counted for WebFeature::kMainFrameNonSecurePrivateAddressSpace
   WebViewImpl* web_view_impl =
       web_view_helper_.InitializeAndLoad("http://somethinglocal/foo.html");
@@ -922,8 +990,8 @@ TEST_P(DocumentLoaderTest, LocalNonSecureIsCounted) {
       WebFeature::kMainFrameNonSecurePrivateAddressSpace));
 }
 
-TEST_F(DocumentLoaderSimTest, PrivateNonSecureChildFrameNotCounted) {
-  // Checking to make sure non-secure iframes served in the private address
+TEST_F(DocumentLoaderSimTest, LocalNonSecureChildFrameNotCounted) {
+  // Checking to make sure non-secure iframes served in the local address
   // space are not counted for
   // WebFeature::kMainFrameNonSecurePrivateAddressSpace
   SimRequest main_resource("http://example.com", "text/html");
@@ -989,6 +1057,72 @@ TEST_P(DocumentLoaderTest, DecodedBodyDataWithBlockedParser) {
   EXPECT_EQ(MainFrame()->GetDocument().Body().TextContent(), "FOO");
 }
 
+// Commits `html` as `main_frame`'s document, optionally marking the response
+// plugin-intercepted as the browser does for responses claimed by a MIME
+// handler, and returns the committed document's body.
+Element* CommitHTMLForTest(WebLocalFrameImpl* main_frame,
+                           std::string_view html,
+                           bool intercepted_by_plugin) {
+  std::unique_ptr<WebNavigationParams> params =
+      WebNavigationParams::CreateWithHTMLStringForTesting(
+          base::span(html),
+          url_test_helpers::ToKURL("https://example.com/foo.html"));
+  params->response.SetInterceptedByPlugin(intercepted_by_plugin);
+  LocalFrame* local_frame = main_frame->GetFrame();
+  local_frame->Loader().CommitNavigation(std::move(params), nullptr);
+  frame_test_helpers::PumpPendingRequestsForFrameToLoad(main_frame);
+  return local_frame->GetDocument()->body();
+}
+
+// A document whose <meta> CSP forbids all inline style and whose body
+// carries an inline width. Whether the width applies discriminates the
+// plugin-intercepted inline-style exemption.
+constexpr char kInlineStylePageWithStrictCSP[] =
+    "<html><head><meta http-equiv=\"Content-Security-Policy\" "
+    "content=\"style-src 'none'\"></head>"
+    "<body style=\"width:100px\"></body></html>";
+
+// A plugin-intercepted response commits a browser-generated document whose
+// inline styles must be exempt from the CSP delivered with the intercepted
+// resource.
+TEST_P(DocumentLoaderTest, InterceptedByPluginAllowsInlineStyleUnderCSP) {
+  Element* body = CommitHTMLForTest(MainFrame(), kInlineStylePageWithStrictCSP,
+                                    /*intercepted_by_plugin=*/true);
+  ASSERT_TRUE(body);
+  EXPECT_EQ(100, body->OffsetWidth());
+}
+
+// Control for InterceptedByPluginAllowsInlineStyleUnderCSP: without the
+// plugin-intercepted bit, the same CSP must block the inline style. Guards
+// the test above from passing vacuously if the <meta> CSP were not applied.
+TEST_P(DocumentLoaderTest, CSPBlocksInlineStyleWithoutPluginInterception) {
+  Element* body = CommitHTMLForTest(MainFrame(), kInlineStylePageWithStrictCSP,
+                                    /*intercepted_by_plugin=*/false);
+  ASSERT_TRUE(body);
+  EXPECT_EQ(0, body->OffsetWidth());
+}
+
+// The exemption covers inline style only: a script-src policy on the same
+// plugin-intercepted document must still block inline script.
+TEST_P(DocumentLoaderTest, InterceptedByPluginKeepsScriptSrcEnforced) {
+  // Prove inline script executes in this harness, so the block below is
+  // CSP's doing rather than script being disabled.
+  Element* body = CommitHTMLForTest(
+      MainFrame(), "<body><script>document.title = 'ran';</script></body>",
+      /*intercepted_by_plugin=*/true);
+  ASSERT_TRUE(body);
+  ASSERT_EQ("ran", MainFrame()->GetFrame()->GetDocument()->title());
+
+  body = CommitHTMLForTest(
+      MainFrame(),
+      "<html><head><meta http-equiv=\"Content-Security-Policy\" "
+      "content=\"script-src 'none'\"></head>"
+      "<body><script>document.title = 'ran';</script></body></html>",
+      /*intercepted_by_plugin=*/true);
+  ASSERT_TRUE(body);
+  EXPECT_NE("ran", MainFrame()->GetFrame()->GetDocument()->title());
+}
+
 TEST_P(DocumentLoaderTest, EmbeddedCredentialsNavigation) {
   struct TestCase {
     const char* url;
@@ -1011,7 +1145,7 @@ TEST_P(DocumentLoaderTest, EmbeddedCredentialsNavigation) {
 TEST_P(DocumentLoaderTest, VisitedLinkSalt) {
   // Generate the constants.
   const uint64_t kSalt = base::RandUint64();
-  const KURL& kUrl = KURL(NullURL(), "https://www.example.com/foo.html");
+  const KURL& kUrl = KURL(NullUrl(), "https://www.example.com/foo.html");
 
   // Load a blank slate.
   WebViewImpl* web_view_impl =

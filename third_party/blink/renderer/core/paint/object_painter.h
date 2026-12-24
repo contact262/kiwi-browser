@@ -5,9 +5,9 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_PAINT_OBJECT_PAINTER_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_PAINT_OBJECT_PAINTER_H_
 
-#include "base/auto_reset.h"
 #include "cc/input/hit_test_opaqueness.h"
 #include "third_party/blink/renderer/core/style/computed_style_constants.h"
+#include "third_party/blink/renderer/platform/geometry/physical_offset.h"
 #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
 
 namespace gfx {
@@ -19,7 +19,6 @@ namespace blink {
 class DisplayItemClient;
 class LayoutObject;
 struct PaintInfo;
-struct PhysicalOffset;
 
 class ObjectPainter {
   STACK_ALLOCATED();
@@ -29,7 +28,6 @@ class ObjectPainter {
       : layout_object_(layout_object) {}
 
   void PaintOutline(const PaintInfo&, const PhysicalOffset& paint_offset);
-  void PaintInlineChildrenOutlines(const PaintInfo&);
   void AddURLRectIfNeeded(const PaintInfo&, const PhysicalOffset& paint_offset);
 
   // Paints the object atomically as if it created a new stacking context, for:

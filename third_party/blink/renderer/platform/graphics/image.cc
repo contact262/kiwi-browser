@@ -30,6 +30,7 @@
 
 #include <tuple>
 
+#include "base/no_destructor.h"
 #include "base/numerics/checked_math.h"
 #include "build/build_config.h"
 #include "cc/tiles/software_image_decode_cache.h"
@@ -45,13 +46,16 @@
 #include "third_party/blink/renderer/platform/graphics/paint/paint_image.h"
 #include "third_party/blink/renderer/platform/graphics/paint/paint_recorder.h"
 #include "third_party/blink/renderer/platform/graphics/paint/paint_shader.h"
+#include "third_party/blink/renderer/platform/image-decoders/image_decoder.h"
 #include "third_party/blink/renderer/platform/instrumentation/histogram.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
+#include "third_party/blink/renderer/platform/transforms/affine_transform.h"
 #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
 #include "third_party/blink/renderer/platform/wtf/shared_buffer.h"
 #include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
 #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+#include "third_party/blink/renderer/platform/wtf/wtf.h"
 #include "third_party/skia/include/core/SkCanvas.h"
 #include "third_party/skia/include/core/SkColorSpace.h"
 #include "third_party/skia/include/core/SkImage.h"
@@ -64,18 +68,23 @@
 
 namespace blink {
 
-Image::Image(ImageObserver* observer, bool is_multipart)
+Image::Image(ImageObserver* observer,
+             bool is_multipart,
+             bool is_cors_same_origin)
     : image_observer_disabled_(false),
       image_observer_(observer),
       stable_image_id_(PaintImage::GetNextId()),
-      is_multipart_(is_multipart) {}
+      is_multipart_(is_multipart),
+      is_cors_same_origin_(is_cors_same_origin) {}
 
 Image::~Image() = default;
 
 Image* Image::NullImage() {
   DCHECK(IsMainThread());
-  DEFINE_STATIC_REF(Image, null_image, (BitmapImage::Create()));
-  return null_image;
+  static const base::NoDestructor<scoped_refptr<Image>> null_image(
+      BitmapImage::Create(/*observer=*/nullptr, /*is_multipart=*/false,
+                          /*is_cors_same_origin=*/true));
+  return null_image->get();
 }
 
 // static
@@ -105,7 +114,9 @@ scoped_refptr<Image> Image::LoadPlatformResource(
   if (resource.IsEmpty())
     return Image::NullImage();
 
-  scoped_refptr<Image> image = BitmapImage::Create();
+  scoped_refptr<Image> image =
+      BitmapImage::Create(/*observer=*/nullptr, /*is_multipart=*/false,
+                          /*is_cors_same_origin=*/true);
   image->SetData(resource, true);
   return image;
 }
@@ -172,7 +183,7 @@ PaintImage Image::ResizeAndOrientImage(
     sampling = SkSamplingOptions(SkCubicResampler::CatmullRom());
 
   SkCanvas* canvas = surface->getCanvas();
-  canvas->concat(AffineTransformToSkMatrix(transform));
+  canvas->concat(transform.ToSkMatrix());
   canvas->drawImage(image.GetSwSkImage(), 0, 0, sampling, &paint);
 
   return PaintImageBuilder::WithProperties(std::move(image))
@@ -199,6 +210,10 @@ String Image::FilenameExtension() const {
 
 const AtomicString& Image::MimeType() const {
   return g_empty_atom;
+}
+
+C2PAManifestStatus Image::GetC2PAManifestStatus() const {
+  return C2PAManifestStatus::kUnknown;
 }
 
 namespace {
@@ -236,7 +251,6 @@ sk_sp<PaintShader> CreatePatternShader(const PaintImage& image,
 }
 
 SkTileMode ComputeTileMode(float left, float right, float min, float max) {
-  DCHECK(left < right);
   return left >= min && right <= max ? SkTileMode::kClamp : SkTileMode::kRepeat;
 }
 
@@ -252,14 +266,23 @@ void Image::DrawPattern(GraphicsContext& context,
   if (dest_rect.IsEmpty())
     return;  // nothing to draw
 
-  PaintImage image = PaintImageForCurrentFrame();
+  PaintImage image;
+  if (auto* bitmap = DynamicTo<BitmapImage>(this);
+      bitmap && draw_options.image_node_animation_info &&
+      draw_options.image_node_animation_info->node_id != kInvalidDOMNodeId) {
+    image = bitmap->PaintImageForCurrentFrameWithInfo(
+        draw_options.image_node_animation_info);
+  } else {
+    image = PaintImageForCurrentFrame();
+  }
+
   if (!image)
     return;  // nothing to draw
 
   // Fetch orientation data if needed.
   ImageOrientation orientation = ImageOrientationEnum::kDefault;
   if (draw_options.respect_orientation)
-    orientation = CurrentFrameOrientation();
+    orientation = Orientation();
 
   // |tiling_info.image_rect| is in source image space, unscaled but oriented.
   // image-resolution information is baked into |tiling_info.scale|,
@@ -323,10 +346,9 @@ void Image::DrawPattern(GraphicsContext& context,
 
   StartAnimation();
 
-  if (CurrentFrameIsLazyDecoded()) {
-    TRACE_EVENT_INSTANT1(TRACE_DISABLED_BY_DEFAULT("devtools.timeline"),
-                         "Draw LazyPixelRef", TRACE_EVENT_SCOPE_THREAD,
-                         "LazyPixelRef", image_id);
+  if (IsLazyDecoded()) {
+    TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("devtools.timeline"),
+                        "Draw LazyPixelRef", "LazyPixelRef", image_id);
   }
 }
 
@@ -340,13 +362,17 @@ scoped_refptr<Image> Image::ImageForDefaultFrame() {
   return image;
 }
 
-PaintImageBuilder Image::CreatePaintImageBuilder() {
+PaintImageBuilder Image::CreatePaintImageBuilder(
+    std::optional<PaintImage::Id> paint_id) {
   auto animation_type = MaybeAnimated() ? PaintImage::AnimationType::kAnimated
                                         : PaintImage::AnimationType::kStatic;
-  return PaintImageBuilder::WithDefault()
-      .set_id(stable_image_id_)
-      .set_animation_type(animation_type)
-      .set_is_multipart(is_multipart_);
+  auto builder = PaintImageBuilder::WithDefault();
+  builder.set_id(paint_id.value_or(stable_image_id_));
+  builder.set_animation_type(animation_type)
+      .set_is_multipart(is_multipart_)
+      .set_is_read_back_disallowed(!IsCorsSameOrigin());
+
+  return builder;
 }
 
 bool Image::ApplyShader(cc::PaintFlags& flags,
@@ -355,7 +381,15 @@ bool Image::ApplyShader(cc::PaintFlags& flags,
                         const ImageDrawOptions& draw_options) {
   // Default shader impl: attempt to build a shader based on the current frame
   // SkImage.
-  PaintImage image = PaintImageForCurrentFrame();
+  PaintImage image;
+  if (auto* bitmap = DynamicTo<BitmapImage>(this);
+      bitmap && draw_options.image_node_animation_info &&
+      draw_options.image_node_animation_info->node_id != kInvalidDOMNodeId) {
+    image = bitmap->PaintImageForCurrentFrameWithInfo(
+        draw_options.image_node_animation_info);
+  } else {
+    image = PaintImageForCurrentFrame();
+  }
   if (!image)
     return false;
 
@@ -388,7 +422,7 @@ SkBitmap Image::AsSkBitmapForCurrentFrame(
 
     ImageOrientation orientation = ImageOrientationEnum::kDefault;
     if (respect_image_orientation == kRespectImageOrientation)
-      orientation = bitmap_image->CurrentFrameOrientation();
+      orientation = bitmap_image->Orientation();
 
     gfx::Vector2dF image_scale(1, 1);
     if (density_corrected_size != paint_image_size) {
@@ -420,7 +454,7 @@ DarkModeImageCache* Image::GetDarkModeImageCache() {
 
 gfx::RectF Image::CorrectSrcRectForImageOrientation(gfx::SizeF image_size,
                                                     gfx::RectF src_rect) const {
-  ImageOrientation orientation = CurrentFrameOrientation();
+  ImageOrientation orientation = Orientation();
   DCHECK(orientation != ImageOrientationEnum::kDefault);
   AffineTransform forward_map = orientation.TransformFromDefault(image_size);
   AffineTransform inverse_map = forward_map.Inverse();

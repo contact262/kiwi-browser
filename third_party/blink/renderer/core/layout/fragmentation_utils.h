@@ -24,12 +24,15 @@ namespace blink {
 class EarlyBreak;
 class LayoutResult;
 
-// Each column in a flex container is fragmented independently, so we need to
-// track early break and break-after info for each column separately.
-struct FlexColumnBreakInfo {
+// Each column in a flex or column grid-lanes container is fragmented
+// independently, so we need to track early break and break-after info for each
+// column separately.
+struct ColumnBreakInfo {
   DISALLOW_NEW();
 
-  FlexColumnBreakInfo() = default;
+  ColumnBreakInfo() = default;
+  explicit ColumnBreakInfo(LayoutUnit column_intrinsic_block_size)
+      : column_intrinsic_block_size(column_intrinsic_block_size) {}
 
   void Trace(Visitor* visitor) const { visitor->Trace(early_break); }
 
@@ -72,9 +75,14 @@ inline bool IsBreakInside(const BlockBreakToken* token) {
 // overflow is clipped). In some cases it's not enough to just check if we're
 // currently performing block fragmentation; we also need to know if it has
 // already been fragmented (to resume layout correctly, but not break again).
+inline bool InvolvedInBlockFragmentation(
+    const ConstraintSpace& space,
+    const BlockBreakToken* previous_break_token) {
+  return space.HasBlockFragmentation() || IsBreakInside(previous_break_token);
+}
 inline bool InvolvedInBlockFragmentation(const BoxFragmentBuilder& builder) {
-  return builder.GetConstraintSpace().HasBlockFragmentation() ||
-         IsBreakInside(builder.PreviousBreakToken());
+  return InvolvedInBlockFragmentation(builder.GetConstraintSpace(),
+                                      builder.PreviousBreakToken());
 }
 
 // Return the fragment index (into the layout results vector in LayoutBox),
@@ -91,6 +99,18 @@ inline wtf_size_t FragmentIndex(const BlockBreakToken* incoming_break_token) {
 EBreakBetween CalculateBreakBetweenValue(LayoutInputNode child,
                                          const LayoutResult&,
                                          const BoxFragmentBuilder&);
+
+// Get the page name that the specified child fragment belongs to.
+//
+// Names propagated from descendants take precedence, but if none of them
+// propagate a page name, use the one specified on the child, or if the child
+// doesn't set a page name either, use whatever is inherited from the ancestry.
+AtomicString PageNameForChildFragment(const BoxFragmentBuilder&,
+                                      const PhysicalBoxFragment& child);
+
+// Return true if breaking inside this child is discouraged (break-inside:avoid)
+// or impossible (monolithic).
+bool ShouldAvoidBreakInside(const ConstraintSpace&, const LayoutResult&);
 
 // Return true if the container is being resumed after a fragmentainer break,
 // and the child is at the first fragment of a node, and we are allowed to break
@@ -154,11 +174,6 @@ inline LayoutUnit ClampedToValidFragmentainerCapacity(
   }
   return std::max(length, minimum);
 }
-
-// Return the logical size of the specified fragmentainer, with
-// clamping block_size.
-LogicalSize FragmentainerLogicalCapacity(
-    const PhysicalBoxFragment& fragmentainer);
 
 // Return the fragmentainer block-size to use during layout. This is normally
 // the same as the block-size we'll give to the fragment itself, but in order to
@@ -415,11 +430,10 @@ bool HasBreakOpportunityBeforeNextChild(
 // class C breakpoints. Those occur if there's a positive gap between the
 // block-start content edge of the container and the block-start margin edge of
 // the first in-flow child. https://www.w3.org/TR/css-break-3/#possible-breaks
-// If |flex_column_break_info| is supplied, we are running layout for a column
+// If |column_break_info| is supplied, we are running layout for a column
 // flex container, in which case, we may be tracking certain break behavior at
 // the column level.
 BreakStatus BreakBeforeChildIfNeeded(
-    const ConstraintSpace&,
     LayoutInputNode child,
     const LayoutResult&,
     LayoutUnit fragmentainer_block_offset,
@@ -427,13 +441,12 @@ BreakStatus BreakBeforeChildIfNeeded(
     bool has_container_separation,
     BoxFragmentBuilder*,
     bool is_row_item = false,
-    FlexColumnBreakInfo* flex_column_break_info = nullptr);
+    ColumnBreakInfo* column_break_info = nullptr);
 
 // Insert a break before the child, and propagate space shortage if needed.
 // |block_size_override| should only be supplied when you wish to propagate a
 // different block-size than that of the provided layout result.
 void BreakBeforeChild(
-    const ConstraintSpace&,
     LayoutInputNode child,
     const LayoutResult*,
     LayoutUnit fragmentainer_block_offset,
@@ -443,21 +456,14 @@ void BreakBeforeChild(
     BoxFragmentBuilder*,
     std::optional<LayoutUnit> block_size_override = std::nullopt);
 
-// Propagate the block-size of unbreakable content. This is used to inflate the
+// Calculate the block-size of unbreakable content. This is used to inflate the
 // initial minimal column block-size when balancing columns, before we calculate
 // a tentative (or final) column block-size. Unbreakable content will actually
 // fragment if the columns aren't large enough, and we want to prevent that, if
 // possible.
-inline void PropagateUnbreakableBlockSize(LayoutUnit block_size,
-                                          LayoutUnit fragmentainer_block_offset,
-                                          BoxFragmentBuilder* builder) {
-  // Whatever is before the block-start of the fragmentainer isn't considered to
-  // intersect with the fragmentainer, so subtract it (by adding the negative
-  // offset).
-  if (fragmentainer_block_offset < LayoutUnit())
-    block_size += fragmentainer_block_offset;
-  builder->PropagateTallestUnbreakableBlockSize(block_size);
-}
+LayoutUnit CalculateUnbreakableBlockSize(const ConstraintSpace&,
+                                         const LayoutResult&,
+                                         LayoutUnit fragmentainer_block_offset);
 
 // Propagate space shortage to the builder and beyond, if appropriate. This is
 // something we do during column balancing, when we already have a tentative
@@ -466,7 +472,6 @@ inline void PropagateUnbreakableBlockSize(LayoutUnit block_size,
 // when you wish to propagate a different block-size than that of the provided
 // layout result.
 void PropagateSpaceShortage(
-    const ConstraintSpace&,
     const LayoutResult*,
     LayoutUnit fragmentainer_block_offset,
     LayoutUnit fragmentainer_block_size,
@@ -491,7 +496,8 @@ void UpdateMinimalSpaceShortage(std::optional<LayoutUnit> space_shortage,
 // update the appeal of breaking before or inside the child (if we're not going
 // to break before it). If false is returned, it means that we need to break
 // before the child (or even earlier). See BreakBeforeChildIfNeeded() for
-// details on |flex_column_break_info|.
+// details on `column_break_info`. Note that `builder` is nullptr in cases
+// where the builder shouldn't be updated. This is the case for e.g. floats.
 bool MovePastBreakpoint(const ConstraintSpace& space,
                         LayoutInputNode child,
                         const LayoutResult& layout_result,
@@ -500,7 +506,7 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
                         BreakAppeal appeal_before,
                         BoxFragmentBuilder* builder,
                         bool is_row_item = false,
-                        FlexColumnBreakInfo* flex_column_break_info = nullptr);
+                        ColumnBreakInfo* column_break_info = nullptr);
 
 // Same as above, but without the parts that require an LayoutInputNode.
 bool MovePastBreakpoint(const ConstraintSpace& space,
@@ -510,28 +516,25 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
                         BreakAppeal appeal_before,
                         BoxFragmentBuilder* builder,
                         bool is_row_item = false,
-                        FlexColumnBreakInfo* flex_column_break_info = nullptr);
+                        ColumnBreakInfo* column_break_info = nullptr);
 
 // If the appeal of breaking before or inside the child is the same or higher
 // than any previous breakpoint we've found, set a new breakpoint in the
 // builder, and update appeal accordingly. See BreakBeforeChildIfNeeded() for
-// details on |flex_column_break_info|.
-void UpdateEarlyBreakAtBlockChild(
-    const ConstraintSpace&,
-    BlockNode child,
-    const LayoutResult&,
-    BreakAppeal appeal_before,
-    BoxFragmentBuilder*,
-    FlexColumnBreakInfo* flex_column_break_info = nullptr);
+// details on |column_break_info|.
+void UpdateEarlyBreakAtBlockChild(BlockNode child,
+                                  const LayoutResult&,
+                                  BreakAppeal appeal_before,
+                                  BoxFragmentBuilder*,
+                                  ColumnBreakInfo* column_break_info = nullptr);
 
 // Attempt to insert a soft break before the child, and return true if we did.
 // If false is returned, it means that the desired breakpoint is earlier in the
 // container, and that we need to abort and re-layout to that breakpoint.
 // |block_size_override| should only be supplied when you wish to propagate a
 // different block-size than that of the provided layout result. See
-// BreakBeforeChildIfNeeded() for details on |flex_column_break_info|.
+// BreakBeforeChildIfNeeded() for details on |column_break_info|.
 bool AttemptSoftBreak(
-    const ConstraintSpace&,
     LayoutInputNode child,
     const LayoutResult*,
     LayoutUnit fragmentainer_block_offset,
@@ -539,7 +542,14 @@ bool AttemptSoftBreak(
     BreakAppeal appeal_before,
     BoxFragmentBuilder*,
     std::optional<LayoutUnit> block_size_override = std::nullopt,
-    FlexColumnBreakInfo* flex_column_break_info = nullptr);
+    ColumnBreakInfo* column_break_info = nullptr);
+
+// Before layout of a child, set up fragmentation layout input.
+FragmentationLayoutInput GetFragmentationLayoutInputForChild(
+    BlockNode child,
+    const BlockBreakToken* child_break_token,
+    const EarlyBreak*,
+    const BoxFragmentBuilder&);
 
 // If we have an previously found break point, and we're entering an ancestor of
 // the node we're going to break before, return the early break inside. This can
@@ -576,7 +586,9 @@ ConstraintSpace CreateConstraintSpaceForFragmentainer(
     LogicalSize fragmentainer_size,
     LogicalSize percentage_resolution_size,
     bool balance_columns,
-    BreakAppeal min_break_appeal);
+    BreakAppeal min_break_appeal,
+    LayoutUnit block_start_annotation_space,
+    const BoxFragmentBuilder* = nullptr);
 
 // Calculate the container builder and constraint space for a multicol.
 BoxFragmentBuilder CreateContainerBuilderForMulticol(
@@ -605,12 +617,13 @@ inline LayoutUnit AdjustedMarginAfterFinalChildFragment(
 // been properly converted to LayoutNG.
 const BlockBreakToken* FindPreviousBreakToken(const PhysicalBoxFragment&);
 
+// Return the break token data of the first fragment generated by the node
+// or `nullptr` if the first fragment has no outgoing break token.
+const BreakTokenAlgorithmData* GetFirstFragmentBreakTokenData(
+    const PhysicalBoxFragment& fragment);
+
 // Return the LayoutBox::PhysicalFragments() index for this fragment.
 wtf_size_t BoxFragmentIndex(const PhysicalBoxFragment&);
-
-// Return the index of the fragmentainer preceding the first fragmentainer
-// inside this fragment. Used by nested block fragmentation.
-wtf_size_t PreviousInnerFragmentainerIndex(const PhysicalBoxFragment&);
 
 // Return the fragment's offset relatively to the top/left corner of an
 // imaginary box where all fragments generated by the node have been stitched
@@ -628,6 +641,18 @@ LayoutUnit BlockSizeForFragmentation(
     const LayoutResult&,
     WritingDirectionMode container_writing_direction);
 
+// Build a FragmentedOofContainer tree structure and store it in the fragment
+// builder. During relayout it will accompany the fragment builders in the tree
+// to ensure that all containers of OOFs are revisited.
+//
+// `result` is the LayoutResult of the outermost fragmentation context root.
+//
+// Return true if at least one OOF descendant needs to be laid out again. This
+// happens when the estimated containing block dimensions used previously turned
+// out to be wrong.
+bool BuildFragmentedOofContainerTree(const LayoutResult& result,
+                                     BoxFragmentBuilder*);
+
 // Return true if we support painting of multiple fragments for the given
 // content. Will return true for anything that is fragmentable / non-monolithic.
 // Will also return true for certain types of monolithic content, because, even
@@ -641,6 +666,6 @@ bool CanPaintMultipleFragments(const LayoutObject&);
 
 }  // namespace blink
 
-WTF_ALLOW_CLEAR_UNUSED_SLOTS_WITH_MEM_FUNCTIONS(blink::FlexColumnBreakInfo)
+WTF_ALLOW_CLEAR_UNUSED_SLOTS_WITH_MEM_FUNCTIONS(blink::ColumnBreakInfo)
 
 #endif  // THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_FRAGMENTATION_UTILS_H_

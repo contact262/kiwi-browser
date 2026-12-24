@@ -74,7 +74,13 @@ class ElementStyleResources {
   SVGResource* GetSVGResourceFromValue(CSSPropertyID,
                                        const cssvalue::CSSURIValue&);
 
-  void LoadPendingResources(ComputedStyleBuilder&);
+  bool HasPendingResources() const {
+    return !pending_image_properties_.empty() ||
+           !pending_svg_resource_properties_.empty();
+  }
+
+  void LoadPendingResources(ComputedStyleBuilder&, const CSSLengthResolver&);
+  void LoadPendingCursorImages(ComputedStyleBuilder&, const CSSLengthResolver&);
 
   void UpdateLengthConversionData(const CSSToLengthConversionData*);
 
@@ -85,12 +91,16 @@ class ElementStyleResources {
   StyleImage* LoadMaskSource(CSSValue&);
 
   void LoadPendingSVGResources(ComputedStyleBuilder&);
-  void LoadPendingImages(ComputedStyleBuilder&);
+  void LoadPendingImages(ComputedStyleBuilder&, const CSSLengthResolver&);
 
   Element& element_;
   HashSet<CSSPropertyID> pending_image_properties_;
   HashSet<CSSPropertyID> pending_svg_resource_properties_;
   float device_scale_factor_;
+  // Set once per element style resolve, alongside
+  // `pre_cached_container_sizes_`. Used to resolve the units of values that
+  // generated images resolve lazily rather than during style resolution.
+  const CSSToLengthConversionData* conversion_data_ = nullptr;
   PreCachedContainerSizes pre_cached_container_sizes_;
 };
 

@@ -4,59 +4,69 @@
 
 package org.chromium.chrome.browser;
 
+import static org.chromium.build.NullUtil.assertNonNull;
+import static org.chromium.build.NullUtil.assumeNonNull;
+
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.ActivityManager.RecentTaskInfo;
-import android.app.Notification;
-import android.app.SearchManager;
-import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.net.Uri;
-import android.os.Bundle;
-import android.provider.MediaStore;
 import android.text.TextUtils;
 
 import androidx.annotation.IntDef;
-import androidx.annotation.OptIn;
-import androidx.browser.auth.ExperimentalAuthTab;
+import androidx.annotation.VisibleForTesting;
 import androidx.browser.customtabs.CustomTabsIntent;
-import androidx.browser.customtabs.CustomTabsSessionToken;
 import androidx.browser.customtabs.TrustedWebUtils;
 import androidx.core.os.BuildCompat;
 
+import org.chromium.base.ApiCompatibilityUtils;
 import org.chromium.base.ApplicationStatus;
 import org.chromium.base.CommandLine;
-import org.chromium.base.ContextUtils;
 import org.chromium.base.IntentUtils;
 import org.chromium.base.Log;
-import org.chromium.base.PackageManagerUtils;
 import org.chromium.base.metrics.RecordHistogram;
+import org.chromium.base.metrics.RecordUserAction;
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
+import org.chromium.chrome.R;
+import org.chromium.chrome.browser.actor.ActorKeyedService;
+import org.chromium.chrome.browser.actor.ActorKeyedServiceFactory;
+import org.chromium.chrome.browser.actor.ActorTask;
+import org.chromium.chrome.browser.actor.ActorUtils;
+import org.chromium.chrome.browser.actor.foreground_service.ActorForegroundServiceController;
+import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.browserservices.SessionDataHolder;
+import org.chromium.chrome.browser.browserservices.SessionHandler;
+import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntentDataProvider.CustomTabsUiType;
+import org.chromium.chrome.browser.browserservices.intents.SessionHolder;
+import org.chromium.chrome.browser.browserservices.intents.WebappConstants;
 import org.chromium.chrome.browser.browserservices.ui.splashscreen.trustedwebactivity.TwaSplashController;
 import org.chromium.chrome.browser.customtabs.AuthTabIntentDataProvider;
 import org.chromium.chrome.browser.customtabs.CustomTabActivity;
 import org.chromium.chrome.browser.customtabs.CustomTabIntentDataProvider;
 import org.chromium.chrome.browser.customtabs.CustomTabsConnection;
-import org.chromium.chrome.browser.customtabs.IncognitoCustomTabIntentDataProvider;
+import org.chromium.chrome.browser.customtabs.content.WebAppLaunchHandler;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
-import org.chromium.chrome.browser.firstrun.FirstRunFlowSequencer;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
-import org.chromium.chrome.browser.intents.BrowserIntentUtils;
+import org.chromium.chrome.browser.glic.GlicEnabling;
+import org.chromium.chrome.browser.glic.GlicIntentConstants;
+import org.chromium.chrome.browser.init.ChromeBrowserInitializer;
+import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.PersistedInstanceType;
 import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
-import org.chromium.chrome.browser.notifications.NotificationPlatformBridge;
-import org.chromium.chrome.browser.partnercustomizations.PartnerBrowserCustomizations;
+import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
+import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
-import org.chromium.chrome.browser.searchwidget.SearchActivity;
 import org.chromium.chrome.browser.tab.Tab;
-import org.chromium.chrome.browser.ui.searchactivityutils.SearchActivityClient;
-import org.chromium.chrome.browser.ui.searchactivityutils.SearchActivityExtras.ResolutionType;
+import org.chromium.chrome.browser.tab.TabId;
+import org.chromium.chrome.browser.tabwindow.TabWindowInfo;
+import org.chromium.chrome.browser.tabwindow.TabWindowManager;
 import org.chromium.chrome.browser.util.AndroidTaskUtils;
-import org.chromium.chrome.browser.webapps.WebappLauncherActivity;
 import org.chromium.components.embedder_support.util.UrlConstants;
+import org.chromium.components.externalauth.ExternalAuthUtils;
 import org.chromium.ui.widget.Toast;
 import org.chromium.webapk.lib.common.WebApkConstants;
 
@@ -68,15 +78,19 @@ import java.util.Set;
  * Dispatches incoming intents to the appropriate activity based on the current configuration and
  * Intent fired.
  */
+@NullMarked
 public class LaunchIntentDispatcher {
     /** Extra indicating launch mode used. */
     public static final String EXTRA_LAUNCH_MODE =
             "com.google.android.apps.chrome.EXTRA_LAUNCH_MODE";
 
+    private static final String GLIC_EXTERNAL_TRIGGERING_ACTION =
+            GlicIntentConstants.ACTION_EXTERNAL_TRIGGERING;
+
     private static final String TAG = "ActivityDispatcher";
 
     private final Activity mActivity;
-    private Intent mIntent;
+    private final Intent mIntent;
 
     @IntDef({Action.CONTINUE, Action.FINISH_ACTIVITY, Action.FINISH_ACTIVITY_REMOVE_TASK})
     @Retention(RetentionPolicy.SOURCE)
@@ -87,22 +101,8 @@ public class LaunchIntentDispatcher {
     }
 
     /**
-     * Dispatches the intent in the context of the activity.
-     * In most cases calling this method will result in starting a new activity, in which case
-     * the current activity will need to be finished as per the action returned.
-     *
-     * @param currentActivity activity that received the intent
-     * @param intent intent to dispatch
-     * @return action to take
-     */
-    public static @Action int dispatch(Activity currentActivity, Intent intent) {
-        return new LaunchIntentDispatcher(currentActivity, intent).dispatch();
-    }
-
-    /**
-     * Dispatches the intent to proper tabbed activity.
-     * This method is similar to {@link #dispatch()}, but only handles intents that result in
-     * starting a tabbed activity (i.e. one of *TabbedActivity classes).
+     * Dispatches the intent to proper tabbed activity. Only handles intents that result in starting
+     * a tabbed activity (i.e. one of *TabbedActivity classes).
      *
      * @param currentActivity activity that received the intent
      * @param intent intent to dispatch
@@ -113,29 +113,15 @@ public class LaunchIntentDispatcher {
     }
 
     /**
-     * Dispatches the intent to Search Activity.
-     *
-     * @param client SearchActivityClient instance
-     * @param currentActivity activity that received the intent
-     * @param intent intent to dispatch
-     * @return action to take
-     */
-    public static @Action int dispatchToSearchActivity(
-            SearchActivityClient client, Activity currentActivity, Intent intent) {
-        client.requestOmniboxForResult(
-                client.newIntentBuilder()
-                        .setResolutionType(ResolutionType.OPEN_OR_LAUNCH_CHROME)
-                        .build());
-        return Action.FINISH_ACTIVITY;
-    }
-
-    /**
-     * Dispatches the intent to proper tabbed activity. This method is similar to {@link
-     * #dispatch()}, but only handles intents that result in starting a custom tab activity.
+     * Dispatches the intent to CustomTabActivity if the itent is a valid CustomTabActivity intent.
      */
     public static @Action int dispatchToCustomTabActivity(Activity currentActivity, Intent intent) {
         LaunchIntentDispatcher dispatcher = new LaunchIntentDispatcher(currentActivity, intent);
         if (!isCustomTabIntent(dispatcher.mIntent)) return Action.CONTINUE;
+        if (shouldOverrideAlwaysOpenInBrowser(dispatcher.mIntent)) {
+            RecordUserAction.record("CustomTabs.AlwaysOpenInBrowserOverride");
+            return dispatcher.dispatchToTabbedActivity();
+        }
         if (dispatcher.launchCustomTabActivity()) {
             return Action.FINISH_ACTIVITY;
         } else {
@@ -143,116 +129,193 @@ public class LaunchIntentDispatcher {
         }
     }
 
-    private LaunchIntentDispatcher(Activity activity, Intent intent) {
-        mActivity = activity;
-        mIntent = IntentUtils.sanitizeIntent(intent);
+    // These values are persisted to logs. Entries should not be renumbered and
+    // numeric values should never be reused.
+    @IntDef({
+        ExternalTriggerDispatchResult.STARTED_BACKGROUND_SERVICE,
+        ExternalTriggerDispatchResult.OPENED_FOREGROUND_TAB,
+        ExternalTriggerDispatchResult.ROUTED_TASK_INTERRUPT,
+        ExternalTriggerDispatchResult.REJECTED_NOT_GOOGLE_SIGNED,
+        ExternalTriggerDispatchResult.REJECTED_GLIC_DISABLED_FOR_PROFILE,
+        ExternalTriggerDispatchResult.TASK_INTERRUPT_TASK_NOT_FOUND,
+        ExternalTriggerDispatchResult.TASK_INTERRUPT_INTENT_CREATION_FAILED,
+        ExternalTriggerDispatchResult.NUM_ENTRIES
+    })
+    @Retention(RetentionPolicy.SOURCE)
+    public @interface ExternalTriggerDispatchResult {
+        int STARTED_BACKGROUND_SERVICE = 0;
+        int OPENED_FOREGROUND_TAB = 1;
+        int ROUTED_TASK_INTERRUPT = 2;
+        int REJECTED_NOT_GOOGLE_SIGNED = 3;
+        int REJECTED_GLIC_DISABLED_FOR_PROFILE = 4;
+        int TASK_INTERRUPT_TASK_NOT_FOUND = 5;
+        int TASK_INTERRUPT_INTENT_CREATION_FAILED = 6;
+        int NUM_ENTRIES = 7;
+    }
 
-        // Needs to be called as early as possible, to accurately capture the
-        // time at which the intent was received.
-        if (mIntent != null && BrowserIntentUtils.getStartupRealtimeMillis(mIntent) == -1) {
-            BrowserIntentUtils.addStartupTimestampsToIntent(mIntent);
+    private static void recordExternalTriggerDispatchResult(
+            @ExternalTriggerDispatchResult int result) {
+        RecordHistogram.recordEnumeratedHistogram(
+                "Glic.Android.ExternalTriggerIntent.DispatchResult",
+                result,
+                ExternalTriggerDispatchResult.NUM_ENTRIES);
+    }
+
+    /**
+     * Dispatches the intent to start ActorForegroundService securely for Glic triggering.
+     * Synchronously loads native to check the explicit opt-in state before routing.
+     */
+    public static @Action int dispatchGlicExternalTrigger(Activity currentActivity, Intent intent) {
+        Log.d(TAG, "dispatchGlicExternalTrigger");
+        if (!ChromeFeatureList.sGlicBackgroundTriggering.isEnabled()
+                || !GLIC_EXTERNAL_TRIGGERING_ACTION.equals(intent.getAction())) {
+            return Action.CONTINUE;
+        }
+
+        String callingPackage = currentActivity.getCallingPackage();
+        // TODO(b/548542183): Check calling package.
+        if (ExternalAuthUtils.getInstance().isGoogleSigned(callingPackage)) {
+
+            // Load native before checking consent state and starting the service.
+            // TODO(b/548905266): Should move to the foreground service imp if possible.
+            ChromeBrowserInitializer.getInstance().handleSynchronousStartup();
+
+            Profile profile = ProfileManager.getLastUsedRegularProfile();
+
+            if (!GlicEnabling.isEnabledForProfile(profile)) {
+                currentActivity.setResult(Activity.RESULT_CANCELED);
+                recordExternalTriggerDispatchResult(
+                        ExternalTriggerDispatchResult.REJECTED_GLIC_DISABLED_FOR_PROFILE);
+                return Action.FINISH_ACTIVITY;
+            }
+
+            if (!GlicEnabling.experimentalOptInIsNeeded(profile)) {
+                // EXTRA_CONVERSATION_ID is only populated for task interrupts of already active
+                // tasks.
+                String conversationId =
+                        IntentUtils.safeGetStringExtra(
+                                intent, GlicIntentConstants.EXTRA_CONVERSATION_ID);
+                if (!TextUtils.isEmpty(conversationId)
+                        && ChromeFeatureList.sActorNotificationIntentRouting.isEnabled()) {
+                    return routeTaskInterrupt(currentActivity, profile, conversationId);
+                }
+
+                // TODO(b/557413667): It should be possible to warm up Glic instance here as
+                // well, in the future.
+                if (ActorUtils.isBackgroundActuationEnabled()) {
+                    ActorKeyedService actorService =
+                            ActorKeyedServiceFactory.getForProfile(profile);
+                    if (actorService != null) {
+                        actorService.addExternalTriggerPendingTask();
+                    }
+                    currentActivity.setResult(Activity.RESULT_OK);
+                    recordExternalTriggerDispatchResult(
+                            ExternalTriggerDispatchResult.STARTED_BACKGROUND_SERVICE);
+                    return Action.FINISH_ACTIVITY;
+                }
+            }
+
+            Intent newTabIntent =
+                    ActorForegroundServiceController.get()
+                            .createTrustedPendingActorTaskNewTabIntent();
+            currentActivity.setResult(Activity.RESULT_OK);
+            recordExternalTriggerDispatchResult(
+                    ExternalTriggerDispatchResult.OPENED_FOREGROUND_TAB);
+            return dispatchToTabbedActivity(currentActivity, newTabIntent);
+        } else {
+            currentActivity.setResult(Activity.RESULT_CANCELED);
+            recordExternalTriggerDispatchResult(
+                    ExternalTriggerDispatchResult.REJECTED_NOT_GOOGLE_SIGNED);
+            return Action.FINISH_ACTIVITY;
         }
     }
 
     /**
-     * Figure out how to route the Intent.  Because this is on the critical path to startup, please
-     * avoid making the pathway any more complicated than it already is.  Make sure that anything
-     * you add _absolutely has_ to be here.
+     * Routes an interrupt for an ongoing task to the window holding the tab it is acting on, so
+     * that the user is returned to that tab rather than to a newly opened window.
      */
-    private @Action int dispatch() {
-        // Read partner browser customizations information asynchronously.
-        // We want to initialize early because when there are no tabs to restore, we should possibly
-        // show homepage, which might require reading PartnerBrowserCustomizations provider.
-        PartnerBrowserCustomizations.getInstance()
-                .initializeAsync(mActivity.getApplicationContext());
-
-        boolean isCustomTabIntent = isCustomTabIntent(mIntent);
-
-        int tabId = IntentHandler.getBringTabToFrontId(mIntent);
-        boolean incognito =
-                mIntent.getBooleanExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, false);
-
-        String url = IntentHandler.getUrlFromIntent(mIntent);
-
-        // Check if a web search Intent is being handled.
-        if (url == null
-                && tabId == Tab.INVALID_TAB_ID
-                && !incognito
-                && processWebSearchIntent(mIntent)) {
+    private static @Action int routeTaskInterrupt(
+            Activity currentActivity, Profile profile, String conversationId) {
+        ActorKeyedService actorService = ActorKeyedServiceFactory.getForProfile(profile);
+        // The sender may hold a conversation id whose task has already finished.
+        ActorTask task =
+                actorService == null ? null : actorService.getTaskByConversationId(conversationId);
+        if (task == null) {
+            currentActivity.setResult(Activity.RESULT_CANCELED);
+            recordExternalTriggerDispatchResult(
+                    ExternalTriggerDispatchResult.TASK_INTERRUPT_TASK_NOT_FOUND);
             return Action.FINISH_ACTIVITY;
         }
 
-        // Check if a LIVE WebappActivity has to be brought back to the foreground.  We can't
-        // check for a dead WebappActivity because we don't have that information without a global
-        // TabManager.  If that ever lands, code to bring back any Tab could be consolidated
-        // here instead of being spread between ChromeTabbedActivity and ChromeLauncherActivity.
-        // https://crbug.com/443772, https://crbug.com/522918
-        if (WebappLauncherActivity.bringWebappToFront(tabId)) {
-            return Action.FINISH_ACTIVITY_REMOVE_TASK;
-        }
-
-        // The notification settings cog on the flipped side of Notifications and in the Android
-        // Settings "App Notifications" view will open us with a specific category.
-        if (mIntent.hasCategory(Notification.INTENT_CATEGORY_NOTIFICATION_PREFERENCES)) {
-            NotificationPlatformBridge.launchNotificationPreferences(mIntent);
+        Intent bringToFrontIntent =
+                ActorForegroundServiceController.get().createTrustedBringTabToFrontIntent(task);
+        if (bringToFrontIntent == null) {
+            currentActivity.setResult(Activity.RESULT_CANCELED);
+            recordExternalTriggerDispatchResult(
+                    ExternalTriggerDispatchResult.TASK_INTERRUPT_INTENT_CREATION_FAILED);
             return Action.FINISH_ACTIVITY;
         }
 
-        // Check if we should push the user through First Run.
-        if (FirstRunFlowSequencer.launch(mActivity, mIntent, /* preferLightweightFre= */ false)) {
-            return Action.FINISH_ACTIVITY;
+        int targetWindowId = resolveTargetWindowId(task);
+        if (targetWindowId != TabWindowManager.INVALID_WINDOW_ID) {
+            bringToFrontIntent.putExtra(IntentHandler.EXTRA_WINDOW_ID, targetWindowId);
+            if (MultiWindowUtils.launchIntentInInstance(bringToFrontIntent, targetWindowId)) {
+                currentActivity.setResult(Activity.RESULT_OK);
+                recordExternalTriggerDispatchResult(
+                        ExternalTriggerDispatchResult.ROUTED_TASK_INTERRUPT);
+                return Action.FINISH_ACTIVITY;
+            }
+            // Without this the launch below targets whichever task is on top rather than the
+            // one holding the resolved window.
+            bringToFrontIntent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         }
 
-        // Check if we should launch a Custom Tab.
-        if (isCustomTabIntent) {
-            launchCustomTabActivity();
-            return Action.FINISH_ACTIVITY;
+        @Action int action = dispatchToTabbedActivity(currentActivity, bringToFrontIntent);
+        if (action != Action.CONTINUE) {
+            currentActivity.setResult(Activity.RESULT_OK);
+            recordExternalTriggerDispatchResult(
+                    ExternalTriggerDispatchResult.ROUTED_TASK_INTERRUPT);
         }
-
-        // b(357902796): Handle fall-back path for unbound WebAPKs.
-        if (isWebApkIntent(mIntent) && launchWebApk()) {
-            return Action.FINISH_ACTIVITY;
-        }
-
-        return dispatchToTabbedActivity();
+        return action;
     }
 
-    private boolean processWebSearchIntent(Intent intent) {
-        if (intent == null) return false;
+    /**
+     * Returns the window that should handle the interrupt, or {@link
+     * TabWindowManager#INVALID_WINDOW_ID} to let the launch decide.
+     */
+    private static int resolveTargetWindowId(ActorTask task) {
+        // A window whose task is gone must not be resurrected, so both candidates below are
+        // checked against the instances Android still reports as active.
+        Set<Integer> activeWindowIds =
+                MultiWindowUtils.getUsableInstanceIds(PersistedInstanceType.ACTIVE);
 
-        String query = null;
-        final String action = intent.getAction();
-        if (Intent.ACTION_SEARCH.equals(action)
-                || MediaStore.INTENT_ACTION_MEDIA_SEARCH.equals(action)) {
-            query = IntentUtils.safeGetStringExtra(intent, SearchManager.QUERY);
+        @TabId int targetTabId = task.getTargetTabId();
+        if (targetTabId != Tab.INVALID_TAB_ID) {
+            TabWindowInfo windowInfo =
+                    TabWindowManagerSingleton.getInstance().getTabWindowInfoById(targetTabId);
+            if (windowInfo != null && activeWindowIds.contains(windowInfo.windowId)) {
+                return windowInfo.windowId;
+            }
         }
-        if (TextUtils.isEmpty(query)) return false;
 
-        // Only the ChromeLauncherActivity can handle search intents. Drop the intent and abort the
-        // launch.
-        if (!(mActivity instanceof ChromeLauncherActivity)) return true;
-
-        Intent searchIntent = new Intent(Intent.ACTION_WEB_SEARCH);
-        searchIntent.putExtra(SearchManager.QUERY, query);
-
-        if (PackageManagerUtils.canResolveActivity(
-                searchIntent, PackageManager.GET_RESOLVED_FILTER)) {
-            mActivity.startActivity(searchIntent);
-        } else {
-            // Phone doesn't have a WEB_SEARCH action handler, open Search Activity with
-            // the given query.
-            Intent searchActivityIntent = new Intent(Intent.ACTION_MAIN);
-            searchActivityIntent.setClass(
-                    ContextUtils.getApplicationContext(), SearchActivity.class);
-            searchActivityIntent.putExtra(SearchManager.QUERY, query);
-            mActivity.startActivity(searchActivityIntent);
+        int backgroundWindowId =
+                ActorForegroundServiceController.get().getWindowIdForTask(task.getId());
+        if (backgroundWindowId != TabWindowManager.INVALID_WINDOW_ID
+                && activeWindowIds.contains(backgroundWindowId)) {
+            return backgroundWindowId;
         }
-        return true;
+
+        return TabWindowManager.INVALID_WINDOW_ID;
+    }
+
+    private LaunchIntentDispatcher(Activity activity, Intent intent) {
+        mActivity = activity;
+        mIntent = assertNonNull(IntentUtils.sanitizeIntent(intent));
     }
 
     /** When started with an intent, maybe pre-resolve the domain. */
     private void maybePrefetchDnsInBackground() {
-        if (mIntent != null && Intent.ACTION_VIEW.equals(mIntent.getAction())) {
+        if (Intent.ACTION_VIEW.equals(mIntent.getAction())) {
             String maybeUrl = IntentHandler.getUrlFromIntent(mIntent);
             if (maybeUrl != null) {
                 WarmupManager.getInstance().maybePrefetchDnsForUrlInBackground(mActivity, maybeUrl);
@@ -263,13 +326,12 @@ public class LaunchIntentDispatcher {
     /**
      * @return Whether the intent is for launching a Custom Tab.
      */
-    @OptIn(markerClass = ExperimentalAuthTab.class)
     public static boolean isCustomTabIntent(Intent intent) {
         if (intent == null) return false;
         Log.w(
                 TAG,
-                "CustomTabsIntent#shouldAlwaysUseBrowserUI() = "
-                        + CustomTabsIntent.shouldAlwaysUseBrowserUI(intent));
+                "CustomTabsIntent#shouldAlwaysUseBrowserUI() = %b",
+                CustomTabsIntent.shouldAlwaysUseBrowserUI(intent));
         if (CustomTabsIntent.shouldAlwaysUseBrowserUI(intent)
                 || (!intent.hasExtra(CustomTabsIntent.EXTRA_SESSION)
                         && !AuthTabIntentDataProvider.isAuthTabIntent(intent))) {
@@ -278,18 +340,21 @@ public class LaunchIntentDispatcher {
         return IntentHandler.getUrlFromIntent(intent) != null;
     }
 
-    private static boolean isWebApkIntent(Intent intent) {
-        return intent != null && intent.hasExtra(WebApkConstants.EXTRA_WEBAPK_PACKAGE_NAME);
-    }
-
     /** Creates an Intent that can be used to launch a {@link CustomTabActivity}. */
     public static Intent createCustomTabActivityIntent(Context context, Intent intent) {
         // Use the copy constructor to carry over the myriad of extras.
-        Uri uri = Uri.parse(IntentHandler.getUrlFromIntent(intent));
+        String uriString = IntentHandler.getUrlFromIntent(intent);
+        assumeNonNull(uriString);
+        Uri uri = Uri.parse(uriString);
 
         Intent newIntent = new Intent(intent);
-        newIntent.setAction(Intent.ACTION_VIEW);
-        newIntent.setData(uri);
+
+        if (ChromeFeatureList.isEnabled(ChromeFeatureList.CCT_DONT_OVERRIDE_INTENT_MIME_TYPE)) {
+            newIntent.setDataAndType(uri, intent.getType());
+        } else {
+            newIntent.setAction(Intent.ACTION_VIEW);
+            newIntent.setData(uri);
+        }
         newIntent.setClassName(context, CustomTabActivity.class.getName());
         // Make sure the result of the CustomTabActivity is forwarded to the client.
         newIntent.addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT);
@@ -326,7 +391,7 @@ public class LaunchIntentDispatcher {
                 context.grantUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (Exception e) {
                 // SecurityException or UndeclaredThrowableException.
-                // https://crbug.com/1373209
+                // https://crbug.com/40871591
                 Log.w(TAG, "Unable to grant Uri permission", e);
             }
         }
@@ -366,74 +431,114 @@ public class LaunchIntentDispatcher {
      */
     private boolean launchCustomTabActivity() {
         CustomTabsConnection.getInstance()
-                .onHandledIntent(
-                        CustomTabsSessionToken.getSessionTokenFromIntent(mIntent), mIntent);
+                .onHandledIntent(SessionHolder.getSessionHolderFromIntent(mIntent), mIntent);
 
         boolean isCustomTab = true;
         if (IntentHandler.shouldIgnoreIntent(mIntent, mActivity, isCustomTab)) {
             return false;
         }
 
+        // Strip internal verified-data tokens from incoming client intent. Even if stripping is
+        // bypassed (e.g., via pre-Android 13 Parcel mismatch), consumers only honor tokens present
+        // in WebAppLaunchHandler's in-process store.
+        WebAppLaunchHandler.stripVerifiedDataTokens(mIntent);
+
         if (!clearTopIntentsForCustomTabsEnabled(mIntent)) {
             // The old way of delivering intents relies on calling the activity directly via a
             // static reference. It doesn't allow using CLEAR_TOP, and also doesn't work when an
             // intent brings the task to foreground. The condition above is a temporary safety net.
-            boolean handled = SessionDataHolder.getInstance().handleIntent(mIntent);
-            if (handled) return true;
+            SessionHandler handler =
+                    SessionDataHolder.getInstance().getActiveHandlerForIntent(mIntent);
+            if (handler != null && handler.handleIntent(mIntent)) {
+                // Bring the task to the foreground.
+                // This is necessary because LaunchIntentDispatcher bypasses startActivity (which
+                // usually handles foregrounding) when it delegates to this handler.
+                ApiCompatibilityUtils.moveTaskToFront(mActivity, handler.getTaskId(), 0);
+                return true;
+            }
+        } else if (SessionDataHolder.getInstance()
+                        .getActiveHandlerClassInCurrentTask(mIntent, mActivity)
+                == null) {
+            // For TWAs, if the handler is not in the current task (e.g. launched from a trampoline
+            // activity with different task affinity), route the intent directly to the existing
+            // handler and bring its task to the foreground instead of spawning a new document task.
+            // Note: The handler is matched by session token, so this relies on the client giving
+            // each TWA task its own deterministic session ID. Otherwise multiple TWA tasks of the
+            // same app would share a session and this could resolve to the wrong task.
+            SessionHandler handler = SessionDataHolder.getInstance().getHandlerForIntent(mIntent);
+            if (handler != null) {
+                Intent forwardedIntent = new Intent(mIntent);
+                forwardedIntent.removeExtra(IntentHandler.EXTRA_CCT_EARLY_NAV);
+                maybePutCallingAppPackage(forwardedIntent);
+                WebAppLaunchHandler.copyFilePermissions(mActivity, mIntent, forwardedIntent);
+                WebAppLaunchHandler.copyShareDataPermissions(mActivity, mIntent, forwardedIntent);
+                Uri extraReferrer = mActivity.getReferrer();
+                if (extraReferrer != null) {
+                    forwardedIntent.putExtra(
+                            IntentHandler.EXTRA_ACTIVITY_REFERRER, extraReferrer.toString());
+                }
+                if (handler.handleIntent(forwardedIntent)) {
+                    ApiCompatibilityUtils.moveTaskToFront(mActivity, handler.getTaskId(), 0);
+                    return true;
+                }
+            }
         }
 
+        // Should not be set by external apps, remove if present.
+        mIntent.removeExtra(IntentHandler.EXTRA_CCT_EARLY_NAV);
         boolean startedNavigationEarly = maybeStartNavigation();
         RecordHistogram.recordBooleanHistogram(
                 "CustomTabs.Startup.StartedNavigationEarly", startedNavigationEarly);
         if (!startedNavigationEarly) maybePrefetchDnsInBackground();
 
-        // Strip EXTRA_CALLING_ACTIVITY_PACKAGE/EXTRA_LAUNCHED_FROM_PACKAGE if present on
-        // the original intent so that it cannot be spoofed by CCT client apps.
-        IntentUtils.safeRemoveExtra(mIntent, IntentHandler.EXTRA_CALLING_ACTIVITY_PACKAGE);
-        IntentUtils.safeRemoveExtra(mIntent, IntentHandler.EXTRA_LAUNCHED_FROM_PACKAGE);
-
         Intent intent = new Intent(mIntent);
-        String packageName = mActivity.getCallingPackage(); // from startActivityForResult
-        String packageNameIdentitySharing = getCallingPackageIdentitySharing();
-        if (packageName == null) packageName = packageNameIdentitySharing;
-        if (packageName != null) {
-            intent.putExtra(IntentHandler.EXTRA_CALLING_ACTIVITY_PACKAGE, packageName);
-        }
+        maybePutCallingAppPackage(intent);
 
-        if (startedNavigationEarly) intent.putExtra(IntentHandler.EXTRA_SKIP_PRECONNECT, true);
-
-        // Pass the package name obtained via identity sharing API separately from the one
-        // obtained via startActivityForResult.
-        boolean identityShared = packageNameIdentitySharing != null;
-        if (identityShared) {
-            intent.putExtra(IntentHandler.EXTRA_LAUNCHED_FROM_PACKAGE, packageNameIdentitySharing);
-        }
         // Create and fire a launch intent.
         Intent launchIntent = createCustomTabActivityIntent(mActivity, intent);
+
+        WebAppLaunchHandler.copyFilePermissions(mActivity, intent, launchIntent);
+        WebAppLaunchHandler.copyShareDataPermissions(mActivity, intent, launchIntent);
+
         Uri extraReferrer = mActivity.getReferrer();
+
         if (extraReferrer != null) {
             launchIntent.putExtra(IntentHandler.EXTRA_ACTIVITY_REFERRER, extraReferrer.toString());
         }
 
         // Allow disk writes during startActivity() to avoid strict mode violations on some
-        // Samsung devices, see https://crbug.com/796548.
+        // Samsung devices, see https://crbug.com/41361749.
         if (TwaSplashController.handleIntent(mActivity, launchIntent)) {
             return true;
         }
 
         mActivity.startActivity(launchIntent, null);
-        RecordHistogram.recordBooleanHistogram("CustomTabs.IdentityShared", identityShared);
         return true;
     }
 
-    private boolean maybeStartNavigation() {
-        if (!WarmupManager.getInstance().isCctPrewarmTabFeatureEnabled(false)) return false;
-        if (!ChromeFeatureList.isEnabled(ChromeFeatureList.CCT_EARLY_NAV)) return false;
-        if (IncognitoCustomTabIntentDataProvider.isValidIncognitoIntent(
-                mIntent, /* recordMetrics= */ false)) {
-            return false;
+    // Pass the target Activity the package name of the calling app.
+    // EXTRA_LAUNCHED_FROM_PACKAGE: set only when identity sharing is enabled by the calling app
+    // EXTRA_CALLING_ACTIVITY_PACKAGE: from either startActivityForResult or identity sharing
+    private void maybePutCallingAppPackage(Intent intent) {
+        // Strip EXTRA_CALLING_ACTIVITY_PACKAGE/EXTRA_LAUNCHED_FROM_PACKAGE if present on
+        // the original intent so that it cannot be spoofed by CCT client apps.
+        IntentUtils.safeRemoveExtra(intent, IntentHandler.EXTRA_CALLING_ACTIVITY_PACKAGE);
+        IntentUtils.safeRemoveExtra(intent, IntentHandler.EXTRA_LAUNCHED_FROM_PACKAGE);
+
+        String packageName = mActivity.getCallingPackage();
+        String packageNameIdentitySharing = getCallingPackageIdentitySharing();
+        if (packageName == null) packageName = packageNameIdentitySharing;
+        if (packageName != null) {
+            intent.putExtra(IntentHandler.EXTRA_CALLING_ACTIVITY_PACKAGE, packageName);
         }
+        if (packageNameIdentitySharing != null) {
+            intent.putExtra(IntentHandler.EXTRA_LAUNCHED_FROM_PACKAGE, packageNameIdentitySharing);
+        }
+    }
+
+    private boolean maybeStartNavigation() {
         if (!ProfileManager.isInitialized()) return false;
+        if (IntentHandler.willLaunchIncognitoCustomTab(mIntent)) return false;
         if (clearTopIntentsForCustomTabsEnabled(mIntent)
                 && SessionDataHolder.getInstance()
                                 .getActiveHandlerClassInCurrentTask(mIntent, mActivity)
@@ -446,43 +551,18 @@ public class LaunchIntentDispatcher {
         return CustomTabsConnection.getInstance().startEarlyNavigationInHiddenTab(profile, mIntent);
     }
 
-    private boolean launchWebApk() {
-        // TODO(crbug.com/357902796): it may be possible to save 20ms or so by calling into
-        // WebappLauncherActivity code directly instead of sending an intent.
-
-        Intent webApkIntent = new Intent(WebappLauncherActivity.ACTION_START_WEBAPP);
-        webApkIntent.setPackage(mActivity.getPackageName());
-
-        webApkIntent.setFlags(mIntent.getFlags());
-
-        Bundle copiedExtras = mIntent.getExtras();
-        if (copiedExtras != null) {
-            webApkIntent.putExtras(copiedExtras);
-        }
-
-        try {
-            mActivity.startActivity(webApkIntent);
-        } catch (ActivityNotFoundException e) {
-            Log.w(TAG, "Unable to launch browser in WebAPK mode.");
-            RecordHistogram.recordBooleanHistogram("WebApk.LaunchFromViewIntent", false);
-            return false;
-        }
-
-        RecordHistogram.recordBooleanHistogram("WebApk.LaunchFromViewIntent", true);
-        return true;
-    }
-
     /**
      * Returns client package name obtained from {@link Activity#getLaunchedFromPackage()}. {@code
      * null} if the underlying OS doesn't support the feature.
      */
-    private String getCallingPackageIdentitySharing() {
+    private @Nullable String getCallingPackageIdentitySharing() {
         return BuildCompat.isAtLeastU() ? mActivity.getLaunchedFromPackage() : null;
     }
 
     /** Handles launching a {@link ChromeTabbedActivity}. */
     @SuppressLint("InlinedApi")
-    @SuppressWarnings("checkstyle:SystemExitCheck") // Allowed due to https://crbug.com/847921#c17.
+    @SuppressWarnings(
+            "checkstyle:SystemExitCheck") // Allowed due to https://crbug.com/40578549#comment18.
     private @Action int dispatchToTabbedActivity() {
         maybePrefetchDnsInBackground();
 
@@ -490,7 +570,7 @@ public class LaunchIntentDispatcher {
 
         if (Intent.ACTION_VIEW.equals(newIntent.getAction())
                 && !IntentHandler.wasIntentSenderChrome(newIntent)) {
-            if (!chromeTabbedTaskExists()) {
+            if (!chromeTabbedTaskExists(mActivity)) {
                 newIntent.putExtra(IntentHandler.EXTRA_STARTED_TABBED_CHROME_TASK, true);
             }
             if ((newIntent.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) != 0) {
@@ -499,10 +579,7 @@ public class LaunchIntentDispatcher {
                 // the flag to take effect only once.
                 newIntent.setFlags(newIntent.getFlags() & ~Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
             }
-            RecordHistogram.recordBooleanHistogram(
-                    "Android.Intent.HasNonSpoofablePackageName", hasNonSpoofablePackageName());
-            boolean identityShared = getCallingPackageIdentitySharing() != null;
-            RecordHistogram.recordBooleanHistogram("Android.Intent.IdentityShared", identityShared);
+            maybePutCallingAppPackage(newIntent);
         }
 
         if (mActivity instanceof ChromeLauncherActivity) {
@@ -539,19 +616,21 @@ public class LaunchIntentDispatcher {
             newIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         }
 
-        if (newIntent.getComponent().getClassName().equals(mActivity.getClass().getName())) {
+        String className = assumeNonNull(newIntent.getComponent()).getClassName();
+        assumeNonNull(className);
+        if (className.equals(mActivity.getClass().getName())) {
             // We're trying to start activity that is already running - just continue.
             return Action.CONTINUE;
         }
 
-        // This system call is often modified by OEMs and not actionable. http://crbug.com/619646.
+        // This system call is often modified by OEMs and not actionable. http://crbug.com/41258613.
         try {
             mActivity.startActivity(newIntent);
         } catch (SecurityException ex) {
             if (isContentScheme) {
                 Toast.makeText(
                                 mActivity,
-                                org.chromium.chrome.R.string.external_app_restricted_access_error,
+                                R.string.external_app_restricted_access_error,
                                 Toast.LENGTH_LONG)
                         .show();
             } else {
@@ -562,7 +641,13 @@ public class LaunchIntentDispatcher {
         return Action.FINISH_ACTIVITY;
     }
 
-    private boolean chromeTabbedTaskExists() {
+    /**
+     * Checks if a Chrome tabbed task currently exists, either in the foreground or background.
+     *
+     * @param context The application context.
+     * @return whether a Chrome tabbed task is found (either running or in recent tasks).
+     */
+    public static boolean chromeTabbedTaskExists(Context context) {
         // Fast check for a running Chrome instance.
         for (Activity activity : ApplicationStatus.getRunningActivities()) {
             if (activity instanceof ChromeTabbedActivity) return true;
@@ -571,7 +656,7 @@ public class LaunchIntentDispatcher {
         try {
             Set<RecentTaskInfo> recentTaskInfos =
                     AndroidTaskUtils.getRecentTaskInfosMatchingComponentNames(
-                            mActivity, ChromeTabbedActivity.TABBED_MODE_COMPONENT_NAMES);
+                            context, ChromeTabbedActivity.TABBED_MODE_COMPONENT_NAMES);
             return !recentTaskInfos.isEmpty();
         } catch (SecurityException ex) {
             // If we can't query task status, assume a Chrome task exists so this doesn't
@@ -580,15 +665,49 @@ public class LaunchIntentDispatcher {
         }
     }
 
-    private boolean hasNonSpoofablePackageName() {
-        return !TextUtils.isEmpty(mActivity.getCallingPackage())
-                || !TextUtils.isEmpty(getCallingPackageIdentitySharing());
-    }
-
     private static boolean clearTopIntentsForCustomTabsEnabled(Intent intent) {
         // The new behavior is important for TWAs, but could potentially affect other clients.
         // For now we expose this risky change only to TWAs.
         return IntentUtils.safeGetBooleanExtra(
                 intent, TrustedWebUtils.EXTRA_LAUNCH_AS_TRUSTED_WEB_ACTIVITY, false);
+    }
+
+    @VisibleForTesting
+    static boolean shouldOverrideAlwaysOpenInBrowser(Intent intent) {
+        if (!ChromeFeatureList.sCctAlwaysOpenInBrowser.isEnabled()) {
+            return false;
+        }
+        if (!ChromeSharedPreferences.getInstance()
+                .readBoolean(ChromePreferenceKeys.CUSTOM_TABS_ALWAYS_OPEN_IN_BROWSER, false)) {
+            return false;
+        }
+        if (IntentHandler.wasIntentSenderChrome(intent)) {
+            return false;
+        }
+        if (AuthTabIntentDataProvider.isAuthTabIntent(intent)) {
+            return false;
+        }
+        if (clearTopIntentsForCustomTabsEnabled(intent)) {
+            return false;
+        }
+        if (IntentHandler.willLaunchIncognitoCustomTab(intent)) {
+            return false;
+        }
+        if (intent.hasExtra(WebappConstants.EXTRA_ID)
+                || intent.hasExtra(WebApkConstants.EXTRA_WEBAPK_PACKAGE_NAME)) {
+            return false;
+        }
+        if (IntentUtils.safeGetIntExtra(
+                        intent, CustomTabIntentDataProvider.EXTRA_UI_TYPE, CustomTabsUiType.DEFAULT)
+                != CustomTabsUiType.DEFAULT) {
+            return false;
+        }
+        if (CustomTabsConnection.getInstance()
+                        .extractTargetNetwork(
+                                intent, SessionHolder.getSessionHolderFromIntent(intent))
+                != null) {
+            return false;
+        }
+        return true;
     }
 }

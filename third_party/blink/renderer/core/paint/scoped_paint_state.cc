@@ -101,6 +101,8 @@ void ScopedPaintState::AdjustForPaintProperties(const LayoutObject& object) {
     new_chunk_properties.SetTransform(*transform);
     needs_new_chunk_properties = true;
   }
+  DCHECK(!properties->ElementCanvasTransform());
+  DCHECK(!properties->ElementCanvasClip());
   DCHECK(!properties->Translate());
   DCHECK(!properties->Rotate());
   DCHECK(!properties->Scale());
@@ -109,6 +111,11 @@ void ScopedPaintState::AdjustForPaintProperties(const LayoutObject& object) {
     // Similar to the above.
     DCHECK(!effect->HasRealEffects());
     new_chunk_properties.SetEffect(*effect);
+    needs_new_chunk_properties = true;
+  }
+
+  if (const auto* line_clamp_float_clip = properties->LineClampFloatClip()) {
+    new_chunk_properties.SetClip(*line_clamp_float_clip);
     needs_new_chunk_properties = true;
   }
 
@@ -135,8 +142,14 @@ void ScopedBoxContentsPaintState::AdjustForBoxContents(const LayoutBox& box) {
 
   DCHECK_EQ(paint_offset_, fragment_to_paint_->PaintOffset());
 
+  PropertyTreeStateOrAlias contents_properties =
+      fragment_to_paint_->ContentsProperties();
+  if (input_paint_info_.IsReadBackAllowedRendering()) {
+    contents_properties.StripTaintedFilters();
+  }
+
   chunk_properties_.emplace(input_paint_info_.context.GetPaintController(),
-                            fragment_to_paint_->ContentsProperties(), box,
+                            contents_properties, box,
                             input_paint_info_.DisplayItemTypeForClipping());
 
   if (const auto* properties = fragment_to_paint_->PaintProperties()) {
@@ -168,7 +181,8 @@ void ScopedBoxContentsPaintState::AdjustForBoxContents(const LayoutBox& box) {
       if (!box.IsLayoutView()) {
         if (auto* scrollable_area = box.GetScrollableArea()) {
           if (scrollable_area->MaximumScrollOffset().x() != 0) {
-            PhysicalRect content_rect = box.OverflowClipRect(paint_offset_);
+            PhysicalRect content_rect = box.OverflowClipRect();
+            content_rect.Move(paint_offset_);
             content_rect.Intersect(
                 PhysicalRect(input_paint_info_.GetCullRect().Rect()));
             mf_checker->NotifyPaintReplaced(
@@ -182,8 +196,9 @@ void ScopedBoxContentsPaintState::AdjustForBoxContents(const LayoutBox& box) {
         // boxes because they don't scroll in the viewport.
         if (const auto* properties = fragment_to_paint_->PaintProperties()) {
           if (const auto* translation = properties->PaintOffsetTranslation()) {
-            if (translation->ScrollTranslationForFixed())
+            if (translation->ScrollParentScrollTranslation()) {
               mf_ignore_scope_.emplace(*mf_checker);
+            }
           }
         }
       }

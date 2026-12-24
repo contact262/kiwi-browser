@@ -21,7 +21,6 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CSS_CSS_COMPUTED_STYLE_DECLARATION_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_CSS_COMPUTED_STYLE_DECLARATION_H_
 
-#include "base/memory/scoped_refptr.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/css/css_style_declaration.h"
 #include "third_party/blink/renderer/core/css/properties/css_property.h"
@@ -65,7 +64,6 @@ class CORE_EXPORT CSSComputedStyleDeclaration final
   ~CSSComputedStyleDeclaration() override;
 
   String GetPropertyValue(CSSPropertyID) const;
-  bool GetPropertyPriority(CSSPropertyID) const;
 
   MutableCSSPropertyValueSet* CopyProperties() const;
 
@@ -121,8 +119,7 @@ class CORE_EXPORT CSSComputedStyleDeclaration final
                    const String& priority,
                    ExceptionState&) override;
   String removeProperty(const String& property_name, ExceptionState&) override;
-  String CssFloat() const;
-  void SetCSSFloat(const String&, ExceptionState&);
+  void QuietlyRemoveProperty(const String& property_name) override;
   String cssText() const override;
   void setCSSText(const ExecutionContext*,
                   const String&,

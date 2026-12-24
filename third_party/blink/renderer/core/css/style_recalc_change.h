@@ -42,16 +42,28 @@ class CORE_EXPORT StyleRecalcChange {
     // Recalc scroll-state container query dependent elements within this
     // container, and also in nested containers.
     kRecalcDescendantScrollStateContainers = 1 << 5,
+    // Recalc anchored container query dependent elements within this container,
+    // but not in nested containers.
+    kRecalcAnchoredContainer = 1 << 6,
+    // Recalc anchored container query dependent elements within this container,
+    // and also in nested containers.
+    kRecalcDescendantAnchoredContainers = 1 << 7,
+    // Recalc descendant content-visibility elements within a changed
+    // scroll-marker-group property elements.
+    kRecalcDescendantContentVisibility = 1 << 8,
+    // Remove precomputed :hover styles from elements when ancestors have
+    // started to be affected by :hover rules.
+    kClearPrecomputedHover = 1 << 9,
     // If set, need to reattach layout tree.
-    kReattach = 1 << 6,
+    kReattach = 1 << 10,
     // If set, will prevent style recalc for the node passed to
     // ShouldRecalcStyleFor. This flag is lost when ForChildren is called.
-    kSuppressRecalc = 1 << 7,
+    kSuppressRecalc = 1 << 11,
     // If set, and kReattach is also set, the element should be explicitly
     // marked for re-attachment even if its style doesn't change. Used for query
     // container children to resume re-attachment that was blocked when style
     // recalc for container children was skipped.
-    kMarkReattach = 1 << 8,
+    kMarkReattach = 1 << 12,
   };
   using Flags = uint16_t;
 
@@ -64,15 +76,25 @@ class CORE_EXPORT StyleRecalcChange {
   static const Flags kRecalcScrollStateContainerFlags =
       kRecalcScrollStateContainer | kRecalcDescendantScrollStateContainers;
 
-  static const Flags kRecalcContainerFlags = kRecalcSizeContainerFlags |
-                                             kRecalcStyleContainerFlags |
-                                             kRecalcScrollStateContainerFlags;
+  static const Flags kRecalcAnchoredContainerFlags =
+      kRecalcAnchoredContainer | kRecalcDescendantAnchoredContainers;
+
+  static const Flags kRecalcContainerFlags =
+      kRecalcSizeContainerFlags | kRecalcStyleContainerFlags |
+      kRecalcScrollStateContainerFlags | kRecalcAnchoredContainerFlags;
+
+  // Flags which, when set, requires a traversal into descendant elements,
+  // and trigger an Element::RecalcOwnStyle() for elements whose current
+  // ComputedStyle has certain flags set.
+  static const Flags kRecalcFlags = kRecalcContainerFlags |
+                                    kRecalcDescendantContentVisibility |
+                                    kClearPrecomputedHover;
 
  public:
   enum Propagate {
     // No need to update style of any children.
     kNo,
-    // Need to update existence and style for pseudo elements.
+    // Need to update existence and style for pseudo-elements.
     kUpdatePseudoElements,
     // Need to recalculate style for children for inheritance. All changed
     // inherited properties can be propagated (PropagateInheritedProperties)
@@ -142,6 +164,23 @@ class CORE_EXPORT StyleRecalcChange {
     return {propagate_, static_cast<Flags>(
                             flags_ | kRecalcDescendantScrollStateContainers)};
   }
+  StyleRecalcChange ForceRecalcAnchoredContainer() const {
+    return {propagate_, static_cast<Flags>(flags_ | kRecalcAnchoredContainer)};
+  }
+  StyleRecalcChange ForceRecalcDescendantAnchoredContainers() const {
+    return {propagate_,
+            static_cast<Flags>(flags_ | kRecalcDescendantAnchoredContainers)};
+  }
+  StyleRecalcChange ForceRecalcDescendantContainers() const {
+    return {propagate_, static_cast<Flags>(flags_ | kRecalcContainerFlags)};
+  }
+  StyleRecalcChange ForceRecalcDescendantContentVisibility() const {
+    return {propagate_,
+            static_cast<Flags>(flags_ | kRecalcDescendantContentVisibility)};
+  }
+  StyleRecalcChange ForceClearPrecomputedHover() const {
+    return {propagate_, static_cast<Flags>(flags_ | kClearPrecomputedHover)};
+  }
   StyleRecalcChange SuppressRecalc() const {
     return {propagate_, static_cast<Flags>(flags_ | kSuppressRecalc)};
   }
@@ -158,7 +197,9 @@ class CORE_EXPORT StyleRecalcChange {
   }
   bool RecalcChildren() const { return propagate_ > kUpdatePseudoElements; }
   bool RecalcDescendants() const { return propagate_ == kRecalcDescendants; }
-  bool RecalcContainerQueryDependent(const Node&) const;
+  // Returns true if we should recalc style for the passed in Node based on the
+  // flags_ and current ComputedStyle.
+  bool RecalcFlagDependent(const Node&) const;
   bool UpdatePseudoElements() const { return propagate_ != kNo; }
   // Returns true if we should and can do independent inheritance. The passed in
   // computed style is the existing style for the element we are considering.
@@ -178,8 +219,8 @@ class CORE_EXPORT StyleRecalcChange {
   // root-font-size changes and kRecalcDescendants that happens for other
   // reasons.
   //
-  // See call to `UpdateRemUnits` in `Element::RecalcOwnStyle`.
-  bool RemUnitsMaybeChanged() const { return RecalcDescendants(); }
+  // See call to `UpdateRootRelativeUnits` in `Element::RecalcOwnStyle`.
+  bool RootRelativeUnitsMaybeChanged() const { return RecalcDescendants(); }
 
   // If true, the values of container-relative units may have changed.
   //
@@ -207,9 +248,17 @@ class CORE_EXPORT StyleRecalcChange {
   bool RecalcScrollStateContainerQueryDependent() const {
     return flags_ & kRecalcScrollStateContainerFlags;
   }
+  bool RecalcAnchoredContainerQueryDependent() const {
+    return flags_ & kRecalcAnchoredContainerFlags;
+  }
   bool RecalcContainerQueryDependent() const {
     return flags_ & kRecalcContainerFlags;
   }
+  bool RecalcDescendantContentVisibility() const {
+    return flags_ & kRecalcDescendantContentVisibility;
+  }
+  bool ClearPrecomputedHover() const { return flags_ & kClearPrecomputedHover; }
+  bool RecalcFlagDependent() const { return flags_ & kRecalcFlags; }
   Flags FlagsForChildren(const Element&) const;
 
   // To what extent do we need to update style for children.

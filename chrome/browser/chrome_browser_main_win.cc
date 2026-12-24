@@ -2,53 +2,55 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40285824): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
 
 #include "chrome/browser/chrome_browser_main_win.h"
 
 // windows.h must be included before shellapi.h
 #include <windows.h>
 
-#include <delayimp.h>
 #include <shellapi.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include <algorithm>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/base_switches.h"
+#include "base/check.h"
+#include "base/check_op.h"
 #include "base/command_line.h"
 #include "base/dcheck_is_on.h"
 #include "base/enterprise_util.h"
-#include "base/environment.h"
 #include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/important_file_writer_cleaner.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
-#include "base/i18n/rtl.h"
 #include "base/location.h"
+#include "base/logging.h"
+#include "base/metrics/field_trial.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/no_destructor.h"
+#include "base/notreached.h"
 #include "base/path_service.h"
 #include "base/scoped_native_library.h"
+#include "base/strings/cstring_view.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
-#include "base/trace_event/base_tracing.h"
+#include "base/time/time.h"
+#include "base/trace_event/trace_event.h"
 #include "base/types/expected.h"
 #include "base/version.h"
+#include "base/win/delayload_helpers.h"
 #include "base/win/pe_image.h"
-#include "base/win/win_util.h"
 #include "base/win/wrapped_window_proc.h"
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
@@ -56,9 +58,14 @@
 #include "chrome/browser/active_use_util.h"
 #include "chrome/browser/browser_features.h"
 #include "chrome/browser/browser_process.h"
-#include "chrome/browser/enterprise/platform_auth/platform_auth_policy_observer.h"
+#include "chrome/browser/device_reauth/win/authenticator_win.h"
+#include "chrome/browser/device_reauth/win/device_auth_availability_checker_win.h"
 #include "chrome/browser/first_run/first_run.h"
+#include "chrome/browser/first_run/upgrade_util.h"
+#include "chrome/browser/first_run/upgrade_util_win.h"
 #include "chrome/browser/performance_manager/public/dll_pre_read_policy_win.h"
+#include "chrome/browser/platform_experience/features.h"
+#include "chrome/browser/platform_experience/prefs.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_shortcut_manager.h"
 #include "chrome/browser/shell_integration_win.h"
@@ -66,7 +73,6 @@
 #include "chrome/browser/ui/simple_message_box.h"
 #include "chrome/browser/ui/uninstall_browser_prompt.h"
 #include "chrome/browser/web_applications/chrome_pwa_launcher/last_browser_file_util.h"
-#include "chrome/browser/web_applications/chrome_pwa_launcher/launcher_log_reporter.h"
 #include "chrome/browser/web_applications/chrome_pwa_launcher/launcher_update.h"
 #include "chrome/browser/web_applications/os_integration/web_app_handler_registration_utils_win.h"
 #include "chrome/browser/web_applications/os_integration/web_app_shortcut.h"
@@ -78,10 +84,12 @@
 #include "chrome/browser/win/conflicts/enumerate_shell_extensions.h"
 #include "chrome/browser/win/conflicts/module_database.h"
 #include "chrome/browser/win/conflicts/module_event_sink_impl.h"
+#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
 #include "chrome/browser/win/remove_app_compat_entries.h"
 #include "chrome/browser/win/util_win_service.h"
 #include "chrome/common/channel_info.h"
 #include "chrome/common/chrome_constants.h"
+#include "chrome/common/chrome_features.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/chrome_result_codes.h"
 #include "chrome/common/chrome_switches.h"
@@ -99,9 +107,9 @@
 #include "chrome/installer/util/shell_util.h"
 #include "chrome/installer/util/util_constants.h"
 #include "components/crash/core/app/crash_export_thunks.h"
-#include "components/crash/core/app/dump_hung_process_with_ptype.h"
 #include "components/crash/core/common/crash_key.h"
-#include "components/os_crypt/sync/os_crypt.h"
+#include "components/os_crypt/async/browser/os_crypt_win.h"
+#include "components/password_manager/core/browser/features/password_features.h"
 #include "components/prefs/pref_service.h"
 #include "components/variations/hashing.h"
 #include "components/version_info/channel.h"
@@ -109,16 +117,13 @@
 #include "components/webapps/common/web_app_id.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
-#include "content/public/browser/render_process_host.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/common/main_function_params.h"
 #include "sandbox/policy/switches.h"
 #include "sandbox/win/src/sandbox.h"
 #include "sandbox/win/src/sandbox_factory.h"
-#include "services/device/public/cpp/device_features.h"
 #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
 #include "services/device/public/cpp/geolocation/system_geolocation_source_win.h"
-#include "ui/accessibility/platform/ax_platform.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/l10n/l10n_util_win.h"
 #include "ui/base/ui_base_switches.h"
@@ -130,10 +135,12 @@
 #include "ui/strings/grit/app_locale_settings.h"
 
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
-#include "chrome/browser/win/conflicts/third_party_conflicts_manager.h"
-#endif
+#include "chrome/browser/platform_experience/installer/installer_win.h"
+#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
 
 namespace {
+
+constexpr base::TimeDelta kCacheBiometricsAvailabilityDelay = base::Seconds(30);
 
 typedef HRESULT (STDAPICALLTYPE* RegisterApplicationRestartProc)(
     const wchar_t* command_line,
@@ -142,13 +149,7 @@ typedef HRESULT (STDAPICALLTYPE* RegisterApplicationRestartProc)(
 void InitializeWindowProcExceptions() {
   base::win::WinProcExceptionFilter exception_filter =
       base::win::SetWinProcExceptionFilter(&CrashForException_ExportThunk);
-  DCHECK(!exception_filter);
-}
-
-// TODO(siggi): Remove once https://crbug.com/806661 is resolved.
-void DumpHungRendererProcessImpl(const base::Process& renderer) {
-  // Use a distinguishing process type for these reports.
-  crash_reporter::DumpHungProcessWithPtype(renderer, "hung-renderer");
+  CHECK(!exception_filter, base::NotFatalUntil::M162);
 }
 
 int GetMinimumFontSize() {
@@ -173,15 +174,13 @@ void DelayedRecordProcessorMetrics() {
 
 // Initializes the ModuleDatabase on its owning sequence. Also starts the
 // enumeration of registered modules in the Windows Registry.
-void InitializeModuleDatabase(
-    bool is_third_party_blocking_policy_enabled) {
-  DCHECK(ModuleDatabase::GetTaskRunner()->RunsTasksInCurrentSequence());
+void InitializeModuleDatabase() {
+  CHECK(ModuleDatabase::GetTaskRunner()->RunsTasksInCurrentSequence(),
+        base::NotFatalUntil::M162);
 
-  ModuleDatabase::SetInstance(
-      std::make_unique<ModuleDatabase>(is_third_party_blocking_policy_enabled));
+  ModuleDatabase::SetInstance(std::make_unique<ModuleDatabase>());
 
   auto* module_database = ModuleDatabase::GetInstance();
-  module_database->StartDrainingModuleLoadAttemptsLog();
 
   // Enumerate shell extensions and input method editors. It is safe to use
   // base::Unretained() here because the ModuleDatabase is never freed.
@@ -239,9 +238,8 @@ void InitializeModuleDatabase(
 
 // Gets the TimeDateStamp from the file on disk and, if successful, sends the
 // load event to the ModuleDatabase.
-void HandleModuleLoadEventWithoutTimeDateStamp(
-    const base::FilePath& module_path,
-    size_t module_size) {
+void HandleModuleLoadEventWithoutTimeDateStamp(base::FilePath module_path,
+                                               size_t module_size) {
   uint32_t size_of_image = 0;
   uint32_t time_date_stamp = 0;
   bool got_time_date_stamp = GetModuleImageSizeAndTimeDateStamp(
@@ -254,8 +252,9 @@ void HandleModuleLoadEventWithoutTimeDateStamp(
   if (!got_time_date_stamp)
     return;
 
-  ModuleDatabase::HandleModuleLoadEvent(
-      content::PROCESS_TYPE_BROWSER, module_path, module_size, time_date_stamp);
+  ModuleDatabase::HandleModuleLoadEvent(content::PROCESS_TYPE_BROWSER,
+                                        std::move(module_path), module_size,
+                                        time_date_stamp);
 }
 
 // Helper function for getting the module size associated with a module in this
@@ -333,7 +332,7 @@ bool TryGetModuleTimeDateStamp(void* module_load_address,
 }
 
 void ShowCloseBrowserFirstMessageBox() {
-  chrome::ShowWarningMessageBox(
+  chrome::ShowWarningMessageBoxAsync(
       nullptr, l10n_util::GetStringUTF16(IDS_PRODUCT_NAME),
       l10n_util::GetStringUTF16(IDS_UNINSTALL_CLOSE_APP));
 }
@@ -341,7 +340,7 @@ void ShowCloseBrowserFirstMessageBox() {
 // Updates all Progressive Web App launchers in |profile_dir| to the latest
 // version.
 void UpdatePwaLaunchersForProfile(const base::FilePath& profile_dir) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
   Profile* profile =
       g_browser_process->profile_manager()->GetProfileByPath(profile_dir);
   if (!profile) {
@@ -373,25 +372,52 @@ void UpdatePwaLaunchersForProfile(const base::FilePath& profile_dir) {
 }
 
 void MigratePinnedTaskBarShortcutsIfNeeded() {
+  PrefService* local_state = g_browser_process->local_state();
+  if (!local_state) {
+    return;
+  }
+
+  const bool migrate_shortcut_location = base::FeatureList::IsEnabled(
+      shell_integration::win::kMigrateTaskbarShortcutLocation);
+
   // Update this number when users should go through a taskbar shortcut
-  // migration again. The last reason to do this was crrev.com/798174. @
-  // 86.0.4231.0.
+  // migration again (https://crbug.com/559652784 for 156.0.8069.0, and
+  // crrev.com/798174 for 86.0.4231.0).
   //
   // Note: If shortcut updates need to be done once after a future OS upgrade,
   // that should be done by re-versioning Active Setup (see //chrome/installer
-  // and https://crbug.com/577697 for details).
-  const base::Version kLastVersionNeedingMigration({86, 0, 4231, 0});
+  // and https://crbug.com/41234315 for details).
+  const base::Version kLastVersionNeedingMigration =
+      migrate_shortcut_location ? base::Version({156, 0, 8069, 0})
+                                : base::Version({86, 0, 4231, 0});
 
-  PrefService* local_state = g_browser_process->local_state();
-  if (local_state) {
-    const base::Version last_version_migrated(
-        local_state->GetString(prefs::kShortcutMigrationVersion));
-    if (!last_version_migrated.IsValid() ||
-        last_version_migrated < kLastVersionNeedingMigration) {
-      shell_integration::win::MigrateTaskbarPins(base::BindOnce(
-          &PrefService::SetString, base::Unretained(local_state),
-          prefs::kShortcutMigrationVersion, version_info::GetVersionNumber()));
+  const base::Version last_version_migrated(
+      local_state->GetString(prefs::kShortcutMigrationVersion));
+  bool needs_migration = !last_version_migrated.IsValid() ||
+                         last_version_migrated < kLastVersionNeedingMigration;
+
+  // Periodically re-check taskbar shortcuts to repair shortcuts pinned after
+  // the initial migration (e.g., pinned from the Start Menu or Desktop).
+  if (!needs_migration && migrate_shortcut_location) {
+    const base::TimeDelta migration_interval =
+        shell_integration::win::kTaskbarShortcutMigrationInterval.Get();
+    if (migration_interval.is_positive()) {
+      const base::TimeDelta elapsed =
+          base::Time::Now() -
+          local_state->GetTime(prefs::kShortcutMigrationTime);
+      needs_migration = elapsed.is_negative() || elapsed > migration_interval;
     }
+  }
+
+  if (needs_migration) {
+    shell_integration::win::MigrateTaskbarPins(base::BindOnce(
+        [](PrefService* local_state) {
+          local_state->SetString(prefs::kShortcutMigrationVersion,
+                                 version_info::GetVersionNumber());
+          local_state->SetTime(prefs::kShortcutMigrationTime,
+                               base::Time::Now());
+        },
+        base::Unretained(local_state)));
   }
 }
 
@@ -469,15 +495,103 @@ void ReportParentProcessName() {
   }
 }
 
+void MaybeUpdateIsolationStateFromFieldTrial() {
+  std::string group_name;
+  base::FieldTrial* trial =
+      base::FeatureList::GetFieldTrial(features::kIsolatedProcess);
+  if (trial) {
+    group_name = trial->group_name();
+  }
+
+  const std::string old_group_name =
+      g_browser_process->local_state()->GetString(
+          prefs::kPreviousIsolationState);
+
+  if (group_name == old_group_name) {
+    return;
+  }
+
+  // If an enterprise administrator has set a Mandatory policy,
+  // do not allow a field trial to override it.
+  if (g_browser_process->local_state()->IsManagedPreference(
+          prefs::kProcessIsolationEnabled)) {
+    return;
+  }
+
+  // Only persist `prefs::kPreviousIsolationState` after
+  // `SetIsolationState` completes successfully. Persisting it
+  // before the re-encryption and registry update completes would leave
+  // the profile in an inconsistent state if shutdown or failure
+  // occurs mid-operation, preventing retry on subsequent startups.
+  chrome::SetIsolationState(
+      base::FeatureList::IsEnabled(features::kIsolatedProcess)
+          ? chrome::IsolationState::kProcessIsolation
+          : chrome::IsolationState::kIsolationDisabled,
+      g_browser_process->local_state(),
+      base::BindOnce(
+          [](std::string new_group_name,
+             base::expected<chrome::IsolationState, HRESULT> result) {
+            if (result.has_value()) {
+              g_browser_process->local_state()->SetString(
+                  prefs::kPreviousIsolationState, new_group_name);
+            }
+          },
+          std::move(group_name)));
+}
+
 // This error message is not localized because we failed to load the
 // localization data files.
 const char kMissingLocaleDataTitle[] = "Missing File Error";
 
-// TODO(http://crbug.com/338969): This should be used on Linux Aura as well.
+// TODO(http://crbug.com/41086785): This should be used on Linux Aura as well.
 const char kMissingLocaleDataMessage[] =
     "Unable to find locale data files. Please reinstall.";
 
+void LoadAllImportsForCoreDlls() {
+  // Core DLLs are linked with /DELAYLOAD in chrome.dll because they're not
+  // needed in child processes.
+  //
+  // In the browser process, core DLLs are always loaded early during startup
+  // (see crrev.com/c/8501898).
+  //
+  // Even if a DLL is loaded, delay-load imports are resolved lazily on first
+  // call via GetProcAddressForCaller, which acquires a critical section in
+  // apphelp.dll (SE_GetProcAddressForCaller). If another thread holds this
+  // critical section, the UI thread blocks on NtWaitForAlertByThreadId. Field
+  // data shows that this is a non-trivial source of jank.
+  //
+  // To eliminate this jank, this method resolves all delay-load imports for
+  // user32.dll, uxtheme.dll, gdi32.dll, imm32.dll and dwmapi.dll (loading those
+  // that aren't already loaded). It is called either:
+  // - In PreCreateThreads() (kPreCreateThreads). At this point, no task
+  //   executes on the ThreadPool due to an active execution fence (released in
+  //   BrowserMainLoop::CreateThreads()), so the apphelp.dll critical section
+  //   should rarely be contended.
+  // - Right after the FeatureList is created, before the ThreadPool is started
+  //   (kBeforeThreadPoolStart). The risk of contention is slightly lower, but
+  //   the main benefit is that imports are resolved even earlier, which avoids
+  //   more standalone (one import at a time) resolutions.
+  //
+  // These DLLs are required by the browser process, so a failure to load one
+  // of them or to resolve one of their imports is fatal (with crash keys
+  // identifying the module) rather than silently ignored.
+  static constexpr base::cstring_view kDlls[] = {
+      "USER32.dll", "dwmapi.dll", "UxTheme.dll", "GDI32.dll", "IMM32.dll",
+  };
+  for (base::cstring_view dll : kDlls) {
+    base::win::LoadAllImportsForDll(dll);
+  }
+}
+
 }  // namespace
+
+void MaybeLoadAllImportsForCoreDlls(
+    features::EagerlyResolveCoreDllsImportsTiming timing) {
+  if (base::FeatureList::IsEnabled(features::kEagerlyResolveCoreDllsImports) &&
+      features::kEagerlyResolveCoreDllsImportsTiming.Get() == timing) {
+    LoadAllImportsForCoreDlls();
+  }
+}
 
 int DoUninstallTasks(bool chrome_still_running) {
   // We want to show a warning to user (and exit) if Chrome is already running
@@ -486,15 +600,15 @@ int DoUninstallTasks(bool chrome_still_running) {
   // check once again after user acknowledges Uninstall dialog.
   if (chrome_still_running) {
     ShowCloseBrowserFirstMessageBox();
-    return chrome::RESULT_CODE_UNINSTALL_CHROME_ALIVE;
+    return CHROME_RESULT_CODE_UNINSTALL_CHROME_ALIVE;
   }
-  int result = chrome::ShowUninstallBrowserPrompt();
+  int result = ShowUninstallBrowserPrompt();
   if (browser_util::IsBrowserAlreadyRunning()) {
     ShowCloseBrowserFirstMessageBox();
-    return chrome::RESULT_CODE_UNINSTALL_CHROME_ALIVE;
+    return CHROME_RESULT_CODE_UNINSTALL_CHROME_ALIVE;
   }
 
-  if (result != chrome::RESULT_CODE_UNINSTALL_USER_CANCEL) {
+  if (result != CHROME_RESULT_CODE_UNINSTALL_USER_CANCEL) {
     // The following actions are just best effort.
     VLOG(1) << "Executing uninstall actions";
     // Remove shortcuts targeting chrome.exe or chrome_proxy.exe.
@@ -518,8 +632,31 @@ ChromeBrowserMainPartsWin::ChromeBrowserMainPartsWin(bool is_integration_test,
 
 ChromeBrowserMainPartsWin::~ChromeBrowserMainPartsWin() = default;
 
+int ChromeBrowserMainPartsWin::PreEarlyInitialization() {
+  if (const int result = ChromeBrowserMainParts::PreEarlyInitialization();
+      result != content::RESULT_CODE_NORMAL_EXIT) {
+    return result;
+  }
+
+  // If we are running stale binaries then relaunch and exit immediately.
+  if (upgrade_util::IsRunningOldChrome()) {
+    if (!upgrade_util::RelaunchChromeBrowser(
+            *base::CommandLine::ForCurrentProcess())) {
+      // The relaunch failed. Feel free to panic now.
+      DUMP_WILL_BE_NOTREACHED();
+    }
+
+    // Note, cannot return RESULT_CODE_NORMAL_EXIT here as this code needs to
+    // result in browser startup bailing.
+    return CHROME_RESULT_CODE_NORMAL_EXIT_UPGRADE_RELAUNCHED;
+  }
+
+  return content::RESULT_CODE_NORMAL_EXIT;
+}
+
 void ChromeBrowserMainPartsWin::ToolkitInitialized() {
-  DCHECK_NE(base::PlatformThread::CurrentId(), base::kInvalidThreadId);
+  CHECK_NE(base::PlatformThread::CurrentId(), base::kInvalidThreadId,
+           base::NotFatalUntil::M162);
   gfx::CrashIdHelper::RegisterMainThread(base::PlatformThread::CurrentId());
   ChromeBrowserMainParts::ToolkitInitialized();
   gfx::win::SetAdjustFontCallback(&l10n_util::AdjustUiFont);
@@ -532,10 +669,12 @@ void ChromeBrowserMainPartsWin::PreCreateMainMessageLoop() {
   SetupInstallerUtilStrings();
 
   PrefService* local_state = g_browser_process->local_state();
-  DCHECK(local_state);
+  CHECK(local_state, base::NotFatalUntil::M162);
 
   // Initialize the OSCrypt.
-  bool os_crypt_init = OSCrypt::Init(local_state);
+  bool os_crypt_init = os_crypt_async::Init(local_state);
+  // TODO(crbug.com/574803658): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
   DCHECK(os_crypt_init);
 
   base::SetExtraNoExecuteAllowedPath(chrome::DIR_USER_DATA);
@@ -548,8 +687,11 @@ void ChromeBrowserMainPartsWin::PreCreateMainMessageLoop() {
 }
 
 int ChromeBrowserMainPartsWin::PreCreateThreads() {
+  MaybeLoadAllImportsForCoreDlls(
+      features::EagerlyResolveCoreDllsImportsTiming::kPreCreateThreads);
+
   // Set crash keys containing the registry values used to determine Chrome's
-  // update channel at process startup; see https://crbug.com/579504.
+  // update channel at process startup; see https://crbug.com/41235563.
   const auto& details = install_static::InstallDetails::Get();
 
   static crash_reporter::CrashKeyString<50> ap_value("ap");
@@ -558,39 +700,32 @@ int ChromeBrowserMainPartsWin::PreCreateThreads() {
   static crash_reporter::CrashKeyString<32> update_cohort_name("cohort-name");
   update_cohort_name.Set(base::WideToUTF8(details.update_cohort_name()));
 
-  if (chrome::GetChannel() == version_info::Channel::CANARY) {
-    content::RenderProcessHost::SetHungRendererAnalysisFunction(
-        &DumpHungRendererProcessImpl);
-  }
-
-  // Pass the value of the UiAutomationProviderEnabled enterprise policy, if
-  // set, down to the accessibility platform after the platform is initialized
-  // in BrowserMainLoop::PostCreateMainMessageLoop() but before any UI is
-  // created.
-  if (auto* local_state = g_browser_process->local_state(); local_state) {
-    if (auto* pref =
-            local_state->FindPreference(prefs::kUiAutomationProviderEnabled);
-        pref && pref->IsManaged()) {
-      ui::AXPlatform::GetInstance().SetUiaProviderEnabled(
-          pref->GetValue()->GetBool());
-    }
-  }
-
   return ChromeBrowserMainParts::PreCreateThreads();
 }
 
-void ChromeBrowserMainPartsWin::PostCreateThreads() {
+int ChromeBrowserMainPartsWin::PostCreateThreads() {
+  const base::CommandLine& command_line =
+      *base::CommandLine::ForCurrentProcess();
+
+  // This timing is specific:
+  // - It must occur AFTER the process singleton is acquired in
+  //   ChromeMainDelegate::PostEarlyInitialization.
+  // - The updater's COM task needs to run after the ThreadPool's threads are
+  // released in BrowserMainLoop::CreateThreads()
+  // - It runs BEFORE PostCreateThreadsImpl() can launch child processes, so
+  // that creation of child processes that are doomed to fail don't race with
+  // the rename and shutdown of this browser process.
+  if (upgrade_util::DoUpgradeTasks(command_line)) {
+    return CHROME_RESULT_CODE_NORMAL_EXIT_UPGRADE_RELAUNCHED;
+  }
+
   performance_manager::InitializeDllPrereadPolicy();
 
-  ChromeBrowserMainParts::PostCreateThreads();
+  return ChromeBrowserMainParts::PostCreateThreads();
 }
 
 void ChromeBrowserMainPartsWin::PostMainMessageLoopRun() {
   base::ImportantFileWriterCleaner::GetInstance().Stop();
-
-  // The `ProfileManager` has been destroyed, so no new platform authentication
-  // requests will be created.
-  platform_auth_policy_observer_.reset();
 
   ChromeBrowserMainParts::PostMainMessageLoopRun();
 }
@@ -615,14 +750,7 @@ void ChromeBrowserMainPartsWin::PreProfileInit() {
   // `ModuleDatabase` is an endpoint for IPC from child processes.
   SetupModuleDatabase(&module_watcher_);
 
-  // Start up the platform auth SSO policy observer.
-  PrefService* const local_state = g_browser_process->local_state();
-  if (local_state)
-    platform_auth_policy_observer_ =
-        std::make_unique<PlatformAuthPolicyObserver>(local_state);
-
-  if (base::FeatureList::IsEnabled(features::kWinSystemLocationPermission) &&
-      !device::GeolocationSystemPermissionManager::GetInstance()) {
+  if (!device::GeolocationSystemPermissionManager::GetInstance()) {
     device::GeolocationSystemPermissionManager::SetInstance(
         device::SystemGeolocationSourceWin::
             CreateGeolocationSystemPermissionManager());
@@ -653,7 +781,7 @@ void ChromeBrowserMainPartsWin::PostBrowserStart() {
 
   // Verify that the delay load helper hooks are in place. This cannot be tested
   // from unit tests, so rely on this failing here.
-  DCHECK(__pfnDliFailureHook2);
+  CHECK(__pfnDliFailureHook2, base::NotFatalUntil::M162);
 
   InitializeChromeElf();
 
@@ -679,11 +807,6 @@ void ChromeBrowserMainPartsWin::PostBrowserStart() {
       base::BindOnce(&web_app::WriteChromePathToLastBrowserFile,
                      user_data_dir()));
 
-  // Record the result of the latest Progressive Web App launcher launch.
-  base::ThreadPool::PostTask(
-      FROM_HERE, {base::TaskPriority::BEST_EFFORT, base::MayBlock()},
-      base::BindOnce(&web_app::RecordPwaLauncherResult));
-
   // Possibly migrate pinned taskbar shortcuts.
   content::GetUIThreadTaskRunner({base::TaskPriority::BEST_EFFORT})
       ->PostTask(FROM_HERE,
@@ -697,7 +820,7 @@ void ChromeBrowserMainPartsWin::PostBrowserStart() {
   }
 
   // Some users are getting stuck in compatibility mode. Try to help them
-  // escape; see http://crbug.com/581499.
+  // escape; see http://crbug.com/41236791.
   base::ThreadPool::PostTask(
       FROM_HERE, {base::TaskPriority::BEST_EFFORT, base::MayBlock()},
       base::BindOnce([]() {
@@ -713,48 +836,52 @@ void ChromeBrowserMainPartsWin::PostBrowserStart() {
   g_browser_process->local_state()->SetBoolean(
       prefs::kOsUpdateHandlerEnabled,
       base::FeatureList::IsEnabled(features::kRegisterOsUpdateHandlerWin));
+  if (base::FeatureList::IsEnabled(
+          features::kInstallPlatformExperienceHelperWin)) {
+    base::ThreadPool::PostTask(
+        FROM_HERE,
+        {base::TaskPriority::BEST_EFFORT, base::MayBlock(),
+         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+        base::BindOnce([]() {
+          platform_experience::MaybeInstallPlatformExperienceHelper();
+          platform_experience::features::ActivateFieldTrials();
+        }));
+    platform_experience::prefs::SetPrefOverrides(
+        *g_browser_process->local_state());
+  }
 #endif  // GOOGLE_CHROME_BRANDING
+
+  // Record the launch result HRESULT if an attempt to launch an isolated
+  // browser was made during early startup. On launch failure, this records the
+  // failure HRESULT when the process falls through to run unisolated. On launch
+  // success, this records S_OK in the isolated browser process itself, because
+  // the launcher stub process terminates without initializing metrics.
+  if (auto launch_result = chrome::GetIsolatedBrowserLaunchResult()) {
+    base::UmaHistogramSparse("Windows.IsolatedBrowser.LaunchResult",
+                             *launch_result);
+  }
 
   // Record the parent process at a low priority.
   base::ThreadPool::PostTask(
       FROM_HERE, {base::TaskPriority::BEST_EFFORT, base::MayBlock()},
       base::BindOnce(&ReportParentProcessName));
 
+  content::GetUIThreadTaskRunner({base::TaskPriority::BEST_EFFORT})
+      ->PostTask(FROM_HERE,
+                 base::BindOnce(&MaybeUpdateIsolationStateFromFieldTrial));
+
+  if (base::FeatureList::IsEnabled(
+          password_manager::features::kDeviceReauthRefactor)) {
+    content::GetUIThreadTaskRunner({base::TaskPriority::BEST_EFFORT})
+        ->PostDelayedTask(
+            FROM_HERE,
+            base::BindOnce(
+                &DeviceAuthAvailabilityCheckerWin::CacheIfBiometricsAvailable,
+                std::make_unique<AuthenticatorWin>()),
+            kCacheBiometricsAvailabilityDelay);
+  }
+
   base::ImportantFileWriterCleaner::GetInstance().Start();
-}
-
-// static
-void ChromeBrowserMainPartsWin::PrepareRestartOnCrashEnviroment(
-    const base::CommandLine& parsed_command_line) {
-  // Clear this var so child processes don't show the dialog by default.
-  std::unique_ptr<base::Environment> env(base::Environment::Create());
-  env->UnSetVar(env_vars::kShowRestart);
-
-  // For non-interactive tests we don't restart on crash.
-  if (env->HasVar(env_vars::kHeadless))
-    return;
-
-  // If the known command-line test options are used we don't create the
-  // environment block which means we don't get the restart dialog.
-  if (parsed_command_line.HasSwitch(switches::kBrowserCrashTest) ||
-      parsed_command_line.HasSwitch(switches::kNoErrorDialogs))
-    return;
-
-  // The encoding we use for the info is "title|context|direction" where
-  // direction is either env_vars::kRtlLocale or env_vars::kLtrLocale depending
-  // on the current locale.
-  std::u16string dlg_strings(
-      l10n_util::GetStringUTF16(IDS_CRASH_RECOVERY_TITLE));
-  dlg_strings.push_back('|');
-  std::u16string adjusted_string(
-      l10n_util::GetStringUTF16(IDS_CRASH_RECOVERY_CONTENT));
-  base::i18n::AdjustStringForLocaleDirection(&adjusted_string);
-  dlg_strings.append(adjusted_string);
-  dlg_strings.push_back('|');
-  dlg_strings.append(base::ASCIIToUTF16(
-      base::i18n::IsRTL() ? env_vars::kRtlLocale : env_vars::kLtrLocale));
-
-  env->SetVar(env_vars::kRestartInfo, base::UTF16ToUTF8(dlg_strings));
 }
 
 // static
@@ -807,7 +934,7 @@ int ChromeBrowserMainPartsWin::HandleIconsCommands(
     return content::RESULT_CODE_NORMAL_EXIT;
   }
   // We don't hide icons so we shouldn't do anything special to show them
-  return chrome::RESULT_CODE_UNSUPPORTED_PARAM;
+  return CHROME_RESULT_CODE_UNSUPPORTED_PARAM;
 }
 
 // static
@@ -835,7 +962,7 @@ bool ChromeBrowserMainPartsWin::CheckMachineLevelInstall() {
         // Setup is triggered on system-level Chrome's first run.
         // TODO(gab): Instead of having callers of Active Setup think about
         // other callers, have Active Setup itself register when it ran and
-        // no-op otherwise (http://crbug.com/346843).
+        // no-op otherwise (http://crbug.com/40353153).
         if (!first_run::IsChromeFirstRun())
           uninstall_cmd.AppendSwitch(installer::switches::kTriggerActiveSetup);
 
@@ -893,6 +1020,10 @@ base::CommandLine ChromeBrowserMainPartsWin::GetRestartCommandLine(
 
   // Remove switches that should never be conveyed to the restart.
   switches.erase(switches::kFromInstaller);
+  // The `--isolated` switch should only be appended by the elevation service
+  // when launching an isolated child browser process, and never when launching
+  // directly from the shell.
+  switches.erase(switches::kIsolated);
 
   // Add remaining switches, but not non-switch arguments.
   for (const auto& it : switches)
@@ -959,40 +1090,13 @@ void ChromeBrowserMainPartsWin::OnModuleEvent(
 // the provided |module_watcher|.
 void ChromeBrowserMainPartsWin::SetupModuleDatabase(
     std::unique_ptr<ModuleWatcher>* module_watcher) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  DCHECK(module_watcher);
-
-#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
-  // Explicitly disable the third-party modules blocking.
-  //
-  // Because the blocking code lives in chrome_elf, it is not possible to check
-  // the feature (via the FeatureList API) or the policy to control whether it
-  // is enabled or not.
-  //
-  // What truly controls if the blocking is enabled is the presence of the
-  // module blocklist cache file. This means that to disable the feature, the
-  // cache must be deleted and the browser relaunched.
-  if (!ModuleDatabase::IsThirdPartyBlockingPolicyEnabled() ||
-      !ModuleBlocklistCacheUpdater::IsBlockingEnabled())
-    ThirdPartyConflictsManager::DisableThirdPartyModuleBlocking(
-        base::ThreadPool::CreateTaskRunner(
-            {base::TaskPriority::BEST_EFFORT,
-             base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN,
-             base::MayBlock()})
-            .get());
-#endif
-
-  bool third_party_blocking_policy_enabled =
-#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
-      ModuleDatabase::IsThirdPartyBlockingPolicyEnabled();
-#else
-      false;
-#endif
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+  CHECK(module_watcher, base::NotFatalUntil::M162);
 
   ModuleDatabase::GetTaskRunner()->PostTask(
-      FROM_HERE, base::BindOnce(&InitializeModuleDatabase,
-                                third_party_blocking_policy_enabled));
+      FROM_HERE, base::BindOnce(&InitializeModuleDatabase));
 
   *module_watcher = ModuleWatcher::Create(base::BindRepeating(
       &ChromeBrowserMainPartsWin::OnModuleEvent, base::Unretained(this)));
 }
+

@@ -4,8 +4,14 @@
 
 #include "third_party/blink/renderer/core/loader/preload_helper.h"
 
+#include <utility>
+
+#include "base/check_deref.h"
+#include "base/feature_list.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/rand_util.h"
 #include "base/timer/elapsed_timer.h"
+#include "services/metrics/public/cpp/ukm_builders.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom-blink.h"
 #include "third_party/blink/public/platform/platform.h"
@@ -43,7 +49,7 @@
 #include "third_party/blink/renderer/core/loader/resource/link_dictionary_resource.h"
 #include "third_party/blink/renderer/core/loader/resource/link_prefetch_resource.h"
 #include "third_party/blink/renderer/core/loader/resource/script_resource.h"
-#include "third_party/blink/renderer/core/loader/subresource_integrity_helper.h"
+#include "third_party/blink/renderer/core/loader/shared_dictionary_hint_type.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/page/viewport_description.h"
 #include "third_party/blink/renderer/core/scheduler/scripted_idle_task_controller.h"
@@ -55,9 +61,12 @@
 #include "third_party/blink/renderer/platform/loader/fetch/raw_resource.h"
 #include "third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h"
 #include "third_party/blink/renderer/platform/loader/fetch/resource_loader_options.h"
+#include "third_party/blink/renderer/platform/loader/integrity_report.h"
 #include "third_party/blink/renderer/platform/loader/link_header.h"
 #include "third_party/blink/renderer/platform/loader/subresource_integrity.h"
 #include "third_party/blink/renderer/platform/network/mime/mime_type_registry.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 
 namespace blink {
 
@@ -164,11 +173,12 @@ KURL GetBestFitImageURL(const Document& document,
                         const KURL& href,
                         const String& image_srcset,
                         const String& image_sizes) {
-  float source_size = SizesAttributeParser(media_values, image_sizes,
-                                           document.GetExecutionContext())
-                          .Size();
+  SizesAttributeParser sizes_parser(media_values, image_sizes,
+                                    document.GetExecutionContext());
+  // A link element has no dimension attribute aspect ratio.
   ImageCandidate candidate = BestFitSourceForImageAttributes(
-      media_values->DevicePixelRatio(), source_size, href, image_srcset);
+      media_values->DevicePixelRatio(), sizes_parser.Size(),
+      /*default_aspect_ratio=*/std::nullopt, href, image_srcset);
   return base_url.IsNull() ? document.CompleteURL(candidate.ToString())
                            : KURL(base_url, candidate.ToString());
 }
@@ -184,7 +194,12 @@ bool IsValidButUnsupportedAsAttribute(const String& as) {
          as == "video" || as == "worker" || as == "xslt";
 }
 
-bool IsNetworkHintAllowed(PreloadHelper::LoadLinksFromHeaderMode mode) {
+bool IsNetworkHintAllowed(PreloadHelper::LoadLinksFromHeaderMode mode,
+                          bool is_header_on_subresource) {
+  if (is_header_on_subresource &&
+      blink::features::kRestrictLinkHeaderOnSubresourceNetworkHint.Get()) {
+    return false;
+  }
   switch (mode) {
     case PreloadHelper::LoadLinksFromHeaderMode::kDocumentBeforeCommit:
       return true;
@@ -204,7 +219,12 @@ bool IsNetworkHintAllowed(PreloadHelper::LoadLinksFromHeaderMode mode) {
 }
 
 bool IsResourceLoadAllowed(PreloadHelper::LoadLinksFromHeaderMode mode,
-                           bool is_viewport_dependent) {
+                           bool is_viewport_dependent,
+                           bool is_header_on_subresource) {
+  if (is_header_on_subresource &&
+      blink::features::kRestrictLinkHeaderOnSubresourceResourceLoad.Get()) {
+    return false;
+  }
   switch (mode) {
     case PreloadHelper::LoadLinksFromHeaderMode::kDocumentBeforeCommit:
       return false;
@@ -224,7 +244,13 @@ bool IsResourceLoadAllowed(PreloadHelper::LoadLinksFromHeaderMode mode,
 }
 
 bool IsCompressionDictionaryLoadAllowed(
-    PreloadHelper::LoadLinksFromHeaderMode mode) {
+    PreloadHelper::LoadLinksFromHeaderMode mode,
+    bool is_header_on_subresource) {
+  if (is_header_on_subresource &&
+      blink::features::kRestrictLinkHeaderOnSubresourceCompressionDictionary
+          .Get()) {
+    return false;
+  }
   // Document header can trigger dictionary load after the page load completes.
   // Subresources header can trigger dictionary load if it is not from the
   // memory cache.
@@ -245,6 +271,43 @@ bool IsCompressionDictionaryLoadAllowed(
       return true;
   }
 }
+
+bool IsSubresourceLoad(PreloadHelper::LoadLinksFromHeaderMode mode) {
+  switch (mode) {
+    case PreloadHelper::LoadLinksFromHeaderMode::kDocumentBeforeCommit:
+    case PreloadHelper::LoadLinksFromHeaderMode::
+        kDocumentAfterCommitWithoutViewport:
+    case PreloadHelper::LoadLinksFromHeaderMode::
+        kDocumentAfterCommitWithViewport:
+    case PreloadHelper::LoadLinksFromHeaderMode::kDocumentAfterLoadCompleted:
+      return false;
+    case PreloadHelper::LoadLinksFromHeaderMode::kSubresourceFromMemoryCache:
+    case PreloadHelper::LoadLinksFromHeaderMode::kSubresourceNotFromMemoryCache:
+      return true;
+    default:
+      NOTREACHED();
+  }
+}
+
+PreloadHelper::OriginStatusOnSubresource GetOriginStatus(bool from_same_origin,
+                                                         bool to_same_origin) {
+  using OriginStatusOnSubresource = PreloadHelper::OriginStatusOnSubresource;
+  if (from_same_origin) {
+    if (to_same_origin) {
+      return OriginStatusOnSubresource::kFromSameOriginToSameOrigin;
+    } else {
+      return OriginStatusOnSubresource::kFromSameOriginToCrossOrigin;
+    }
+  } else {
+    if (to_same_origin) {
+      return OriginStatusOnSubresource::kFromCrossOriginToSameOrigin;
+    } else {
+      return OriginStatusOnSubresource::kFromCrossOriginToCrossOrigin;
+    }
+  }
+}
+
+constexpr double kUkmSamplingRate = 0.0025;
 
 }  // namespace
 
@@ -271,7 +334,7 @@ void PreloadHelper::DnsPrefetchIfNeeded(
             MakeGarbageCollected<ConsoleMessage>(
                 mojom::blink::ConsoleMessageSource::kOther,
                 mojom::blink::ConsoleMessageLevel::kVerbose,
-                String("DNS prefetch triggered for " + params.href.Host())),
+                StrCat({"DNS prefetch triggered for ", params.href.Host()})),
             document, frame);
       }
       WebPrescientNetworking* web_prescient_networking =
@@ -292,7 +355,7 @@ void PreloadHelper::PreconnectIfNeeded(
     return;
   }
   if (params.rel.IsPreconnect() && params.href.IsValid() &&
-      params.href.ProtocolIsInHTTPFamily()) {
+      params.href.ProtocolIsInHttpFamily()) {
     UseCounter::Count(document, WebFeature::kLinkRelPreconnect);
     if (caller == kLinkCalledFromHeader)
       UseCounter::Count(document, WebFeature::kLinkHeaderPreconnect);
@@ -302,18 +365,17 @@ void PreloadHelper::PreconnectIfNeeded(
           MakeGarbageCollected<ConsoleMessage>(
               mojom::blink::ConsoleMessageSource::kOther,
               mojom::blink::ConsoleMessageLevel::kVerbose,
-              String("Preconnect triggered for ") + params.href.GetString()),
+              StrCat({"Preconnect triggered for ", params.href.GetString()})),
           document, frame);
       if (params.cross_origin != kCrossOriginAttributeNotSet) {
         SendMessageToConsoleForPossiblyNullDocument(
             MakeGarbageCollected<ConsoleMessage>(
                 mojom::blink::ConsoleMessageSource::kOther,
                 mojom::blink::ConsoleMessageLevel::kVerbose,
-                String("Preconnect CORS setting is ") +
-                    String(
+                StrCat({"Preconnect CORS setting is ",
                         (params.cross_origin == kCrossOriginAttributeAnonymous)
                             ? "anonymous"
-                            : "use-credentials")),
+                            : "use-credentials"})),
             document, frame);
       }
     }
@@ -322,6 +384,10 @@ void PreloadHelper::PreconnectIfNeeded(
     if (web_prescient_networking) {
       web_prescient_networking->Preconnect(
           params.href, params.cross_origin != kCrossOriginAttributeAnonymous);
+    }
+    if (document && document->Fetcher()) {
+      document->Fetcher()->RecordPreconnect(params.href, params.cross_origin,
+                                            /*early_hints=*/false);
     }
   }
 }
@@ -333,7 +399,7 @@ void PreloadHelper::PreconnectIfNeeded(
 // to disable these preloads.
 std::optional<ResourceType> PreloadHelper::GetResourceTypeFromAsAttribute(
     const String& as) {
-  DCHECK_EQ(as.DeprecatedLower(), as);
+  DCHECK(as.ContainsNoAsciiUpper());
   if (as == "image")
     return ResourceType::kImage;
   if (as == "script")
@@ -471,11 +537,8 @@ void PreloadHelper::PreloadIfNeeded(
       resource_type == ResourceType::kFont) {
     if (!integrity_attr.empty()) {
       IntegrityMetadataSet metadata_set;
-      SubresourceIntegrity::ParseIntegrityAttribute(
-          integrity_attr,
-          SubresourceIntegrityHelper::GetFeatures(
-              document.GetExecutionContext()),
-          metadata_set);
+      SubresourceIntegrity::ParseIntegrityAttribute(integrity_attr,
+                                                    metadata_set);
       link_fetch_params.SetIntegrityMetadata(metadata_set);
       link_fetch_params.MutableResourceRequest().SetFetchIntegrity(
           integrity_attr);
@@ -494,7 +557,8 @@ void PreloadHelper::PreloadIfNeeded(
   link_fetch_params.SetContentSecurityPolicyNonce(params.nonce);
   Settings* settings = document.GetSettings();
   if (settings && settings->GetLogPreload()) {
-    String message = "Preload triggered for " + url.Host() + url.GetPath();
+    String message =
+        StrCat({"Preload triggered for ", url.Host(), url.GetPath()});
     String fetch_priority_message;
     if (!params.fetch_priority_hint.empty()) {
       mojom::blink::FetchPriorityHint hint =
@@ -516,7 +580,7 @@ void PreloadHelper::PreloadIfNeeded(
     document.AddConsoleMessage(MakeGarbageCollected<ConsoleMessage>(
         mojom::blink::ConsoleMessageSource::kOther,
         mojom::blink::ConsoleMessageLevel::kVerbose,
-        message + fetch_priority_message));
+        StrCat({message, fetch_priority_message})));
   }
   link_fetch_params.SetLinkPreload(true);
   link_fetch_params.SetRenderBlockingBehavior(
@@ -524,7 +588,7 @@ void PreloadHelper::PreloadIfNeeded(
   if (pending_preload) {
     if (RenderBlockingResourceManager* manager =
             document.GetRenderBlockingResourceManager()) {
-      if (EqualIgnoringASCIICase(params.as, "font")) {
+      if (EqualIgnoringAsciiCase(params.as, "font")) {
         manager->AddPendingFontPreload(*pending_preload);
       }
     }
@@ -570,30 +634,65 @@ void PreloadHelper::ModulePreloadIfNeeded(
 
   // Step 2. "Let destination be the current state of the as attribute (a
   // destination), or "script" if it is in no state." [spec text]
-  // Step 3. "If destination is not script-like, then queue a task on the
-  // networking task source to fire an event named error at the link element,
-  // and return." [spec text]
-  // Currently we only support as="script".
-  if (!params.as.empty() && params.as != "script") {
+  // Step 3. "If destination is not "style", "json", or script-like, then queue
+  // a task on the networking task source to fire an event named error at the
+  // link element, and return." [spec text] Currently we only support
+  // as="script". The `ModulePreloadStyleJson` feature flag enables as="style"
+  // and as="json". More module types such as "text" and "image" may be
+  // supported in the future.
+  const bool allow_style_and_json =
+      RuntimeEnabledFeatures::ModulePreloadStyleJsonEnabled();
+  ModuleType module_type = ModuleType::kInvalid;
+  if (params.as.empty() || params.as == "script") {
+    module_type = ModuleType::kJavaScriptOrWasm;
+  } else if (allow_style_and_json && params.as == "style") {
+    UseCounter::Count(document, WebFeature::kLinkRelModulePreloadStyle);
+    module_type = ModuleType::kCSS;
+  } else if (allow_style_and_json && params.as == "json") {
+    module_type = ModuleType::kJSON;
+  } else {
     document.AddConsoleMessage(MakeGarbageCollected<ConsoleMessage>(
         mojom::blink::ConsoleMessageSource::kOther,
         mojom::blink::ConsoleMessageLevel::kWarning,
-        String("<link rel=modulepreload> has an invalid `as` value " +
-               params.as)));
+        StrCat({"<link rel=modulepreload> has an invalid `as` value ",
+                params.as})));
     // This triggers the same logic as Step 11 asynchronously, which will fire
     // the error event.
     if (client) {
       modulator->TaskRunner()->PostTask(
-          FROM_HERE,
-          WTF::BindOnce(&SingleModuleClient::NotifyModuleLoadFinished,
-                        WrapPersistent(client), nullptr));
+          FROM_HERE, BindOnce(&SingleModuleClient::NotifyModuleLoadFinished,
+                              WrapPersistent(client), nullptr,
+                              ModuleImportPhase::kEvaluation));
     }
     return;
   }
+  CHECK_NE(module_type, ModuleType::kInvalid);
   mojom::blink::RequestContextType context_type =
-      mojom::blink::RequestContextType::SCRIPT;
+      mojom::blink::RequestContextType::UNSPECIFIED;
   network::mojom::RequestDestination destination =
-      network::mojom::RequestDestination::kScript;
+      network::mojom::RequestDestination::kEmpty;
+
+  switch (module_type) {
+    case ModuleType::kJavaScriptOrWasm:
+      context_type = mojom::blink::RequestContextType::SCRIPT;
+      destination = network::mojom::RequestDestination::kScript;
+      break;
+    case ModuleType::kCSS:
+      CHECK(allow_style_and_json);
+      context_type = mojom::blink::RequestContextType::STYLE;
+      destination = network::mojom::RequestDestination::kStyle;
+      break;
+    case ModuleType::kJSON:
+      CHECK(allow_style_and_json);
+      context_type = mojom::blink::RequestContextType::JSON;
+      destination = network::mojom::RequestDestination::kJson;
+      break;
+    default:
+      NOTREACHED();
+  }
+
+  CHECK_NE(context_type, mojom::blink::RequestContextType::UNSPECIFIED);
+  CHECK_NE(destination, network::mojom::RequestDestination::kEmpty);
 
   // Step 4. "Parse the URL given by the href attribute, relative to the
   // element's node document. If that fails, then return. Otherwise, let url be
@@ -603,8 +702,8 @@ void PreloadHelper::ModulePreloadIfNeeded(
     document.AddConsoleMessage(MakeGarbageCollected<ConsoleMessage>(
         mojom::blink::ConsoleMessageSource::kOther,
         mojom::blink::ConsoleMessageLevel::kWarning,
-        "<link rel=modulepreload> has an invalid `href` value " +
-            params.href.GetString()));
+        StrCat({"<link rel=modulepreload> has an invalid `href` value ",
+                params.href.GetString()})));
     return;
   }
 
@@ -632,13 +731,10 @@ void PreloadHelper::ModulePreloadIfNeeded(
   IntegrityMetadataSet integrity_metadata;
   String integrity_value = params.integrity;
   if (!integrity_value.empty()) {
-    SubresourceIntegrity::IntegrityFeatures integrity_features =
-        SubresourceIntegrityHelper::GetFeatures(document.GetExecutionContext());
-    SubresourceIntegrity::ReportInfo report_info;
+    IntegrityReport integrity_report;
     SubresourceIntegrity::ParseIntegrityAttribute(
-        params.integrity, integrity_features, integrity_metadata, &report_info);
-    SubresourceIntegrityHelper::DoReport(*document.GetExecutionContext(),
-                                         report_info);
+        params.integrity, integrity_metadata, &integrity_report);
+    integrity_report.SendReports(document.GetExecutionContext());
   } else if (integrity_value.IsNull()) {
     // Step 10. "If el does not have an integrity attribute, then set integrity
     // metadata to the result of resolving a module integrity metadata with url
@@ -651,20 +747,29 @@ void PreloadHelper::ModulePreloadIfNeeded(
   // referrerpolicy attribute." [spec text]
   // |referrer_policy| parameter is the value of the referrerpolicy attribute.
 
-  // Step 12. "Let options be a script fetch options whose cryptographic nonce
+  // Step 12. "Let fetch priority be the current state of the element's
+  // fetchpriority attribute." [spec text]
+  // |fetch_priority_hint| parameter is the value of the fetchpriority
+  // attribute.
+
+  // Step 13. "Let options be a script fetch options whose cryptographic nonce
   // is cryptographic nonce, integrity metadata is integrity metadata, parser
   // metadata is "not-parser-inserted", credentials mode is credentials mode,
-  // and referrer policy is referrer policy." [spec text]
+  // referrer policy is referrer policy, and fetch priority is fetch priority."
+  // [spec text]
   ModuleScriptFetchRequest request(
-      params.href, ModuleType::kJavaScript, context_type, destination,
-      ScriptFetchOptions(params.nonce, integrity_metadata, integrity_value,
-                         kNotParserInserted, credentials_mode,
-                         params.referrer_policy,
-                         mojom::blink::FetchPriorityHint::kAuto,
-                         RenderBlockingBehavior::kNonBlocking),
-      Referrer::NoReferrer(), TextPosition::MinimumPosition());
+      params.href, module_type, context_type, destination,
+      ScriptFetchOptions(
+          params.nonce, integrity_metadata, integrity_value, kNotParserInserted,
+          credentials_mode, params.referrer_policy,
+          GetFetchPriorityAttributeValue(params.fetch_priority_hint),
+          RenderBlockingBehavior::kNonBlocking),
+      RuntimeEnabledFeatures::ModulePreloadReferrerEnabled()
+          ? Referrer::ClientReferrerString()
+          : Referrer::NoReferrer(),
+      TextPosition::MinimumPosition(), ModuleImportPhase::kEvaluation);
 
-  // Step 13. "Fetch a modulepreload module script graph given url, destination,
+  // Step 14. "Fetch a modulepreload module script graph given url, destination,
   // settings object, and options. Wait until the algorithm asynchronously
   // completes with result." [spec text]
   //
@@ -680,8 +785,8 @@ void PreloadHelper::ModulePreloadIfNeeded(
     document.AddConsoleMessage(MakeGarbageCollected<ConsoleMessage>(
         mojom::blink::ConsoleMessageSource::kOther,
         mojom::blink::ConsoleMessageLevel::kVerbose,
-        "Module preload triggered for " + params.href.Host() +
-            params.href.GetPath()));
+        StrCat({"Module preload triggered for ", params.href.Host(),
+                params.href.GetPath()})));
   }
 
   // Asynchronously continue processing after
@@ -701,7 +806,7 @@ void PreloadHelper::PrefetchIfNeeded(const LinkLoadParameters& params,
 
   ResourceRequest resource_request(params.href);
 
-  bool as_document = EqualIgnoringASCIICase(params.as, "document");
+  bool as_document = EqualIgnoringAsciiCase(params.as, "document");
 
   // If this corresponds to a preload that we promoted to a prefetch, and the
   // preload had `as="document"`, don't proceed because the original preload
@@ -742,13 +847,6 @@ void PreloadHelper::PrefetchIfNeeded(const LinkLoadParameters& params,
   resource_request.SetFetchPriorityHint(
       GetFetchPriorityAttributeValue(params.fetch_priority_hint));
 
-  if (base::FeatureList::IsEnabled(features::kPrefetchPrivacyChanges)) {
-    resource_request.SetRedirectMode(network::mojom::RedirectMode::kError);
-    resource_request.SetReferrerPolicy(network::mojom::ReferrerPolicy::kNever);
-    // TODO(domfarolino): Implement more privacy-preserving prefetch changes.
-    // See crbug.com/988956.
-  }
-
   ResourceLoaderOptions options(
       document.GetExecutionContext()->GetCurrentWorld());
   options.initiator_info.name = fetch_initiator_type_names::kLink;
@@ -777,23 +875,64 @@ void PreloadHelper::LoadLinksFromHeader(
     const base::UnguessableToken* recursive_prefetch_token) {
   if (header_value.empty())
     return;
+
+  base::UmaHistogramEnumeration("Blink.LinkHeader.LoadLinksFromHeaderMode",
+                                mode);
+
+  const bool is_subresource_load = IsSubresourceLoad(mode);
+  const bool from_same_origin =
+      document ? document->GetExecutionContext()
+                     ->GetSecurityOrigin()
+                     ->IsSameOriginWith(SecurityOrigin::Create(base_url).get())
+               : false;
+
   LinkHeaderSet header_set(header_value);
   for (auto& header : header_set) {
     if (!header.Valid() || header.Url().empty() || header.Rel().empty()) {
       continue;
     }
-    bool is_network_hint_allowed = IsNetworkHintAllowed(mode);
-    bool is_resource_load_allowed =
-        IsResourceLoadAllowed(mode, header.IsViewportDependent());
+    bool is_network_hint_allowed =
+        IsNetworkHintAllowed(mode, is_subresource_load);
+    bool is_resource_load_allowed = IsResourceLoadAllowed(
+        mode, header.IsViewportDependent(), is_subresource_load);
     bool is_compression_dictionary_load_allowed =
-        IsCompressionDictionaryLoadAllowed(mode);
+        IsCompressionDictionaryLoadAllowed(mode, is_subresource_load);
     if (!is_network_hint_allowed && !is_resource_load_allowed &&
         !is_compression_dictionary_load_allowed) {
+      // Skip this `header`; it won't initiate any types of preloading.
       continue;
     }
 
     LinkLoadParameters params(header, base_url);
     bool change_rel_to_prefetch = false;
+
+    // Record UKM by the rate of `kUkmSamplingRate` to avoid UKM infra's
+    // automatic downsampling.
+    if (is_subresource_load && base::RandDouble() < kUkmSamplingRate) {
+      CHECK(document);
+      bool to_same_origin =
+          document->GetExecutionContext()
+              ->GetSecurityOrigin()
+              ->IsSameOriginWith(SecurityOrigin::Create(params.href).get());
+      const OriginStatusOnSubresource origin_status =
+          GetOriginStatus(from_same_origin, to_same_origin);
+      ukm::builders::Blink_Preloading_ByLinkHeader(document->UkmSourceID())
+          .SetOriginStatusOnSubresource(std::to_underlying(origin_status))
+          .Record(document->UkmRecorder());
+    }
+    if (is_subresource_load && !from_same_origin &&
+        blink::features::kRestrictLinkHeaderOnSubresourceCrossOrigin.Get()) {
+      continue;
+    }
+
+    // For security purposes, set `referrerpolicy: "no-referrer"` in link loads
+    // from subresources. See https://crbug.com/415810136 for details.
+    if (base::FeatureList::IsEnabled(
+            blink::features::kNoReferrerForPreloadFromSubresource)) {
+      if (is_subresource_load) {
+        params.referrer_policy = network::mojom::ReferrerPolicy::kNever;
+      }
+    }
 
     if (params.rel.IsLinkPreload() && recursive_prefetch_token) {
       // Only preload headers are expected to have a recursive prefetch token
@@ -879,6 +1018,10 @@ void PreloadHelper::LoadLinksFromHeader(
                               pending_preload);
       }
       if (is_compression_dictionary_load_allowed) {
+        if (params.rel.IsCompressionDictionary()) {
+          base::UmaHistogramEnumeration("Blink.SharedDictionary.Hint.Discovery",
+                                        SharedDictionaryHintType::kHttpHeader);
+        }
         FetchCompressionDictionaryIfNeeded(params, *document, pending_preload);
       }
     }
@@ -895,11 +1038,6 @@ void PreloadHelper::FetchCompressionDictionaryIfNeeded(
     const LinkLoadParameters& params,
     Document& document,
     PendingLinkPreload* pending_preload) {
-  if (!CompressionDictionaryTransportFullyEnabled(
-          document.GetExecutionContext())) {
-    return;
-  }
-
   if (!document.Loader() || document.Loader()->Archive()) {
     return;
   }
@@ -913,20 +1051,37 @@ void PreloadHelper::FetchCompressionDictionaryIfNeeded(
            << params.href.GetString().Utf8();
   ResourceRequest resource_request(params.href);
 
-  resource_request.SetReferrerString(Referrer::NoReferrer());
-  resource_request.SetCredentialsMode(network::mojom::CredentialsMode::kOmit);
-  resource_request.SetReferrerPolicy(network::mojom::ReferrerPolicy::kNever);
-  resource_request.SetMode(network::mojom::RequestMode::kCors);
+  if (!RuntimeEnabledFeatures::CDTNewCrossOriginHandlingEnabled()) {
+    resource_request.SetMode(network::mojom::RequestMode::kCors);
+    resource_request.SetCredentialsMode(network::mojom::CredentialsMode::kOmit);
+  }
+  if (RuntimeEnabledFeatures::
+          CDTNewReferrerAndReferrerPolicyHandlingEnabled()) {
+    resource_request.SetReferrerPolicy(params.referrer_policy);
+  } else {
+    resource_request.SetReferrerString(Referrer::NoReferrer());
+    resource_request.SetReferrerPolicy(network::mojom::ReferrerPolicy::kNever);
+  }
   resource_request.SetRequestDestination(
-      network::mojom::RequestDestination::kDictionary);
+      network::mojom::RequestDestination::kCompressionDictionary);
 
   ResourceLoaderOptions options(
       document.GetExecutionContext()->GetCurrentWorld());
   options.initiator_info.name = fetch_initiator_type_names::kLink;
 
   FetchParameters link_fetch_params(std::move(resource_request), options);
+  if (RuntimeEnabledFeatures::CDTNewCrossOriginHandlingEnabled()) {
+    CrossOriginAttributeValue cross_origin = params.cross_origin;
+    // Default to anonymous.
+    // https://github.com/whatwg/html/pull/11620
+    if (cross_origin == kCrossOriginAttributeNotSet) {
+      cross_origin = kCrossOriginAttributeAnonymous;
+    }
+    link_fetch_params.SetCrossOriginAccessControl(
+        document.GetExecutionContext()->GetSecurityOrigin(), cross_origin);
+  }
   IdleRequestOptions* idle_options = IdleRequestOptions::Create();
-  ScriptedIdleTaskController::From(*document.GetExecutionContext())
+  ScriptedIdleTaskController::From(CHECK_DEREF(document.domWindow()))
       .RegisterCallback(MakeGarbageCollected<LoadDictionaryWhenIdleTask>(
                             std::move(link_fetch_params), document.Fetcher(),
                             pending_preload),

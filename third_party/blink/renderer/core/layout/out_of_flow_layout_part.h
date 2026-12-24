@@ -13,27 +13,27 @@
 #include "third_party/blink/renderer/core/layout/block_node.h"
 #include "third_party/blink/renderer/core/layout/box_fragment_builder.h"
 #include "third_party/blink/renderer/core/layout/geometry/logical_rect.h"
-#include "third_party/blink/renderer/core/layout/geometry/physical_offset.h"
+#include "third_party/blink/renderer/core/layout/geometry/physical_rect.h"
 #include "third_party/blink/renderer/core/layout/geometry/static_position.h"
 #include "third_party/blink/renderer/core/layout/inline/inline_containing_block_utils.h"
+#include "third_party/blink/renderer/core/layout/layout_result.h"
 #include "third_party/blink/renderer/core/layout/non_overflowing_scroll_range.h"
+#include "third_party/blink/renderer/core/layout/oof_positioned_node.h"
 #include "third_party/blink/renderer/core/style/computed_style_base_constants.h"
+#include "third_party/blink/renderer/platform/geometry/physical_offset.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace blink {
 
+class AnchorEvaluatorImpl;
 class BlockBreakToken;
 class LayoutBox;
 class LayoutObject;
 class LayoutResult;
-template <typename OffsetType>
-class OofContainingBlock;
 class SimplifiedOofLayoutAlgorithm;
-struct LogicalOofPositionedNode;
-template <typename OffsetType>
-struct MulticolWithPendingOofs;
 
 // Helper class for positioning of out-of-flow blocks.
 // It should be used together with BoxFragmentBuilder.
@@ -43,8 +43,29 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   STACK_ALLOCATED();
 
  public:
+  static LayoutResult::EStatus Run(BoxFragmentBuilder* builder) {
+    if (builder->GetFragmentedOofContainer()) {
+      // No OOFs (apart from those which are being resumed from a previous
+      // break) are discovered during child walking, since we're managed by
+      // FragmentedOofContainer. Add all relevant unstarted OOFs now.
+      builder->AddPendingUnstartedOofs();
+    }
+
+    // If there are no OOFs inside, we can skip OOF layout, except if this is
+    // the root. There may be top-layer nodes still to be added. Additionally,
+    // for pagination, we might not have hauled any OOFs inside the
+    // fragmentainers yet. See HandleFragmentation().
+    if (!builder->HasOutOfFlowPositionedCandidates() &&
+        !builder->HasOutOfFlowFragmentainerDescendants() &&
+        !builder->HasMulticolsWithPendingOOFs() && !builder->IsRoot()) {
+      return LayoutResult::kSuccess;
+    }
+
+    return OutOfFlowLayoutPart(builder).Run();
+  }
+
   explicit OutOfFlowLayoutPart(BoxFragmentBuilder* container_builder);
-  void Run();
+  LayoutResult::EStatus Run();
 
   struct ColumnBalancingInfo {
     DISALLOW_NEW();
@@ -91,6 +112,7 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   // directly to the fragment builder.
   void SetChildFragmentStorage(
       FragmentBuilder::ChildrenVector* child_fragment_storage) {
+    DCHECK(!RuntimeEnabledFeatures::FragmentedOofInCbEnabled());
     child_fragment_storage_ = child_fragment_storage;
   }
 
@@ -101,6 +123,7 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   void SetColumnBalancingInfo(
       ColumnBalancingInfo* column_balancing_info,
       FragmentBuilder::ChildrenVector* child_fragment_storage) {
+    DCHECK(!RuntimeEnabledFeatures::FragmentedOofInCbEnabled());
     DCHECK(column_balancing_info);
     DCHECK(child_fragment_storage);
     column_balancing_info_ = column_balancing_info;
@@ -118,7 +141,10 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   // counter(pages) in page margin boxes).
   bool NeedsTotalPageCount() { return needs_total_page_count_; }
 
-  bool AdditionalPagesWereAdded() const { return additional_pages_were_added_; }
+  bool AdditionalPagesWereAdded() const {
+    DCHECK(!RuntimeEnabledFeatures::FragmentedOofInCbEnabled());
+    return additional_pages_were_added_;
+  }
 
   // Information needed to position descendant within a containing block.
   // Geometry expressed here is complicated:
@@ -139,14 +165,22 @@ class CORE_EXPORT OutOfFlowLayoutPart {
                                               TextDirection::kLtr};
     // If the container is scrollable.
     bool is_scroll_container;
+    // If the container is hidden due to layout, which is also true for the
+    // OOFs.
+    bool is_hidden_due_to_layout;
     // Size and offset of the container.
     LogicalRect rect;
-    // The relative positioned offset to be applied after fragmentation is
-    // completed.
-    LogicalOffset relative_offset;
-    // The offset of the container to its border box, including the block
-    // contribution from previous fragmentainers.
-    LogicalOffset offset_to_border_box;
+    // https://drafts.csswg.org/css-position-4/#scrollable-containing-block
+    std::optional<LogicalRect> scroll_rect;
+    // Used for allowing a fixed-pos to overflow its containing-block up to
+    // this limit (if applicable).
+    std::optional<LogicalRect> scroll_limit_rect;
+    // Used to determine the scroll direction for:
+    // https://drafts.csswg.org/css-align-3/#auto-safety-position
+    LogicalBoxSides scroll_direction = LogicalBoxSides(false);
+    // Offset to apply after layout. This is so that relative positioning
+    // doesn't affect fragmentation.
+    LogicalOffset post_layout_offset;
   };
 
   // This stores the information needed to update a multicol child inside an
@@ -159,6 +193,9 @@ class CORE_EXPORT OutOfFlowLayoutPart {
     DISALLOW_NEW();
 
    public:
+    MulticolChildInfo() {
+      DCHECK(!RuntimeEnabledFeatures::FragmentedOofInCbEnabled());
+    }
     Member<const BlockBreakToken> parent_break_token;
 
     void Trace(Visitor* visitor) const;
@@ -176,8 +213,8 @@ class CORE_EXPORT OutOfFlowLayoutPart {
     const OofContainingBlock<LogicalOffset> containing_block;
     const OofContainingBlock<LogicalOffset> fixedpos_containing_block;
     const OofInlineContainer<LogicalOffset> fixedpos_inline_container;
+    Member<const BlockBreakToken> break_token;
     bool requires_content_before_breaking = false;
-    bool is_hidden_for_paint = false;
 
     NodeInfo(BlockNode node,
              const LogicalStaticPosition static_position,
@@ -187,8 +224,8 @@ class CORE_EXPORT OutOfFlowLayoutPart {
              const OofContainingBlock<LogicalOffset>& containing_block,
              const OofContainingBlock<LogicalOffset>& fixedpos_containing_block,
              const OofInlineContainer<LogicalOffset>& fixedpos_inline_container,
-             bool requires_content_before_breaking,
-             bool is_hidden_for_paint)
+             const BlockBreakToken* break_token,
+             bool requires_content_before_breaking)
         : node(node),
           static_position(static_position),
           base_container_info(base_container_info),
@@ -196,8 +233,8 @@ class CORE_EXPORT OutOfFlowLayoutPart {
           containing_block(containing_block),
           fixedpos_containing_block(fixedpos_containing_block),
           fixedpos_inline_container(fixedpos_inline_container),
-          requires_content_before_breaking(requires_content_before_breaking),
-          is_hidden_for_paint(is_hidden_for_paint) {}
+          break_token(break_token),
+          requires_content_before_breaking(requires_content_before_breaking) {}
 
     void Trace(Visitor* visitor) const;
   };
@@ -211,18 +248,22 @@ class CORE_EXPORT OutOfFlowLayoutPart {
 
    public:
     // Absolutized inset property values. Not necessarily the insets of the box.
-    BoxStrut insets_for_get_computed_style;
+    PhysicalBoxStrut insets_for_get_computed_style;
     // Offset to container's border box.
     LogicalOffset offset;
+    // Inset-modified containing block relative to containing block's border
+    // box.
+    PhysicalRect imcb_rect;
     // Holds the initial layout result if we needed to know the size in order
     // to calculate the offset. If an initial result is set, it will either be
     // re-used or replaced in the final layout pass.
     Member<const LayoutResult> initial_layout_result;
 
-    // The `block_estimate` and `container_content_size` is wrt. the
-    // candidate's writing mode.
-    std::optional<LayoutUnit> block_estimate;
+    // The following fields are in the writing-direction of the candidate, and
+    // are used for creating the constraint space for layout.
     LogicalSize container_content_size;
+    LayoutUnit imcb_block_size;
+    AutoSizeBehavior block_auto_size_behavior;
 
     LogicalOofDimensions node_dimensions;
 
@@ -240,7 +281,7 @@ class CORE_EXPORT OutOfFlowLayoutPart {
     // position-try-fallbacks. We have to retain the IMCB to implement
     // position-try-order, which decides which of the various candidates styles
     // we should select based on the biggest IMCB size (in some axis).
-    std::optional<InsetModifiedContainingBlock> imcb_for_position_order;
+    std::optional<PhysicalSize> imcb_size_for_try_order;
 
     bool inline_size_depends_on_min_max_sizes = false;
 
@@ -253,8 +294,11 @@ class CORE_EXPORT OutOfFlowLayoutPart {
     // True if the element overflows the inset-modified containing block.
     bool overflows_containing_block = false;
 
+    // True if the default anchor resolves to an acceptable anchor box.
+    bool has_default_anchor = false;
+
     Member<Element> accessibility_anchor;
-    Member<HeapHashSet<Member<Element>>> display_locks_affected_by_anchors;
+    Member<GCedHeapHashSet<Member<Element>>> display_locks_affected_by_anchors;
 
     void Trace(Visitor* visitor) const;
   };
@@ -263,16 +307,30 @@ class CORE_EXPORT OutOfFlowLayoutPart {
     DISALLOW_NEW();
 
    public:
+    NodeToLayout(const NodeInfo& node_info,
+                 const OffsetInfo& offset_info,
+                 const PhysicalFragment* containing_block_fragment = nullptr)
+        : node_info(node_info),
+          offset_info(offset_info),
+          containing_block_fragment(containing_block_fragment) {
+      DCHECK(!containing_block_fragment ||
+             !RuntimeEnabledFeatures::FragmentedOofInCbEnabled());
+    }
+
     NodeInfo node_info;
     OffsetInfo offset_info;
-    Member<const BlockBreakToken> break_token;
 
+    void Trace(Visitor* visitor) const;
+
+    const PhysicalFragment* ContainingBlockFragment() const {
+      return containing_block_fragment;
+    }
+
+   private:
     // The physical fragment of the containing block used when laying out a
     // fragmentainer descendant. This is the containing block as defined by the
     // spec: https://www.w3.org/TR/css-position-3/#absolute-cb.
     Member<const PhysicalFragment> containing_block_fragment;
-
-    void Trace(Visitor* visitor) const;
   };
 
   static std::optional<LogicalSize> InitialContainingBlockFixedSize(
@@ -282,13 +340,12 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   const ContainingBlockInfo GetContainingBlockInfo(
       const LogicalOofPositionedNode&);
 
+  const BlockNode& Node() const { return container_builder_.Node(); }
   FragmentationType GetFragmentainerType() const {
-    if (container_builder_->Node().IsPaginatedRoot())
-      return kFragmentPage;
-    return kFragmentColumn;
+    return Node().IsPaginatedRoot() ? kFragmentPage : kFragmentColumn;
   }
   const ConstraintSpace& GetConstraintSpace() const {
-    return container_builder_->GetConstraintSpace();
+    return container_builder_.GetConstraintSpace();
   }
 
   void ComputeInlineContainingBlocks(
@@ -301,14 +358,17 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   // relative to the fragmentation context root (not including any offset from
   // relative positioning).
   void AddInlineContainingBlockInfo(
-      const InlineContainingBlockUtils::InlineContainingBlockMap&,
+      const InlineContainingBlockMap&,
       const WritingDirectionMode container_writing_direction,
       PhysicalSize container_builder_size,
       LogicalOffset containing_block_relative_offset = LogicalOffset(),
       LogicalOffset containing_block_offset = LogicalOffset(),
       bool adjust_for_fragmentation = false);
 
-  void LayoutCandidates(HeapVector<LogicalOofPositionedNode>*);
+  void LayoutCandidates(const HeapVector<LogicalOofPositionedNode>&);
+
+  void EstablishFragmentedOofPath(const LogicalOofPositionedNode&,
+                                  const OffsetInfo&);
 
   void HandleMulticolsWithPendingOOFs(BoxFragmentBuilder* container_builder);
   void LayoutOOFsInMulticol(
@@ -327,11 +387,7 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   AnchorEvaluatorImpl CreateAnchorEvaluator(
       const ContainingBlockInfo& container_info,
       const BlockNode& candidate,
-      const LogicalAnchorQueryMap* anchor_queries) const;
-
-  ContainingBlockInfo ApplyPositionAreaOffsets(
-      const PositionAreaOffsets& offsets,
-      const ContainingBlockInfo& container_info) const;
+      bool is_inside_fragmentation_context) const;
 
   NodeInfo SetupNodeInfo(const LogicalOofPositionedNode& oof_node);
 
@@ -342,9 +398,8 @@ class CORE_EXPORT OutOfFlowLayoutPart {
 
   // TODO(almaher): We are calculating more than just the offset. Consider
   // changing this to a more accurate name.
-  OffsetInfo CalculateOffset(
-      const NodeInfo& node_info,
-      const LogicalAnchorQueryMap* anchor_queries = nullptr);
+  OffsetInfo CalculateOffset(const NodeInfo& node_info,
+                             bool is_inside_fragmentation_context);
   // Calculates offsets with the given ComputedStyle. Returns nullopt if
   // |try_fit_available_space| is true and the layout result does not fit the
   // available space.
@@ -352,6 +407,7 @@ class CORE_EXPORT OutOfFlowLayoutPart {
       const NodeInfo& node_info,
       const ComputedStyle& style,
       AnchorEvaluatorImpl&,
+      std::optional<wtf_size_t> option_index,
       bool try_fit_available_space,
       NonOverflowingScrollRange* out_scroll_range);
 
@@ -404,16 +460,27 @@ class CORE_EXPORT OutOfFlowLayoutPart {
 
   // This saves the static-position for an OOF-positioned object into its
   // paint-layer.
-  void SaveStaticPositionOnPaintLayer(
-      LayoutBox* layout_box,
-      const LogicalStaticPosition& position) const;
-  LogicalStaticPosition ToStaticPositionForLegacy(
-      LogicalStaticPosition position) const;
+  void SaveStaticPositionOnPaintLayer(LayoutBox* layout_box,
+                                      LogicalStaticPosition position) const;
+
+  LogicalOffset PostLayoutOffsetForBreakToken(const NodeToLayout& node) const {
+    // Once a node breaks and is resumed, all inline-offset is treated as
+    // post-layout offset. It doesn't really matter for the result when it's
+    // applied, since the inline axis doesn't interact with fragmentation. We
+    // need to carry this additional inline-offset, since the inline start
+    // offset may be based on auto ("static") positioning, which cannot be
+    // recomputed in a subsequent fragmentainer.
+    LogicalOffset offset =
+        node.node_info.base_container_info.post_layout_offset;
+    offset.inline_offset += node.offset_info.offset.inline_offset;
+    return offset;
+  }
 
   const FragmentBuilder::ChildrenVector& FragmentationContextChildren() const {
-    DCHECK(container_builder_->IsBlockFragmentationContextRoot());
+    DCHECK(!RuntimeEnabledFeatures::FragmentedOofInCbEnabled());
+    DCHECK(container_builder_.IsBlockFragmentationContextRoot());
     return child_fragment_storage_ ? *child_fragment_storage_
-                                   : container_builder_->Children();
+                                   : container_builder_.Children();
   }
 
   // Get the child / descendant fragment at the specified index. These are
@@ -434,7 +501,7 @@ class CORE_EXPORT OutOfFlowLayoutPart {
       child_fragment_storage_->push_back(
           LogicalFragmentLink{fragmentainer, fragmentainer_offset});
     } else {
-      container_builder_->AddChild(fragmentainer, fragmentainer_offset);
+      container_builder_.AddChild(fragmentainer, fragmentainer_offset);
     }
   }
 
@@ -442,14 +509,14 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   // `index`.
   const BlockBreakToken* PreviousFragmentainerBreakToken(wtf_size_t) const;
 
-  BoxFragmentBuilder* container_builder_;
-  // The builder for the outer block fragmentation context when this is an inner
-  // layout of nested block fragmentation.
-  BoxFragmentBuilder* outer_container_builder_ = nullptr;
-  ContainingBlockInfo default_containing_block_info_for_absolute_;
-  ContainingBlockInfo default_containing_block_info_for_fixed_;
+  BoxFragmentBuilder& container_builder_;
+  ContainingBlockInfo default_containing_block_;
+  std::optional<ContainingBlockInfo> viewport_containing_block_;
   HeapHashMap<Member<const LayoutObject>, ContainingBlockInfo>
       containing_blocks_map_;
+
+  // List of repeated fixed-positioned boxes laid out in this pass.
+  HeapVector<Member<LayoutBox>> repeated_fixed_pos_boxes_;
 
   // Out-of-flow positioned nodes that we should lay out at a later time. For
   // example, if the containing block has not finished layout.
@@ -473,7 +540,11 @@ class CORE_EXPORT OutOfFlowLayoutPart {
   LayoutUnit fragmentainer_consumed_block_size_;
   bool is_absolute_container_ = false;
   bool is_fixed_container_ = false;
-  bool has_block_fragmentation_ = false;
+
+  // Only set if the FragmentedOofInCb feature is disabled, and we're inside
+  // block fragmentation.
+  bool should_add_outer_fragmentainer_children_ = false;
+
   // A fixedpos containing block was found in an outer fragmentation context.
   bool outer_context_has_fixedpos_container_ = false;
 

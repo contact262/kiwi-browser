@@ -2,19 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_BLOCK_BREAK_TOKEN_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_BLOCK_BREAK_TOKEN_H_
 
 #include "base/dcheck_is_on.h"
-#include "base/memory/scoped_refptr.h"
 #include "third_party/blink/renderer/core/core_export.h"
-#include "third_party/blink/renderer/core/layout/block_break_token_data.h"
+#include "third_party/blink/renderer/core/layout/block_node.h"
 #include "third_party/blink/renderer/core/layout/break_token.h"
+#include "third_party/blink/renderer/core/layout/geometry/logical_offset.h"
 #include "third_party/blink/renderer/platform/geometry/layout_unit.h"
 #include "third_party/blink/renderer/platform/wtf/casting.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
@@ -22,7 +17,8 @@
 namespace blink {
 
 class BoxFragmentBuilder;
-class InlineBreakToken;
+class LayoutBox;
+struct BreakTokenAlgorithmData;
 
 // Represents a break token for a block node.
 class CORE_EXPORT BlockBreakToken final : public BreakToken {
@@ -35,14 +31,40 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
   static BlockBreakToken* Create(BoxFragmentBuilder*);
 
   // Creates a break token for a node that needs to produce its first fragment
-  // in the next fragmentainer. In this case we create a break token for a node
-  // that hasn't yet produced any fragments.
+  // in a subsequent fragmentainer. In this case we create a break token for a
+  // node that hasn't yet produced any fragments.
   static BlockBreakToken* CreateBreakBefore(LayoutInputNode node,
                                             bool is_forced_break) {
     auto* token = MakeGarbageCollected<BlockBreakToken>(PassKey(), node);
     token->is_break_before_ = true;
     token->is_forced_break_ = is_forced_break;
     token->has_unpositioned_list_marker_ = node.IsListItem();
+    return token;
+  }
+
+  // Create a break token for an out-of-flow node that needs to produce its
+  // first fragment in a subsequent fragmentainer. In this case we create a
+  // break token for a node that hasn't yet produced any fragments.
+  //
+  // An out-of-flow positioned node may need to skip one or more fragmentainers
+  // before creating a fragment. `block_start_offset` is used to specify how
+  // much space still needs to be skipped before a fragment can start. A node
+  // may need to skip fragmentainers due to a large block-start inset, for
+  // instance.
+  //
+  // Any post-layout offset (`post_layout_offset`) also needs to be recorded,
+  // since the inline-offset may be based on the hypothetically static position,
+  // which cannot be recomputed when in a subsequent fragmentainer. Also,
+  // offsets caused by non-atomic inline containing blocks are also part of the
+  // post-layout offset. None of this can be computed in subsequent fragments,
+  // so it's carried in the break tokens.
+  static BlockBreakToken* CreateBreakBeforeOof(
+      BlockNode node,
+      LayoutUnit block_start_offset,
+      LogicalOffset post_layout_offset) {
+    auto* token = CreateBreakBefore(node, /*is_forced_break=*/false);
+    token->oof_block_start_offset_ = block_start_offset;
+    token->oof_post_layout_offset_ = post_layout_offset;
     return token;
   }
 
@@ -79,26 +101,10 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
   // this method would return then), there's 50px left to consume. The next
   // fragment will become 50px tall, assuming no additional fragmentation (if
   // the fragmentainer is shorter than 50px, for instance).
-  LayoutUnit ConsumedBlockSize() const {
-    DCHECK(data_);
-    return data_->consumed_block_size;
-  }
+  LayoutUnit ConsumedBlockSize() const { return consumed_block_size_; }
 
-  // The consumed block size when writing back to legacy layout. The only time
-  // this may be different than ConsumedBlockSize() is in the case of a
-  // fragmentainer. We clamp the fragmentainer block size from 0 to 1 for legacy
-  // write-back only in the case where there is content that overflows the
-  // zero-height fragmentainer. This can result in a different consumed block
-  // size when used for legacy. This difference is represented by
-  // |consumed_block_size_legacy_adjustment_|.
-  LayoutUnit ConsumedBlockSizeForLegacy() const {
-#if DCHECK_IS_ON()
-    DCHECK(!is_repeated_actual_break_);
-#endif
-    DCHECK(data_);
-    return data_->consumed_block_size +
-           data_->consumed_block_size_legacy_adjustment;
-  }
+  // Returns the block node associated with this break token.
+  BlockNode InputNode() const { return BlockNode(box_.Get()); }
 
   // A unique identifier for a fragment that generates a break token. This is
   // unique within the generating layout input node. The break token of the
@@ -107,11 +113,8 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
   // want a fragmentainer break before laying out the node). What the sequence
   // number is for such a break token is undefined.
   unsigned SequenceNumber() const {
-#if DCHECK_IS_ON()
     DCHECK(is_repeated_actual_break_ || !IsBreakBefore());
-#endif
-    DCHECK(data_);
-    return data_->sequence_number;
+    return sequence_number_;
   }
 
   // The amount of monolithic fragmentainer overflow.
@@ -122,19 +125,38 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
   //
   // This value is only used (and set) when printing.
   LayoutUnit MonolithicOverflow() const {
-#if DCHECK_IS_ON()
     DCHECK(!is_repeated_actual_break_);
-#endif
-    DCHECK(data_);
-    return data_->monolithic_overflow;
+    return monolithic_overflow_;
   }
 
-  const BlockBreakTokenData* TokenData() const {
-#if DCHECK_IS_ON()
+  const BreakTokenAlgorithmData* TokenData() const {
     DCHECK(!is_repeated_actual_break_);
-#endif
-    DCHECK(data_);
     return data_.Get();
+  }
+
+  // Return the start block-offset for the first fragment to be generated for an
+  // OOF node.
+  //
+  // When there's a block-start inset too large for the node to produce a
+  // fragment in the current fragmentainer. This value will then be the
+  // remaining block-start inset to use in the next fragmentainer. This may
+  // repeat across multiple fragmentainers before all of the inset has been
+  // "eaten" and we're ready to produce a fragment.
+  LayoutUnit OofBlockStartOffset() const {
+    DCHECK(InputNode().IsOutOfFlowPositioned());
+    return oof_block_start_offset_;
+  }
+
+  // Return the offset to apply after layout/fragmentation.
+  //
+  // This includes any relative offsets caused by non-atomic inline containing
+  // blocks. Additionally, the inline offset includes any inline shift caused by
+  // insets or static positioning. Repeated fixed-positioned nodes (printing)
+  // will also need this offset, so that they appear on the same position on
+  // every page.
+  LogicalOffset OofPostLayoutOffset() const {
+    DCHECK(InputNode().IsOutOfFlowPositioned());
+    return oof_post_layout_offset_;
   }
 
   // Return true if this is a break token that was produced without any
@@ -152,9 +174,7 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
   bool IsRepeated() const { return is_repeated_; }
 
   bool IsCausedByColumnSpanner() const {
-#if DCHECK_IS_ON()
     DCHECK(!is_repeated_actual_break_);
-#endif
     return is_caused_by_column_spanner_;
   }
 
@@ -163,9 +183,7 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
   // break tokens, if any, and not attempt to start laying out nodes that don't
   // have one (since all children are either finished, or have a break token).
   bool HasSeenAllChildren() const {
-#if DCHECK_IS_ON()
     DCHECK(!is_repeated_actual_break_);
-#endif
     return has_seen_all_children_;
   }
 
@@ -195,9 +213,7 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
 
   // True if earlier fragments could not position the list marker.
   bool HasUnpositionedListMarker() const {
-#if DCHECK_IS_ON()
     DCHECK(!is_repeated_actual_break_);
-#endif
     return has_unpositioned_list_marker_;
   }
 
@@ -210,15 +226,9 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
   //
   // A child which we haven't visited yet doesn't have a break token here.
   const base::span<const Member<const BreakToken>> ChildBreakTokens() const {
-#if DCHECK_IS_ON()
     DCHECK(!is_repeated_actual_break_);
-#endif
     return ChildBreakTokensInternal();
   }
-
-  // Find the child InlineBreakToken for the specified node.
-  const InlineBreakToken* InlineBreakTokenFor(const LayoutInputNode&) const;
-  const InlineBreakToken* InlineBreakTokenFor(const LayoutBox&) const;
 
   // When merging out-of-flow children from a new placeholder fragmentainer into
   // an existing one, some new break token data may also have to be copied over.
@@ -234,17 +244,19 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
     // token into this one.
     void Merge(const BlockBreakToken&);
 
+    void SetPostLayoutOffset(LogicalOffset offset) {
+      break_token_.oof_post_layout_offset_ = offset;
+    }
+
    private:
-    const BlockBreakToken& break_token_;
+    BlockBreakToken& break_token_;
   };
   friend class MutableForOofFragmentation;
   MutableForOofFragmentation GetMutableForOofFragmentation() const {
     return MutableForOofFragmentation(*this);
   }
 
-#if DCHECK_IS_ON()
-  String ToString() const;
-#endif
+  String ToString(bool skip_node_info = false) const;
 
   using PassKey = base::PassKey<BlockBreakToken>;
 
@@ -259,10 +271,20 @@ class CORE_EXPORT BlockBreakToken final : public BreakToken {
  private:
   const base::span<const Member<const BreakToken>> ChildBreakTokensInternal()
       const {
-    return base::make_span(child_break_tokens_, const_num_children_);
+    // SAFETY: `const_num_children_` ensures buffer access never goes out of
+    // range.
+    return UNSAFE_BUFFERS(
+        base::span(base::unchecked, child_break_tokens_, const_num_children_));
   }
 
-  Member<BlockBreakTokenData> data_;
+  Member<LayoutBox> box_;
+  Member<BreakTokenAlgorithmData> data_;
+
+  LayoutUnit consumed_block_size_;
+  LayoutUnit monolithic_overflow_;
+  LogicalOffset oof_post_layout_offset_;
+  LayoutUnit oof_block_start_offset_;
+  unsigned sequence_number_ = 0;
 
   const wtf_size_t const_num_children_;
   // This must be the last member, because it is a flexible array.

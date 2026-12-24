@@ -4,6 +4,8 @@
 
 package org.chromium.chrome.browser.omnibox;
 
+import static org.chromium.build.NullUtil.assumeNonNull;
+
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -19,21 +21,23 @@ import android.text.TextUtils;
 import android.text.style.ReplacementSpan;
 import android.util.AttributeSet;
 import android.util.TypedValue;
-import android.view.InputDevice;
+import android.view.ContextMenu;
 import android.view.KeyEvent;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup.LayoutParams;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.autofill.AutofillManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import android.view.textclassifier.TextClassifier;
 import android.widget.TextView;
 
 import androidx.annotation.IntDef;
-import androidx.annotation.NonNull;
-import androidx.annotation.Nullable;
 import androidx.annotation.Px;
 import androidx.annotation.VisibleForTesting;
 import androidx.core.text.BidiFormatter;
@@ -49,23 +53,31 @@ import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.metrics.TimingMetric;
 import org.chromium.build.BuildConfig;
 import org.chromium.build.annotations.CheckDiscard;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.util.KeyNavigationUtil;
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
+import org.chromium.chrome.browser.omnibox.UrlBarFocusChangeInfo.FocusDirection;
+import org.chromium.chrome.browser.toolbar.ToolbarVariationUtils;
 import org.chromium.components.browser_ui.share.ShareHelper;
+import org.chromium.components.browser_ui.share.ShareHelper.ShareSourceAndroid;
 import org.chromium.components.browser_ui.util.FirstDrawDetector;
+import org.chromium.components.omnibox.OmniboxCapabilities;
 import org.chromium.components.omnibox.OmniboxFeatures;
+import org.chromium.components.omnibox.TextSelection;
 import org.chromium.ui.KeyboardVisibilityDelegate;
+import org.chromium.ui.base.Clipboard;
+import org.chromium.ui.base.KeyNavigationUtil;
 import org.chromium.ui.display.DisplayAndroid;
 import org.chromium.ui.display.DisplayUtil;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
-import java.util.Optional;
+import java.text.BreakIterator;
 
 /** The URL text entry view for the Omnibox. */
+@NullMarked
 public class UrlBar extends AutocompleteEditText {
     private static final String TAG = "UrlBar";
-    @VisibleForTesting static final float LINE_HEIGHT_FACTOR = 1.15f;
+    private static final String ACCESSIBILITY_WARNING_FORMAT = "%s. %s";
 
     private static final boolean DEBUG = false;
 
@@ -84,7 +96,21 @@ public class UrlBar extends AutocompleteEditText {
     // The text must be at least this long to be truncated. Safety measure to prevent accidentally
     // over truncating text for large tablets and external displays. Also, tests can continue to
     // check for text equality, instead of worrying about partial equality with truncated text.
-    static final int MIN_LENGTH_FOR_TRUNCATION = 100;
+    private static final int MIN_LENGTH_FOR_TRUNCATION = 100;
+
+    // Longest prefix handed to the text shaper by getTextWidth(). Shaping arbitrarily long URLs on
+    // the UI thread stalls layout and triggers HarfBuzz sanitization ANRs, so longer text is
+    // measured by sampling this prefix and scaling the result up to the full length.
+    @VisibleForTesting /* package */ static final int MAX_URL_LENGTH_FOR_MEASUREMENT = 150;
+
+    // Ceiling for the width getTextWidth() reports. Extrapolating a sampled prefix over a
+    // multi-megabyte data: URI can approach Integer.MAX_VALUE, and callers add padding to the
+    // result, which would wrap to a negative width. Any value far beyond the widest conceivable
+    // display signals overflow just as well, so the exact ceiling is unimportant.
+    @VisibleForTesting /* package */ static final int MAX_REPORTED_TEXT_WIDTH_PX = 1_000_000;
+
+    @VisibleForTesting static final int MULTILINE_EDIT_MAX_LINES = 5;
+    @VisibleForTesting static final int DESKTOP_MULTILINE_EDIT_MAX_LINES = 8;
 
     /**
      * The text direction of the URL or query: LAYOUT_DIRECTION_LOCALE, LAYOUT_DIRECTION_LTR, or
@@ -92,41 +118,76 @@ public class UrlBar extends AutocompleteEditText {
      */
     private int mUrlDirection;
 
-    private UrlBarDelegate mUrlBarDelegate;
-    private Optional<Callback<String>> mTextChangeListener;
-    private @NonNull Optional<Runnable> mTypingStartedListener = Optional.empty();
-    private Optional<OnKeyListener> mKeyDownListener;
-    private UrlBarTextContextMenuDelegate mTextContextMenuDelegate;
-    private Callback<Integer> mUrlDirectionListener;
+    private @Nullable UrlBarDelegate mUrlBarDelegate;
+    // Waits for IME to settle and commit text. Used for driving autocomplete suggestions.
+    private @Nullable Callback<String> mTextChangeListener;
+    // Listens for each raw text change to drive site-search triggering.
+    private @Nullable Callback<UrlBarTextChangeInfo> mRichTextChangeListener;
+    private @Nullable Callback<UrlBarFocusChangeInfo> mFocusChangeCallback;
+    private @Nullable OnKeyListener mKeyDownListener;
+    private @Nullable UrlBarTextContextMenuDelegate mTextContextMenuDelegate;
+    private @Nullable Callback<Integer> mUrlDirectionListener;
+    private @Nullable Callback<Boolean> mUrlTextWrappingChangeListener;
+    private @Nullable Runnable mDetectAndNotifyOnTextWrappingChanges;
+    private boolean mWrapDetectionScheduled;
+    private @Nullable Runnable mManageSearchEnginesCallback;
+    private boolean mShowAiMode;
+    private @Nullable String mShowAiModeLabel;
+    private @Nullable Callback<Boolean> mShowAiModeCallback;
+    private @Nullable UrlBarContextMenuHelper mContextMenuHelper;
 
     private final Rect mClipBounds = new Rect();
-    @VisibleForTesting final Runnable mEnforceMaxTextHeight = this::enforceMaxTextHeight;
+
+    /**
+     * The platform default vertical handwriting bounds offset (as applied by {@link TextView}),
+     * captured before it is overridden. Used to restore the bottom offset on demand.
+     */
+    private float mDefaultHandwritingBoundsOffsetVertical;
 
     private boolean mFocused;
+    private boolean mDesiredCursorVisible = true;
     private boolean mFocusEventEmitted;
     private boolean mAllowFocus = true;
-    private boolean mShouldSendTypingStartedEvent;
+    private boolean mAllowMultilineInput;
+    private boolean mCurrentInputCanBeWrapped;
+    private boolean mUseNaturalTextIme;
+
+    /** Tracks whether a long-press was performed during the current touch gesture. */
+    private boolean mLongPressPerformed;
+
+    /** True while an unfocused press is in progress on desktop experience devices. */
+    private boolean mPointerDragActive;
 
     private boolean mPendingScroll;
+
+    // Whether an origin change was reported for a scroll request that had to be deferred until
+    // the next layout pass. The deferred scroll performed from layout() has no origin change
+    // information of its own, so the signal is latched here and consumed when the scroll runs.
+    private boolean mPendingScrollOriginChanged;
 
     // Captures the current intended text scroll type.
     // This may not be effective if mPendingScroll is true.
     @ScrollType private int mCurrentScrollType;
     // Captures previously calculated text scroll type.
     @ScrollType private int mPreviousScrollType;
-    private String mPreviousScrollText;
+    private @Nullable String mPreviousScrollText;
     private int mPreviousScrollViewWidth;
     private int mPreviousScrollResultXPosition;
     private int mPreviousScrollOriginEndIndex;
     private float mPreviousScrollFontSize;
     private boolean mPreviousScrollWasRtl;
-    private CharSequence mVisibleTextPrefixHint;
+    private @Nullable CharSequence mVisibleTextPrefixHint;
+    private @Nullable String mLastMeasuredText;
+    private float mLastMeasuredTextSize;
+    private int mLastMeasuredTextLength;
+    private int mLastMeasuredTextWidth = -1;
 
     // Used as a hint to indicate the text may contain an ellipsize span.  This will be true if an
     // ellipsize span was applied the last time the text changed. A true value here does not
     // guarantee that the text does contain the span currently as newly set text may have cleared
     // this (and it the value will only be recalculated after the text has been changed).
     private boolean mDidEllipsizeTextHint;
+    private boolean mBoundsEllipsisEnabled;
 
     /**
      * The character index in the displayed text where the origin ends. This is required to ensure
@@ -134,7 +195,10 @@ public class UrlBar extends AutocompleteEditText {
      */
     private int mOriginEndIndex;
 
-    /** What scrolling action should be taken after the URL bar text changes. * */
+    private boolean mUseSmallTextHeight;
+    private boolean mTextIsWrapped;
+
+    /** What scrolling action should be taken after the URL bar text changes. */
     @IntDef({ScrollType.NO_SCROLL, ScrollType.SCROLL_TO_TLD, ScrollType.SCROLL_TO_BEGINNING})
     @Retention(RetentionPolicy.SOURCE)
     public @interface ScrollType {
@@ -148,7 +212,13 @@ public class UrlBar extends AutocompleteEditText {
      * particularly important for auto-fill applications, such as password managers, that rely on
      * AccessibilityNodeInfo data to apply related form-fill data.
      */
-    private CharSequence mTextForAutofillServices;
+    private @Nullable CharSequence mTextForAutofillServices;
+
+    /**
+     * An optional accessibility warning message that is appended to the UrlBar's content
+     * description when TalkBack is active (e.g., a warning for non-secure connections).
+     */
+    private @Nullable String mAccessibilityWarning;
 
     protected boolean mRequestingAutofillStructure;
 
@@ -157,8 +227,7 @@ public class UrlBar extends AutocompleteEditText {
         /**
          * @return The view to be focused on a backward focus traversal.
          */
-        @Nullable
-        View getViewForUrlBackFocus();
+        @Nullable View getViewForUrlBackFocus();
 
         /**
          * @return Whether the keyboard should be allowed to learn from the user input.
@@ -173,6 +242,33 @@ public class UrlBar extends AutocompleteEditText {
 
         /** Called to notify that UrlBar has been touched after focus. */
         void onTouchAfterFocus();
+
+        /** Called to notify that a touch down event occurred on the UrlBar. */
+        default void onUrlBarTouchDown() {}
+
+        /** Returns whether showing the keyboard should be suppressed. */
+        default boolean isKeyboardSuppressed() {
+            return false;
+        }
+
+        /**
+         * Called when the 'Paste and go' action is performed.
+         *
+         * @param text The pasted text to be loaded.
+         */
+        default void onPerformPasteAndGo(String text) {}
+
+        /**
+         * Called when the share action is selected from the text context menu.
+         *
+         * @param text The text to be shared.
+         */
+        default void shareText(String text) {}
+
+        /** Returns the UrlBarData representing the current input session. */
+        default UrlBarData getUrlBarDataForCurrentInput() {
+            return UrlBarData.EMPTY;
+        }
     }
 
     /** Delegate that provides the additional functionality to the textual context menus. */
@@ -180,20 +276,17 @@ public class UrlBar extends AutocompleteEditText {
         /**
          * @return The text to be pasted into the UrlBar.
          */
-        @NonNull
-        String getTextToPaste();
+        @Nullable String getTextToPaste();
 
         /**
          * Gets potential replacement text to be used instead of the current selected text for
          * cut/copy actions. If null is returned, the existing text will be cut or copied.
          *
          * @param currentText The current displayed text.
-         * @param selectionStart The selection start in the display text.
-         * @param selectionEnd The selection end in the display text.
+         * @param selection The current text selection range in the URL bar.
          * @return The text to be cut/copied instead of the currently selected text.
          */
-        @Nullable
-        String getReplacementCutCopyText(String currentText, int selectionStart, int selectionEnd);
+        @Nullable String getReplacementCutCopyText(String currentText, TextSelection selection);
     }
 
     public UrlBar(Context context, AttributeSet attrs) {
@@ -210,31 +303,81 @@ public class UrlBar extends AutocompleteEditText {
         setFocusableInTouchMode(false);
         setHorizontalFadingEdgeEnabled(true);
         setVerticalScrollBarEnabled(false);
-        // Disable elegant text height for now. We calculate font size at runtime, and try to
-        // respect the user's need to increase the font size.
-        // Enabling elegant text for UrlBar will likely produce smaller font when users ask for a
-        // larger one.
-        setElegantTextHeight(OmniboxFeatures.sElegantTextHeight.isEnabled());
+        setElegantTextHeight(true);
+        if (OmniboxFeatures.sUrlBarWithoutLigatures.isEnabled()) {
+            // Explanation of Settings applied below:
+            // - liga=0 - disable conventional, standard ligatures (fi -> ﬀ ,fi -> ﬁ, ...)
+            // - clig=0 - disable contextual ligatures (st->ﬆ, ft -> ﬅ, ...)
+            // - calt=0 - disable contextual alternates (th, oo, tt, ...) - glyphs that may
+            //            look differently at the beginning / middle / end of a word
+            // - dlig=0 - disable decorative ligatures (sp, Th, ...)
+            setFontFeatureSettings("liga=0, clig=0, calt=0, dlig=0");
+        }
+
         // Use a global draw instead of View#onDraw in case this View is not visible.
         FirstDrawDetector.waitForFirstDraw(
                 this,
                 () -> {
                     // We have now avoided the first draw problem (see the comments above) so we
-                    // want to
-                    // make the URL bar focusable so that touches etc. activate it.
+                    // want to make the URL bar focusable so that touches etc. activate it.
                     setFocusable(mAllowFocus);
                     setFocusableInTouchMode(mAllowFocus);
+
+                    // Override Android defaults that are applied by the OS as part of the text
+                    // initialization. If applied directly from the constructor - Android will
+                    // revert these settings to what it assumes is right.
+                    // Android does that because the `inputType` is intentionally not set to
+                    // `multiline`, however the moment we do that - Android applies other
+                    // incompatible defaults (and starts wrapping URLs).
+                    setSingleLine(false);
+                    setMaxLines(
+                            OmniboxCapabilities.isDesktopPlatform()
+                                    ? DESKTOP_MULTILINE_EDIT_MAX_LINES
+                                    : MULTILINE_EDIT_MAX_LINES);
+                    setHorizontallyScrolling(true);
                 });
 
         setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         int verticalPadding =
                 getResources().getDimensionPixelSize(R.dimen.url_bar_vertical_padding);
-        setPaddingRelative(0, verticalPadding, 0, verticalPadding);
+        int endPadding = getResources().getDimensionPixelSize(R.dimen.url_bar_end_padding);
+        setPaddingRelative(0, verticalPadding, endPadding, verticalPadding);
 
         setTextClassifier(TextClassifier.NO_OP);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             setIsHandwritingDelegate(true);
+            mDefaultHandwritingBoundsOffsetVertical = getHandwritingBoundsOffsetBottom();
+            if (OmniboxFeatures.sUrlBarNoHandwritingBoundsAbove.isEnabled()) {
+                // The platform extends the handwriting initiation area 40dp above an editable
+                // TextView. On tablets this overlaps the tab strip, so a stylus drag on a tab
+                // sitting above the omnibox starts handwriting instead of reaching the strip
+                // (b/514550853). Nothing editable or handwriting-worthy lives above the URL
+                // bar, so drop the top offset entirely.
+                setHandwritingBoundsOffsets(
+                        getHandwritingBoundsOffsetLeft(),
+                        0,
+                        getHandwritingBoundsOffsetRight(),
+                        getHandwritingBoundsOffsetBottom());
+            }
         }
+    }
+
+    /**
+     * Controls whether the stylus handwriting bounds extend below the URL bar.
+     *
+     * <p>While the URL bar is unfocused, the area directly below it is web content and should not
+     * initiate omnibox handwriting. Once suggestions are showing the user is actively writing, so
+     * the platform default offset is restored to tolerate slightly imprecise strokes.
+     *
+     * @param extend Whether the handwriting bounds should extend below the URL bar.
+     */
+    public void setHandwritingBoundsExtendBelow(boolean extend) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return;
+        setHandwritingBoundsOffsets(
+                getHandwritingBoundsOffsetLeft(),
+                getHandwritingBoundsOffsetTop(),
+                getHandwritingBoundsOffsetRight(),
+                extend ? mDefaultHandwritingBoundsOffsetVertical : 0);
     }
 
     @Override
@@ -245,9 +388,9 @@ public class UrlBar extends AutocompleteEditText {
         // Glitch text can be generated online using glitch text generators.
         // Set the clipping bounds to the padding
         mClipBounds.left = getScrollX();
-        mClipBounds.top = getPaddingTop();
+        mClipBounds.top = getPaddingTop() + getScrollY();
         mClipBounds.right = getScrollX() + getWidth();
-        mClipBounds.bottom = getHeight() - getPaddingBottom();
+        mClipBounds.bottom = getHeight() + getScrollY() - getPaddingBottom();
         canvas.clipRect(mClipBounds);
 
         super.onDraw(canvas);
@@ -258,12 +401,39 @@ public class UrlBar extends AutocompleteEditText {
     }
 
     public void destroy() {
+        if (mDetectAndNotifyOnTextWrappingChanges != null) {
+            removeCallbacks(mDetectAndNotifyOnTextWrappingChanges);
+            mDetectAndNotifyOnTextWrappingChanges = null;
+        }
+        mWrapDetectionScheduled = false;
+        mUrlTextWrappingChangeListener = null;
+        if (mContextMenuHelper != null) {
+            mContextMenuHelper.destroy();
+            mContextMenuHelper = null;
+        }
         setAllowFocus(false);
         mUrlBarDelegate = null;
         setOnFocusChangeListener(null);
         mTextContextMenuDelegate = null;
-        mTextChangeListener = Optional.empty();
-        mTypingStartedListener = Optional.empty();
+        mTextChangeListener = null;
+        mManageSearchEnginesCallback = null;
+        mShowAiModeLabel = null;
+        mShowAiModeCallback = null;
+        mLastMeasuredText = null;
+        mLastMeasuredTextWidth = -1;
+    }
+
+    /**
+     * Clears text selection, which also has the side effect of dismissing the Android selection
+     * handles and context menu if showing.
+     */
+    public void clearTextSelection() {
+        if (isFocused()) {
+            int selectionEnd = getSelectionEnd();
+            if (selectionEnd >= 0) {
+                setSelection(selectionEnd);
+            }
+        }
     }
 
     /** Set the delegate to be used for text context menu actions. */
@@ -271,33 +441,45 @@ public class UrlBar extends AutocompleteEditText {
         mTextContextMenuDelegate = delegate;
     }
 
-    /**
-     * When predictive back gesture is enabled, keycode_back will not be sent from Android OS
-     * starting from T. {@link LocationBarMediator} will intercept the back press instead.
-     */
-    @Override
-    public boolean onKeyPreIme(int keyCode, KeyEvent event) {
-        // NOTE: Do not pass ENTER key to listeners from here. This is because Enter key may also
-        // come from a software keyboard.
-        // - If we pass the event here, it will be emitted twice (once before IME and once after),
-        // - if we don't pass the event after IME, soft keyboard navigation will not work.
-        return (KeyNavigationUtil.isActionDown(event)
-                        && !KeyNavigationUtil.isEnter(event)
-                        && mKeyDownListener.map(l -> l.onKey(this, keyCode, event)).orElse(false))
-                || super_onKeyPreIme(keyCode, event);
+    /** Set the callback to trigger "Manage search engines" settings shortcut. */
+    public void setManageSearchEnginesCallback(@Nullable Runnable callback) {
+        mManageSearchEnginesCallback = callback;
     }
 
-    @CheckDiscard("exposed for testing; should be inlined")
-    @VisibleForTesting
-    public boolean super_onKeyPreIme(int keyCode, KeyEvent event) {
-        return super.onKeyPreIme(keyCode, event);
+    /** Set the state of "Always Show AI Mode" option. */
+    public void setShowAiMode(boolean showAiMode) {
+        mShowAiMode = showAiMode;
+    }
+
+    /** Set the label of the "Always Show AI Mode" context menu option. */
+    public void setShowAiModeLabel(@Nullable String label) {
+        mShowAiModeLabel = label;
+    }
+
+    /** Set the callback when "Always Show AI Mode" is toggled. */
+    public void setShowAiModeCallback(@Nullable Callback<Boolean> callback) {
+        mShowAiModeCallback = callback;
     }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        return (KeyNavigationUtil.isEnter(event)
-                        && mKeyDownListener.map(l -> l.onKey(this, keyCode, event)).orElse(false))
-                || super_onKeyDown(keyCode, event);
+        // Vertical text selection (Shift + DPAD_UP/DOWN) stays in the UrlBar; otherwise, key
+        // listeners (which navigate the visible suggestions list) take precedence over cursor
+        // movement across wrapped lines.
+        boolean isShiftVerticalMove =
+                KeyNavigationUtil.isGoUpOrDown(event) && event.hasModifiers(KeyEvent.META_SHIFT_ON);
+        if (!isShiftVerticalMove
+                && (KeyNavigationUtil.isEnter(event)
+                        || KeyNavigationUtil.isGoAnyDirection(event)
+                        || KeyNavigationUtil.isTabNavigation(event)
+                        || event.getKeyCode() == KeyEvent.KEYCODE_DEL)
+                && (mKeyDownListener != null && mKeyDownListener.onKey(this, keyCode, event))) {
+            return true;
+        }
+
+        if (moveCursorVerticallyInWrappedText(keyCode, event)) return true;
+
+        return super_onKeyDown(keyCode, event);
     }
 
     @CheckDiscard("exposed for testing; should be inlined")
@@ -319,19 +501,67 @@ public class UrlBar extends AutocompleteEditText {
 
     @Override
     @VisibleForTesting(otherwise = VisibleForTesting.PROTECTED)
-    public void onFocusChanged(boolean focused, int direction, Rect previouslyFocusedRect) {
+    public void onFocusChanged(
+            boolean focused, @FocusDirection int direction, @Nullable Rect previouslyFocusedRect) {
+        if (isReparenting()) {
+            super.onFocusChanged(focused, direction, previouslyFocusedRect);
+            return;
+        }
+        boolean wasFocused = mFocused;
         mFocused = focused;
-        if (!mFocused) mFocusEventEmitted = false;
+
+        if (!mFocused) {
+            mCurrentInputCanBeWrapped = false;
+            mFocusEventEmitted = false;
+        }
         super.onFocusChanged(focused, direction, previouslyFocusedRect);
 
+        // Ensure the URL bar is ready to generate autocomplete suggestions on user input.
+        if (focused) setIgnoreTextChangesForAutocomplete(false);
+
+        updateCursorVisibility();
+
+        updateUrlBarForMultilineInput();
         setHorizontalFadingEdgeEnabled(!focused);
 
         if (focused) {
             mPendingScroll = false;
+            mPendingScrollOriginChanged = false;
         }
         fixupTextDirection();
 
-        mShouldSendTypingStartedEvent = focused;
+        if (shouldApplyBoundsEllipsis()) {
+            // While focused for editing, clear all ellipsis overrides so the raw URL stream remains
+            // fully legible. When unfocused, append trailing ellipsis mapping against viewport
+            // limits.
+            setEllipsize(focused ? null : TextUtils.TruncateAt.END);
+            if (focused) clearBoundsEllipsisSpans(getText());
+        }
+
+        if (wasFocused && !focused) {
+            scrollDisplayText(mCurrentScrollType, /* originChanged= */ false);
+        }
+
+        if (mFocusChangeCallback != null) {
+            mFocusChangeCallback.onResult(new UrlBarFocusChangeInfo(focused, direction));
+        }
+    }
+
+    @Override
+    public void setSelected(boolean selected) {
+        super.setSelected(selected);
+        updateCursorVisibility();
+    }
+
+    @Override
+    public void setCursorVisible(boolean visible) {
+        mDesiredCursorVisible = visible;
+        updateCursorVisibility();
+    }
+
+    private void updateCursorVisibility() {
+        super.setCursorVisible(
+                mDesiredCursorVisible && hasWindowFocus() && isFocused() && isSelected());
     }
 
     @Override
@@ -347,6 +577,8 @@ public class UrlBar extends AutocompleteEditText {
     @Override
     public void onFinishInflate() {
         super.onFinishInflate();
+        mContextMenuHelper = new UrlBarContextMenuHelper(this, this::onTextContextMenuItem);
+        enforceMaxTextHeight();
         setPrivateImeOptions(IME_OPTION_RESTRICT_STYLUS_WRITING_AREA);
     }
 
@@ -355,6 +587,136 @@ public class UrlBar extends AutocompleteEditText {
         mAllowFocus = allowFocus;
         setFocusable(allowFocus);
         setFocusableInTouchMode(allowFocus);
+    }
+
+    /** Sets whether this {@link UrlBar} should enable bounds ellipsis. */
+    public void setBoundsEllipsisEnabled(boolean enabled) {
+        mBoundsEllipsisEnabled = enabled;
+        setEllipsize(shouldApplyBoundsEllipsis() ? TextUtils.TruncateAt.END : null);
+    }
+
+    private boolean shouldApplyBoundsEllipsis() {
+        return mBoundsEllipsisEnabled
+                && ToolbarVariationUtils.isToolbarUiRefactorEnabled(getContext());
+    }
+
+    /** Sets whether this {@link UrlBar} should allow multiline input. */
+    public void setAllowMultilineInput(boolean allowMultiline) {
+        if (mAllowMultilineInput == allowMultiline) return;
+        mAllowMultilineInput = allowMultiline;
+        updateUrlBarForMultilineInput();
+    }
+
+    /**
+     * Sets whether this {@link UrlBar} should configure the IME for natural text composition (e.g.
+     * for AI Mode) rather than URL entry, restarting input if the view is active with the IME.
+     */
+    void setUseNaturalTextIme(boolean useNaturalTextIme) {
+        if (mUseNaturalTextIme == useNaturalTextIme) return;
+        mUseNaturalTextIme = useNaturalTextIme;
+        if (useNaturalTextIme) {
+            if (hasAutocomplete()) {
+                setAutocompleteText(
+                        getTextWithoutAutocomplete(),
+                        /* inlineAutocompleteText= */ null,
+                        /* additionalText= */ null,
+                        /* siteSearchLabel= */ null);
+            }
+        } else {
+            clearComposingText();
+        }
+        if (!mFocused) return;
+        InputMethodManager imm =
+                (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null && imm.isActive(this)) {
+            imm.restartInput(this);
+        }
+    }
+
+    @Override
+    public boolean shouldAutocomplete() {
+        return !mUseNaturalTextIme && super.shouldAutocomplete();
+    }
+
+    boolean getUseNaturalTextImeForTesting() {
+        return mUseNaturalTextIme;
+    }
+
+    private void updateUrlBarForMultilineInput() {
+        boolean wantWrap = isMultilineInputActive();
+        if (wantWrap == !isHorizontallyScrollable()) return;
+        setHorizontallyScrolling(!wantWrap);
+        if (!wantWrap) {
+            setScrollY(0);
+        }
+    }
+
+    /** Returns whether the {@link UrlBar} is presently configured to wrap long user input. */
+    private boolean isMultilineInputActive() {
+        return mAllowMultilineInput && mFocused && mCurrentInputCanBeWrapped;
+    }
+
+    /** Returns whether the currently laid out text spans more than a single line. */
+    private boolean isTextWrapped() {
+        Layout layout = getLayout();
+        return layout != null && layout.getLineCount() > 1;
+    }
+
+    /**
+     * Gives the underlying {@link android.widget.EditText} a chance to move the text cursor or
+     * extend the selection vertically across the lines of wrapped, multiline user input when the
+     * vertical DPAD keys are not consumed by the key listeners (e.g. when the suggestions list is
+     * hidden or when selecting text with Shift).
+     *
+     * <p>Mimics the behavior of a conventional multiline text editor: the cursor first travels
+     * between the wrapped lines (entirely handled by the EditText's movement method), and once the
+     * top or the bottom line is reached, it snaps to the very beginning or the very end of the
+     * text.
+     *
+     * @param keyCode the code of the pressed key
+     * @param event the key event to evaluate
+     * @return whether the cursor was moved, meaning the key event has been consumed
+     */
+    private boolean moveCursorVerticallyInWrappedText(int keyCode, KeyEvent event) {
+        if (!KeyNavigationUtil.isGoUpOrDown(event)) return false;
+
+        boolean hasNoModifiers = event.hasNoModifiers();
+        boolean isShiftOnly = event.hasModifiers(KeyEvent.META_SHIFT_ON);
+        if (!hasNoModifiers && !isShiftOnly) return false;
+        if (!isMultilineInputActive() || !isTextWrapped()) return false;
+
+        // Convert NUMPAD keys to DPAD keys so the underlying TextView movement method handles them.
+        boolean goDown = KeyNavigationUtil.isGoDown(event);
+        int dpadKeyCode = goDown ? KeyEvent.KEYCODE_DPAD_DOWN : KeyEvent.KEYCODE_DPAD_UP;
+        KeyEvent dpadEvent =
+                (keyCode == dpadKeyCode)
+                        ? event
+                        : new KeyEvent(
+                                event.getDownTime(),
+                                event.getEventTime(),
+                                event.getAction(),
+                                dpadKeyCode,
+                                event.getRepeatCount(),
+                                event.getMetaState());
+
+        // Let the EditText move or extend the selection across the wrapped lines.
+        if (super_onKeyDown(dpadKeyCode, dpadEvent)) return true;
+
+        // The topmost / bottommost line is reached: place the cursor or extend selection to the
+        // matching end of the text.
+        int edgeOffset = goDown ? length() : 0;
+        int activeEnd = getSelectionEnd();
+        if (activeEnd == edgeOffset) {
+            // When selecting with Shift, do not spill over into suggestions list navigation.
+            return isShiftOnly;
+        }
+
+        if (isShiftOnly) {
+            Selection.extendSelection(getText(), edgeOffset);
+        } else {
+            setSelection(edgeOffset);
+        }
+        return true;
     }
 
     /**
@@ -371,39 +733,38 @@ public class UrlBar extends AutocompleteEditText {
      * <p>Should be called whenever focus or text contents change.
      */
     private void fixupTextDirection() {
-        // When unfocused, force left-to-right rendering at the paragraph level (which is desired
-        // for URLs). Right-to-left runs are still rendered RTL, but will not flip the whole URL
-        // around. This is consistent with OmniboxViewViews on desktop. When focused, render text
-        // normally (to allow users to make non-URL searches and to avoid showing Android's split
-        // insertion point when an RTL user enters RTL text). Also render text normally when the
-        // text field is empty (because then it displays an instruction that is not a URL).
-        if (mFocused || length() == 0) {
+        // 4 states to cover, depending on focus state and text presence:
+        // - focus with text      -> follow the natural text direction
+        // - no focus with text   -> always LTR (this is 100% the URL)
+        // - focus with no text   -> follow the locale (Focused state hint text)
+        // - no focus and no text -> follow the locale (NTP hint text)
+        if (length() == 0) {
+            // Always language specific text direction to show hint text.
             setTextDirection(TEXT_DIRECTION_INHERIT);
+            setTextAlignment(TEXT_ALIGNMENT_VIEW_START);
+        } else if (mFocused) {
+            // Always input-specific text direction
+            setTextDirection(TEXT_DIRECTION_INHERIT);
+            setTextAlignment(TEXT_ALIGNMENT_TEXT_START);
         } else {
+            // Always LTR (URL)
             setTextDirection(TEXT_DIRECTION_LTR);
+            setTextAlignment(TEXT_ALIGNMENT_TEXT_START);
         }
-        // Always align to the same as the paragraph direction (LTR = left, RTL = right).
-        setTextAlignment(TEXT_ALIGNMENT_TEXT_START);
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
         if (DEBUG) Log.i(TAG, "onWindowFocusChanged: " + hasWindowFocus);
-        if (hasWindowFocus) {
-            if (isFocused()) {
-                // Without the call to post(..), the keyboard was not getting shown when the
-                // window regained focus despite this being the final call in the view system
-                // flow.
-                post(
-                        new Runnable() {
-                            @Override
-                            public void run() {
-                                KeyboardVisibilityDelegate.getInstance().showKeyboard(UrlBar.this);
-                            }
-                        });
-            }
-        }
+        updateCursorVisibility();
+        if (!hasWindowFocus || !isFocused()) return;
+        if (mUrlBarDelegate != null && mUrlBarDelegate.isKeyboardSuppressed()) return;
+
+        // Without the call to post(..), the keyboard was not getting shown when the
+        // window regained focus despite this being the final call in the view system
+        // flow.
+        post(() -> KeyboardVisibilityDelegate.getInstance().showKeyboard(UrlBar.this));
     }
 
     @Override
@@ -419,66 +780,160 @@ public class UrlBar extends AutocompleteEditText {
 
     @Override
     protected void onTextChanged(CharSequence text, int start, int lengthBefore, int lengthAfter) {
+        // Do not move this to the top of the method!
+        // Make sure to emit the "TypingStarted" signal ahead of "onTextChanged", to allow the
+        // Autocomplete session to begin.
+        // This is particularly important on large form factor devices with physical keyboard and
+        // precision pointer devices attached, where the UrlBar comes prefocused on NTP, but the
+        // session remains inactive until typing begins.
+        // See crbug.com/410642190
         super.onTextChanged(text, start, lengthBefore, lengthAfter);
+        mLastMeasuredTextWidth = -1;
 
-        if (mShouldSendTypingStartedEvent && lengthAfter > 0) {
-            mTypingStartedListener.ifPresent(Runnable::run);
-            mShouldSendTypingStartedEvent = false;
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // Due to crbug.com/1103555, Autofill had to be disabled on the UrlBar to work around
-            // an issue on Android Q+. With Autofill disabled, the Autofill compat mode no longer
-            // learns of changes to the UrlBar, which prevents it from cancelling the session if
-            // the domain changes. We restore this behavior by mimicking the relevant part of
-            // TextView.notifyListeningManagersAfterTextChanged().
-            // https://cs.android.com/android/platform/superproject/+/5d123b67756dffcfdebdb936ab2de2b29c799321:frameworks/base/core/java/android/widget/TextView.java;l=10618;drc=master;bpv=0
-            final AutofillManager afm = getContext().getSystemService(AutofillManager.class);
-            if (afm != null) {
-                afm.notifyValueChanged(this);
-            }
+        // Due to crbug.com/40139311, Autofill had to be disabled on the UrlBar to work around
+        // an issue on Android Q+. With Autofill disabled, the Autofill compat mode no longer
+        // learns of changes to the UrlBar, which prevents it from cancelling the session if
+        // the domain changes. We restore this behavior by mimicking the relevant part of
+        // TextView.notifyListeningManagersAfterTextChanged().
+        // https://cs.android.com/android/platform/superproject/+/5d123b67756dffcfdebdb936ab2de2b29c799321:frameworks/base/core/java/android/widget/TextView.java;l=10618;drc=master;bpv=0
+        final AutofillManager afm = getContext().getSystemService(AutofillManager.class);
+        if (afm != null) {
+            afm.notifyValueChanged(this);
         }
 
         limitDisplayableLength();
+        // Notifies observers about text changes with rich context (e.g., whether it was an
+        // insertion or deletion).
+        if (mRichTextChangeListener != null) {
+            mRichTextChangeListener.onResult(
+                    new UrlBarTextChangeInfo(
+                            getTextWithoutAutocomplete(), start, lengthBefore, lengthAfter));
+        }
+
+        if (mDetectAndNotifyOnTextWrappingChanges != null && !mWrapDetectionScheduled) {
+            mWrapDetectionScheduled = true;
+            post(mDetectAndNotifyOnTextWrappingChanges);
+        }
+    }
+
+    private void detectAndNotifyOnTextWrappingChanges() {
+        mWrapDetectionScheduled = false;
+        boolean textIsWrapped = isTextWrapped();
+
+        if (mTextIsWrapped == textIsWrapped) return;
+        mTextIsWrapped = textIsWrapped;
+
+        if (mUrlTextWrappingChangeListener == null) return;
+        mUrlTextWrappingChangeListener.onResult(mTextIsWrapped);
+    }
+
+    @Override
+    public void setInputIsMultilineEligible(boolean isMultilineEligible) {
+        if (mCurrentInputCanBeWrapped == isMultilineEligible) return;
+
+        mCurrentInputCanBeWrapped = isMultilineEligible;
+        updateUrlBarForMultilineInput();
+    }
+
+    @Override
+    public boolean performLongClick() {
+        boolean handled = super.performLongClick();
+        if (handled) {
+            mLongPressPerformed = true;
+        }
+        return handled;
+    }
+
+    @Override
+    public boolean performLongClick(float x, float y) {
+        boolean handled = super.performLongClick(x, y);
+        if (handled) {
+            mLongPressPerformed = true;
+        }
+        return handled;
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-            performClick();
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (mUrlBarDelegate != null) {
+                mUrlBarDelegate.onUrlBarTouchDown();
+            }
+            if ((event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
+                if (isFocused()) {
+                    selectWordAt(event.getX(), event.getY());
+                } else {
+                    performClick();
+                }
+            }
+
+            mLongPressPerformed = false;
+            // Reveal the full URL when an unfocused bar is pressed with desktop experience.
+            mPointerDragActive =
+                    !mFocused && OmniboxCapabilities.hasDesktopExperience(getContext());
+            if (mPointerDragActive) {
+                Editable text = getText();
+                if (text != null) {
+                    text.removeSpan(BoundsEllipsisSpan.INSTANCE);
+                    // Re-hide very long URLs to prevent crashes.
+                    limitDisplayableLength();
+                }
+            }
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            mPointerDragActive = false;
         }
-        boolean handledTouchEvent = super.onTouchEvent(event);
 
-        // mouse/touchpad might not fire a focus request from the super.onTouchEvent() call, so
-        // may need to explicitly do so.
-        ensureMouseTouchpadFocusFired(event);
+        // We need to suppress the OS from taking ownership of initial focus.
+        // This is because the TextView not only requests focus, but also manipulates
+        // selection and cursor placement.
+        // This overrides any information we persisted in AutocompleteInput; if we
+        // persist user selection ahead of suspending input, we cannot resume from where the
+        // user left off.
+        if (!isFocused() && action == MotionEvent.ACTION_UP && !mLongPressPerformed) {
+            performClick();
+            event = MotionEvent.obtain(event);
+            event.setAction(MotionEvent.ACTION_CANCEL);
+        }
 
-        return handledTouchEvent;
+        return super.onTouchEvent(event);
     }
 
-    protected void ensureMouseTouchpadFocusFired(MotionEvent event) {
-        // TLDR: this is to ensure focus is fired for mouse/touchpad, which framework side has
-        // an issue and may not work reliably.
-        //
-        // This is to handle the case where touchpad or mouse input has a slight
-        // movement during a click.
-        // This results in three fired events instead of two:
-        // 1) ACTION_DOWN (2) ACTION_MOVE (3) ACTION_UP  <-- where ACTION_MOVE is the
-        // additional event.
-        // For touchscreen input, the combo of the 3 movements may indicate touch scrolling or a
-        // click, so there is logic in place (View) to differentiate this (i.e. tiny movements do
-        // not count as a scroll).
-        // For mouse/touchpad input, it shares the same touchscroll/click detection logic as the
-        // above, but the problem is that the ACTION_MOVE may be intercepted by child UI components
-        // (e.g. TextView) to be a drag event (e.g. drag to select text), and hence the
-        // touchscroll/click differentiation logic in the View component cannot kick in.
-        // TODO: Remove this once framework fix lands: crbug.com/376184128
-        if ((event.getSource() == InputDevice.SOURCE_TOUCHPAD
-                        || event.getSource() == InputDevice.SOURCE_MOUSE) &&
-                        !isFocused()
-                && event.getActionMasked() == MotionEvent.ACTION_UP) {
-            requestFocus();
+    /**
+     * Selects the word under the given coordinates using {@link BreakIterator}.
+     *
+     * @param x The x coordinate of the pointer.
+     * @param y The y coordinate of the pointer.
+     */
+    private void selectWordAt(float x, float y) {
+        int offset = getOffsetForPosition(x, y);
+
+        // Out of bounds.
+        CharSequence text = getText();
+        if (text == null || offset < 0 || offset >= text.length()) {
+            return;
         }
+
+        // Within existing selection.
+        int selectionStart = getSelectionStart();
+        int selectionEnd = getSelectionEnd();
+        int minSel = Math.min(selectionStart, selectionEnd);
+        int maxSel = Math.max(selectionStart, selectionEnd);
+        if (minSel != maxSel && offset >= minSel && offset < maxSel) {
+            return;
+        }
+
+        BreakIterator iterator = BreakIterator.getWordInstance(getTextLocale());
+        iterator.setText(text.toString());
+
+        int start = iterator.preceding(offset + 1);
+        int end = iterator.following(offset);
+
+        if (start == BreakIterator.DONE || end == BreakIterator.DONE || start >= end) {
+            return;
+        }
+
+        setSelection(start, end);
     }
 
     @Override
@@ -500,8 +955,11 @@ public class UrlBar extends AutocompleteEditText {
             mUrlBarDelegate.onTouchAfterFocus();
         }
 
+        requestFocus();
         return result;
     }
+
+
 
     /**
      * If the direction of the URL has changed, update mUrlDirection and notify the
@@ -527,7 +985,7 @@ public class UrlBar extends AutocompleteEditText {
             }
 
             // Ensure the display text is visible after updating the URL direction.
-            scrollDisplayText(mCurrentScrollType);
+            scrollDisplayText(mCurrentScrollType, /* originChanged= */ false);
         }
     }
 
@@ -553,6 +1011,22 @@ public class UrlBar extends AutocompleteEditText {
     }
 
     /**
+     * Sets the listener to be notified when the URL text wraps.
+     *
+     * @param listener The listener to be notified, or null to unregister any previously registered
+     *     listener.
+     */
+    /* package */ void setUrlTextWrappingChangeListener(@Nullable Callback<Boolean> listener) {
+        if (mDetectAndNotifyOnTextWrappingChanges != null) {
+            removeCallbacks(mDetectAndNotifyOnTextWrappingChanges);
+        }
+        mWrapDetectionScheduled = false;
+        mUrlTextWrappingChangeListener = listener;
+        mDetectAndNotifyOnTextWrappingChanges =
+                listener == null ? null : this::detectAndNotifyOnTextWrappingChanges;
+    }
+
+    /**
      * Set the url delegate to handle communication from the {@link UrlBar} to the rest of the UI.
      *
      * @param delegate The {@link UrlBarDelegate} to be used.
@@ -562,20 +1036,41 @@ public class UrlBar extends AutocompleteEditText {
     }
 
     /**
-     * Set the listener to be notified when the URL text has changed.
+     * Set the listener to be notified when the URL text has changed (for autocomplete suggestions).
      *
      * @param listener The listener to be notified.
      */
-    public void setTextChangeListener(Callback<String> listener) {
-        mTextChangeListener = Optional.ofNullable(listener);
+    public void setTextChangeListener(@Nullable Callback<String> listener) {
+        mTextChangeListener = listener;
     }
 
     /**
-     * Install the listener notified when the user begins typing in recently focused Omnibox for the
-     * first time. When <null>, callback is removed.
+     * Set the listener to be notified when the URL text has changed with rich context (for
+     * site-search triggering).
+     *
+     * @param listener The listener to be notified.
      */
-    /* package */ void setTypingStartedListener(@Nullable Runnable r) {
-        mTypingStartedListener = Optional.ofNullable(r);
+    public void setRichTextChangeListener(@Nullable Callback<UrlBarTextChangeInfo> listener) {
+        mRichTextChangeListener = listener;
+    }
+
+    /** Set the callback notified on focus changes, carrying the focus direction. */
+    public void setFocusChangeCallback(@Nullable Callback<UrlBarFocusChangeInfo> callback) {
+        mFocusChangeCallback = callback;
+    }
+
+    /**
+     * Intercepts key events. We intercept the TAB key here to enable site-search triggering via the
+     * TAB key in the Omnibox.
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_TAB && mKeyDownListener != null) {
+            if (mKeyDownListener.onKey(this, event.getKeyCode(), event)) {
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     /**
@@ -584,7 +1079,7 @@ public class UrlBar extends AutocompleteEditText {
      * @param listener The listener to be notified.
      */
     public void setKeyDownListener(OnKeyListener listener) {
-        mKeyDownListener = Optional.ofNullable(listener);
+        mKeyDownListener = listener;
     }
 
     /** Set the text to report to Autofill services upon call to onProvideAutofillStructure. */
@@ -592,69 +1087,201 @@ public class UrlBar extends AutocompleteEditText {
         mTextForAutofillServices = text;
     }
 
+    /** Sets the accessibility warning text to append to the TalkBack description. */
+    public void setAccessibilityWarning(@Nullable String warning) {
+        if (TextUtils.equals(mAccessibilityWarning, warning)) return;
+        mAccessibilityWarning = warning;
+        sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+    }
+
+    @Override
+    public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(info);
+        if (!TextUtils.isEmpty(mAccessibilityWarning)) {
+            CharSequence text = info.getText();
+            if (text != null) {
+                info.setText(
+                        String.format(ACCESSIBILITY_WARNING_FORMAT, text, mAccessibilityWarning));
+            }
+        }
+    }
+
     @Override
     public boolean onTextContextMenuItem(int id) {
-        if (mTextContextMenuDelegate == null) return super.onTextContextMenuItem(id);
-
-        if (id == android.R.id.paste) {
-            String pasteString = mTextContextMenuDelegate.getTextToPaste();
-            if (pasteString != null) {
-                int min = 0;
-                int max = getText().length();
-
-                if (isFocused()) {
-                    final int selStart = getSelectionStart();
-                    final int selEnd = getSelectionEnd();
-
-                    min = Math.max(0, Math.min(selStart, selEnd));
-                    max = Math.max(0, Math.max(selStart, selEnd));
-                }
-
-                Selection.setSelection(getText(), max);
-                getText().replace(min, max, pasteString);
-                onPaste();
+        if (id == R.id.url_bar_delete) {
+            int selStart = Math.min(getSelectionStart(), getSelectionEnd());
+            int selEnd = Math.max(getSelectionStart(), getSelectionEnd());
+            if (selStart != selEnd && selStart >= 0) {
+                getText().delete(selStart, selEnd);
             }
             return true;
         }
 
-        if ((id == android.R.id.cut || id == android.R.id.copy)) {
-            if (id == android.R.id.cut) {
-                RecordUserAction.record("Omnibox.LongPress.Cut");
-            } else {
-                RecordUserAction.record("Omnibox.LongPress.Copy");
+        if (id == R.id.url_bar_always_show_ai_mode) {
+            if (mShowAiModeCallback != null) {
+                mShowAiModeCallback.onResult(!mShowAiMode);
             }
-            String currentText = getText().toString();
-            String replacementCutCopyText =
-                    mTextContextMenuDelegate.getReplacementCutCopyText(
-                            currentText, getSelectionStart(), getSelectionEnd());
-            if (replacementCutCopyText == null) return super.onTextContextMenuItem(id);
-
-            setIgnoreTextChangesForAutocomplete(true);
-            setText(replacementCutCopyText);
-            setSelection(0, replacementCutCopyText.length());
-            setIgnoreTextChangesForAutocomplete(false);
-
-            boolean retVal = super.onTextContextMenuItem(id);
-
-            if (TextUtils.equals(getText(), replacementCutCopyText)) {
-                // Restore the old text if the operation did modify the text.
-                setIgnoreTextChangesForAutocomplete(true);
-                setText(currentText);
-
-                // Move the cursor to the end.
-                setSelection(getText().length());
-                setIgnoreTextChangesForAutocomplete(false);
-            }
-
-            return retVal;
+            return true;
         }
 
-        if (id == android.R.id.shareText) {
-            RecordUserAction.record("Omnibox.LongPress.Share");
-            ShareHelper.recordShareSource(ShareHelper.ShareSourceAndroid.ANDROID_SHARE_SHEET);
+        if (id == R.id.url_bar_manage_search_engines) {
+            if (mManageSearchEnginesCallback != null) {
+                mManageSearchEnginesCallback.run();
+            }
+            return true;
+        }
+
+        if (mTextContextMenuDelegate == null) return super.onTextContextMenuItem(id);
+
+        boolean isCutOption = false;
+        int selStart = isFocused() ? getSelectionStart() : 0;
+        int selEnd = isFocused() ? getSelectionEnd() : getText().length();
+        TextSelection selection = new TextSelection(selStart, selEnd);
+
+        if (id == R.id.url_bar_paste_and_go) {
+            String pasteString =
+                    mTextContextMenuDelegate != null
+                            ? mTextContextMenuDelegate.getTextToPaste()
+                            : null;
+            if (pasteString != null && isFocused()) {
+                getText().replace(0, getText().length(), pasteString);
+                Selection.setSelection(getText(), pasteString.length());
+                RecordUserAction.record("Omnibox.LongPress.PasteAndGo");
+                if (mUrlBarDelegate != null) {
+                    mUrlBarDelegate.onPerformPasteAndGo(pasteString);
+                }
+            }
+            return true;
+        }
+
+        switch (id) {
+            case android.R.id.paste:
+                String pasteString = mTextContextMenuDelegate.getTextToPaste();
+                // Forbid pasting to unfocused Omnibox.
+                if (pasteString == null || !isFocused()) return true;
+                getText().replace(selection.getLower(), selection.getUpper(), pasteString);
+                Selection.setSelection(getText(), selection.getLower() + pasteString.length());
+                onPaste();
+                return true;
+
+            case android.R.id.cut:
+                isCutOption = true; // Fall through.
+
+            case android.R.id.copy:
+                RecordUserAction.record(
+                        isCutOption ? "Omnibox.LongPress.Cut" : "Omnibox.LongPress.Copy");
+
+                // Detect and handle a Specific edge case: when the user selection should include
+                // elided text (`https://`, `www` etc).
+                // We intentionally omit the scheme of certain URLs, but we want to ensure these
+                // parts are still present in the copied URL. When the Delegate returns a non-null
+                // replacement text - we use it instead of the selection.
+                String replacementCutCopyText =
+                        mTextContextMenuDelegate.getReplacementCutCopyText(
+                                getText().toString(), selection);
+
+                // No text from the Delegate - let OS handle the action.
+                if (replacementCutCopyText == null) break;
+
+                Clipboard.getInstance().setText(replacementCutCopyText);
+                if (isCutOption) getText().replace(selection.getLower(), selection.getUpper(), "");
+                return true;
+
+            case android.R.id.shareText:
+                RecordUserAction.record("Omnibox.LongPress.Share");
+                ShareHelper.recordShareSource(ShareSourceAndroid.ANDROID_SHARE_SHEET);
+                if (mUrlBarDelegate != null) {
+                    String replacementShareText =
+                            mTextContextMenuDelegate != null
+                                    ? mTextContextMenuDelegate.getReplacementCutCopyText(
+                                            getText().toString(), selection)
+                                    : null;
+                    mUrlBarDelegate.shareText(
+                            replacementShareText != null
+                                    ? replacementShareText
+                                    : getText()
+                                            .toString()
+                                            .substring(selection.getLower(), selection.getUpper()));
+                    return true;
+                }
+                break;
         }
 
         return super.onTextContextMenuItem(id);
+    }
+
+    @Override
+    protected void onCreateContextMenu(ContextMenu menu) {
+        int start = getSelectionStart();
+        int end = getSelectionEnd();
+
+        // Android's Editor collapses backwards selections during context menu creation.
+        // Temporarily force a forward selection during context menu creation.
+        if (start > end) setSelection(end, start);
+        super.onCreateContextMenu(menu);
+        // Restore backwards selection if necessary.
+        if (start > end) setSelection(start, end);
+
+        if (mShowAiModeCallback != null && !TextUtils.isEmpty(mShowAiModeLabel)) {
+            if (menu.findItem(R.id.url_bar_always_show_ai_mode) == null) {
+                MenuItem alwaysShowItem =
+                        menu.add(
+                                Menu.NONE,
+                                R.id.url_bar_always_show_ai_mode,
+                                Menu.CATEGORY_SECONDARY,
+                                mShowAiModeLabel);
+                alwaysShowItem.setCheckable(true);
+                alwaysShowItem.setChecked(mShowAiMode);
+                alwaysShowItem.setOnMenuItemClickListener(
+                        clickedItem -> {
+                            boolean newCheckedState = !clickedItem.isChecked();
+                            clickedItem.setChecked(newCheckedState);
+                            if (mShowAiModeCallback != null) {
+                                mShowAiModeCallback.onResult(newCheckedState);
+                            }
+                            return true;
+                        });
+            }
+        }
+
+        if (getSelectionStart() != getSelectionEnd()
+                && menu.findItem(R.id.url_bar_delete) == null) {
+            MenuItem copyItem = menu.findItem(android.R.id.copy);
+            if (copyItem != null) {
+                menu.add(
+                        copyItem.getGroupId(),
+                        R.id.url_bar_delete,
+                        copyItem.getOrder(),
+                        R.string.omnibox_context_menu_delete);
+            }
+        }
+
+        MenuItem pasteItem = menu.findItem(android.R.id.paste);
+        if (pasteItem != null && isFocused() && menu.findItem(R.id.url_bar_paste_and_go) == null) {
+            menu.add(
+                    pasteItem.getGroupId(),
+                    R.id.url_bar_paste_and_go,
+                    pasteItem.getOrder(),
+                    R.string.omnibox_context_menu_paste_and_go_to_copied_text);
+        }
+
+        if (mManageSearchEnginesCallback != null
+                && menu.findItem(R.id.url_bar_manage_search_engines) == null) {
+            int titleRes =
+                    OmniboxFeatures.sOmniboxSiteSearch.isEnabled()
+                            ? R.string.manage_search_engines_and_site_search
+                            : R.string.manage_search_engines;
+            menu.add(
+                    Menu.NONE,
+                    R.id.url_bar_manage_search_engines,
+                    Menu.CATEGORY_SECONDARY,
+                    titleRes);
+        }
+
+        if (mContextMenuHelper != null) {
+            mContextMenuHelper.showListMenu(menu);
+            menu.clear();
+        }
     }
 
     /**
@@ -701,8 +1328,17 @@ public class UrlBar extends AutocompleteEditText {
         }
 
         truncationIndex = Math.min(text.length(), truncationIndex);
-        CharSequence truncatedText = text.subSequence(0, truncationIndex);
-        setText(truncatedText);
+        if (truncationIndex < text.length()) {
+            SpannableStringBuilder builder = new SpannableStringBuilder(text);
+            builder.setSpan(
+                    BoundsEllipsisSpan.INSTANCE,
+                    truncationIndex,
+                    text.length(),
+                    Editable.SPAN_INCLUSIVE_EXCLUSIVE);
+            setText(builder);
+        } else {
+            setText(text);
+        }
     }
 
     /**
@@ -711,14 +1347,16 @@ public class UrlBar extends AutocompleteEditText {
      * @param scrollType What type of scroll should be applied to the text.
      * @param scrollToIndex The index that should be scrolled to, which only applies to {@link
      *     ScrollType#SCROLL_TO_TLD}.
+     * @param originChanged Whether the origin has changed since the last call to setScrollState.
      */
-    public void setScrollState(@ScrollType int scrollType, int scrollToIndex) {
+    public void setScrollState(
+            @ScrollType int scrollType, int scrollToIndex, boolean originChanged) {
         if (scrollType == ScrollType.SCROLL_TO_TLD) {
             mOriginEndIndex = scrollToIndex;
         } else {
             mOriginEndIndex = 0;
         }
-        scrollDisplayText(scrollType);
+        scrollDisplayText(scrollType, originChanged);
     }
 
     /**
@@ -763,9 +1401,10 @@ public class UrlBar extends AutocompleteEditText {
      * @param scrollType What type of scroll to perform. SCROLL_TO_TLD: Scrolls the omnibox text to
      *     bring the TLD into view. SCROLL_TO_BEGINNING: Scrolls text that's too long to fit in the
      *     omnibox to the beginning so we can see the first character.
+     * @param originChanged Whether the origin has changed since the last call to scrollDisplayText
      */
     @VisibleForTesting
-    public void scrollDisplayText(@ScrollType int scrollType) {
+    public void scrollDisplayText(@ScrollType int scrollType, boolean originChanged) {
         // It's possible that text layout is not available right now. This could happen when the
         // call is made before the text could be measured. Fall back to safe defaults, even if not
         // correct for RTL layouts - this should be very rare (~10 cases per day worldwide).
@@ -774,7 +1413,12 @@ public class UrlBar extends AutocompleteEditText {
         // Request scroll update in case scroll type or view dimensions have changed.
         mCurrentScrollType = scrollType;
         mPendingScroll = isLayoutRequested() || (getLayout() == null);
-        if (mPendingScroll) return;
+        if (mPendingScroll) {
+            mPendingScrollOriginChanged |= originChanged;
+            return;
+        }
+        originChanged |= mPendingScrollOriginChanged;
+        mPendingScrollOriginChanged = false;
 
         if (mFocused) return;
 
@@ -782,21 +1426,32 @@ public class UrlBar extends AutocompleteEditText {
         if (TextUtils.isEmpty(text)) scrollType = ScrollType.SCROLL_TO_BEGINNING;
 
         // Ensure any selection from the focus state is cleared.
-        setSelection(0);
+        if (getSelectionStart() != 0 || getSelectionEnd() != 0) {
+            setSelection(0);
+        }
 
         float currentTextSize = getTextSize();
         boolean currentIsRtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
         int measuredWidth = getVisibleMeasuredViewportWidth();
 
-        if (scrollType == mPreviousScrollType
+        applyBoundsEllipsis(text, measuredWidth);
+
+        // If the origin changes, we should avoid applying this optimization, which could cause us
+        // to fail to emphasize the tld in cases where we navigate from, e.g. domain.com to
+        // domain.com.sub
+        if (!originChanged
+                && scrollType == mPreviousScrollType
                 && measuredWidth == mPreviousScrollViewWidth
                 // Font size is float but it changes in discrete range (eg small font, big font),
                 // therefore false negative using regular equality is unlikely.
                 && currentTextSize == mPreviousScrollFontSize
                 && currentIsRtl == mPreviousScrollWasRtl
+                // A previously computed scroll position is only valid for text whose origin ends
+                // at the same index the position was computed for.
+                && mOriginEndIndex == mPreviousScrollOriginEndIndex
                 && isVisibleTextTheSame(text)) {
-            scrollTo(mPreviousScrollResultXPosition, getScrollY());
+            scrollTo(mPreviousScrollResultXPosition, 0);
 
             return;
         }
@@ -825,31 +1480,72 @@ public class UrlBar extends AutocompleteEditText {
         mPreviousScrollOriginEndIndex = mOriginEndIndex;
     }
 
+    private void clearBoundsEllipsisSpans(Editable text) {
+        text.removeSpan(BoundsEllipsisSpan.INSTANCE);
+    }
+
+    /**
+     * Evaluates visible constraints dynamically for long URLs. If character width exceeds available
+     * viewport limits, a BoundsEllipsisSpan overrides trailing overflowing text.
+     */
+    private void applyBoundsEllipsis(Editable text, int measuredWidth) {
+        if (!shouldApplyBoundsEllipsis()) return;
+
+        int textLength = text.length();
+        if (textLength == 0 || getLayout() == null) return;
+
+        if (getTextWidth() <= measuredWidth) {
+            clearBoundsEllipsisSpans(text);
+            return;
+        }
+
+        CharSequence ellipsizedText =
+                TextUtils.ellipsize(
+                        assumeNonNull(mLastMeasuredText),
+                        getPaint(),
+                        measuredWidth,
+                        TextUtils.TruncateAt.END);
+        if (TextUtils.equals(mLastMeasuredText, ellipsizedText)) {
+            clearBoundsEllipsisSpans(text);
+            return;
+        }
+
+        int offset = Math.max(0, ellipsizedText.length() - 1);
+        if (text.getSpanStart(BoundsEllipsisSpan.INSTANCE) != offset
+                || text.getSpanEnd(BoundsEllipsisSpan.INSTANCE) != textLength) {
+            text.setSpan(
+                    BoundsEllipsisSpan.INSTANCE,
+                    offset,
+                    textLength,
+                    Editable.SPAN_INCLUSIVE_EXCLUSIVE);
+        }
+    }
+
     /** Scrolls the omnibox text to show the very beginning of the text entered. */
     @VisibleForTesting
-    /* package */ void scrollToBeginning() {
+    void scrollToBeginning() {
         // Clear the visible text hint as this path is not used for normal browser navigation.
         // If that changes in the future, update this to actually calculate the visible text hints.
         mVisibleTextPrefixHint = null;
 
         Editable text = getText();
+        int measuredWidth = getVisibleMeasuredViewportWidth();
         float scrollPos = 0f;
+        Layout layout = assumeNonNull(getLayout());
         if (TextUtils.isEmpty(text)) {
-            if (getLayoutDirection() == LAYOUT_DIRECTION_RTL
-                    && BidiFormatter.getInstance().isRtl(getHint())) {
+            if (getLayoutDirection() == LAYOUT_DIRECTION_RTL && getHint() != null) {
                 // Compared to below that uses getPrimaryHorizontal(1) due to 0 returning an
                 // invalid value, if the text is empty, getPrimaryHorizontal(0) returns the actual
                 // max scroll amount.
-                scrollPos = (int) getLayout().getPrimaryHorizontal(0) - getMeasuredWidth();
+                scrollPos = (int) layout.getPrimaryHorizontal(0) - measuredWidth;
             }
         } else if (BidiFormatter.getInstance().isRtl(text)) {
             // RTL.
-            float endPointX = getLayout().getPrimaryHorizontal(text.length());
-            int measuredWidth = getMeasuredWidth();
-            float width = getLayout().getPaint().measureText(text.toString());
+            float endPointX = layout.getPrimaryHorizontal(text.length());
+            float width = layout.getPaint().measureText(text.toString());
             scrollPos = Math.max(0, endPointX - measuredWidth + width);
         }
-        scrollTo((int) scrollPos, getScrollY());
+        scrollTo((int) scrollPos, 0);
     }
 
     /**
@@ -862,19 +1558,39 @@ public class UrlBar extends AutocompleteEditText {
      * @return A prefix of getText(), up to and including the last visible character.
      */
     @VisibleForTesting
-    CharSequence calculateVisibleHint() {
+    @Nullable CharSequence calculateVisibleHint() {
         try (TimingMetric t = TimingMetric.shortUptime("Omnibox.CalculateVisibleHint.Duration")) {
             Editable url = getText();
             int measuredWidth = getVisibleMeasuredViewportWidth();
             int urlTextLength = url.length();
 
-            Layout textLayout = getLayout();
+            Layout textLayout = assumeNonNull(getLayout());
 
-            int finalVisibleCharIndex =
-                    textLayout
-                            .getPaint()
-                            .getOffsetForAdvance(
-                                    url, 0, urlTextLength, 0, urlTextLength, false, measuredWidth);
+            boolean hasEllipsis = false;
+            EllipsisSpan[] spans = null;
+            if (shouldApplyBoundsEllipsis()) {
+                spans = url.getSpans(0, urlTextLength, EllipsisSpan.class);
+                hasEllipsis = spans != null && spans.length > 0;
+            }
+
+            int finalVisibleCharIndex;
+            if (hasEllipsis) {
+                assert spans != null && spans.length == 1
+                        : "Should never apply more than a single EllipsisSpan";
+                finalVisibleCharIndex = url.getSpanStart(spans[0]);
+            } else {
+                finalVisibleCharIndex =
+                        textLayout
+                                .getPaint()
+                                .getOffsetForAdvance(
+                                        url,
+                                        0,
+                                        urlTextLength,
+                                        0,
+                                        urlTextLength,
+                                        false,
+                                        measuredWidth);
+            }
 
             RecordHistogram.recordCount1000Histogram(
                     "Omnibox.NumberOfVisibleCharacters", finalVisibleCharIndex);
@@ -885,11 +1601,11 @@ public class UrlBar extends AutocompleteEditText {
             if (visibleUrlContainsRtl) {
                 // getOffsetForAdvance does not calculate the correct index if there is RTL
                 // text before finalVisibleCharIndex, so clear the visible text hint. If RTL
-                // or Bi-Di URLs become more prevalant, update this to correctly calculate
+                // or Bi-Di URLs become more prevalent, update this to correctly calculate
                 // the hint.
                 return null;
             } else {
-                if (BuildConfig.ENABLE_ASSERTS) {
+                if (BuildConfig.ENABLE_ASSERTS && !hasEllipsis) {
                     float horizontal =
                             textLayout.getPrimaryHorizontal(finalVisibleCharIndexExclusive);
                     float width = (float) measuredWidth;
@@ -897,8 +1613,13 @@ public class UrlBar extends AutocompleteEditText {
                     assert MathUtils.areFloatsEqual(horizontal, width) || horizontal > width
                             : "finalVisibleCharIndex is too small: "
                                     + String.valueOf(finalVisibleCharIndexExclusive)
-                                    + ". If discovered locally please update crbug.com/1465967 with"
-                                    + " the url.";
+                                    + " "
+                                    + String.valueOf(horizontal)
+                                    + " "
+                                    + String.valueOf(width)
+                                    + " "
+                                    + ". If discovered locally please update crbug.com/40067648"
+                                    + " with the url.";
                 }
 
                 // To avoid issues where a small portion of the character following
@@ -920,11 +1641,13 @@ public class UrlBar extends AutocompleteEditText {
         int measuredWidth = getVisibleMeasuredViewportWidth();
         int urlTextLength = url.length();
 
-        Layout textLayout = getLayout();
-        assert getLayout().getLineCount() == 1;
+        Layout textLayout = assumeNonNull(getLayout());
+
+        if (mFocused) return;
+
         final int originEndIndex = Math.min(mOriginEndIndex, urlTextLength);
         if (mOriginEndIndex > urlTextLength) {
-            // If discovered locally, please update crbug.com/859219 with the steps to reproduce.
+            // If discovered locally, please update crbug.com/41398885 with the steps to reproduce.
             assert false
                     : "Attempting to scroll past the end of the URL: "
                             + url
@@ -959,43 +1682,35 @@ public class UrlBar extends AutocompleteEditText {
                 // reliable.
                 mVisibleTextPrefixHint =
                         url.subSequence(0, Math.min(originEndIndex + 1, urlTextLength));
+            } else if (textLayout.getPrimaryHorizontal(urlTextLength) <= measuredWidth) {
+                // Only store the visibility hint if the text is wider than the viewport. Text
+                // narrower than the viewport is not a useful hint because a consumer would not
+                // understand if a subsequent character would be visible on screen or not.
+                //
+                // If issues arise where text that is very close to the visible viewport is
+                // causing issues with the reliability of visible hint, consider checking that
+                // the measured text is greater than the measured width plus a small additional
+                // padding.
+                mVisibleTextPrefixHint = null;
             } else {
-                if (textLayout.getPrimaryHorizontal(urlTextLength) <= measuredWidth) {
-                    // Only store the visibility hint if the text is wider than the viewport. Text
-                    // narrower than the viewport is not a useful hint because a consumer would not
-                    // understand if a subsequent character would be visible on screen or not.
-                    //
-                    // If issues arise where text that is very close to the visible viewport is
-                    // causing issues with the reliability of visible hint, consider checking that
-                    // the measured text is greater than the measured width plus a small additional
-                    // padding.
-                    mVisibleTextPrefixHint = null;
+                // TODO(b/357649034): revisit and simplify the logic, seek to obsolete
+                // mPreviousScrollOriginEndIndex if possible.
+                String previousTLD =
+                        mPreviousScrollText == null
+                                        || (mPreviousScrollText.length()
+                                                < mPreviousScrollOriginEndIndex)
+                                ? null
+                                : mPreviousScrollText.substring(0, mPreviousScrollOriginEndIndex);
+                if (!TextUtils.isEmpty(previousTLD) && TextUtils.indexOf(url, previousTLD) == 0) {
+                    mVisibleTextPrefixHint = calculateVisibleHint();
                 } else {
-                    if (ChromeFeatureList.sNoVisibleHintForDifferentTLD.isEnabled()) {
-                        // TODO(b/357649034): revisit and simplify the logic, seek to obsolete
-                        // mPreviousScrollOriginEndIndex if possible.
-                        String previousTLD =
-                                mPreviousScrollText == null
-                                                || (mPreviousScrollText.length()
-                                                        < mPreviousScrollOriginEndIndex)
-                                        ? null
-                                        : mPreviousScrollText.substring(
-                                                0, mPreviousScrollOriginEndIndex);
-                        if (!TextUtils.isEmpty(previousTLD)
-                                && TextUtils.indexOf(url, previousTLD) == 0) {
-                            mVisibleTextPrefixHint = calculateVisibleHint();
-                        } else {
-                            mVisibleTextPrefixHint = null;
-                        }
-                    } else {
-                        mVisibleTextPrefixHint = calculateVisibleHint();
-                    }
+                    mVisibleTextPrefixHint = null;
                 }
             }
         } else {
             // RTL
             // Clear the visible text hint due to the complexities of Bi-Di text handling. If
-            // RTL or Bi-Di URLs become more prevalant, update this to correctly calculate the
+            // RTL or Bi-Di URLs become more prevalent, update this to correctly calculate the
             // hint.
             mVisibleTextPrefixHint = null;
 
@@ -1029,27 +1744,26 @@ public class UrlBar extends AutocompleteEditText {
                 scrollPos = endPointX + measuredWidth;
             }
         }
-        scrollTo((int) scrollPos, getScrollY());
+        scrollTo((int) scrollPos, 0);
     }
 
     @Override
     public void layout(int left, int top, int right, int bottom) {
         super.layout(left, top, right, bottom);
-        // Do not scale the Omnibox font size if our height is set to WRAP_CONTENT.
-        // This ensures we don't trigger the recurring layout/adjust/layout/adjust cycle.
-        if (getLayoutParams().height != LayoutParams.WRAP_CONTENT) {
-            post(mEnforceMaxTextHeight);
-        }
-
         // Note: this must happen after the *entire* layout cycle completes.
         // Running this during onLayout guarantees that isLayoutRequested will remain true,
         // and the text layout will remain unresolved, suppressing resolution of display text
         // scroll position.
         if (mPendingScroll || mPreviousScrollViewWidth != getVisibleMeasuredViewportWidth()) {
-            scrollDisplayText(mCurrentScrollType);
+            boolean isLayoutRequestedBeforeScrollDisplayText = isLayoutRequested();
+            scrollDisplayText(mCurrentScrollType, /* originChanged= */ false);
             // Confirmation check: be sure we don't re-request layout as a result of something that
-            // happens in scrollDisplayText().
-            assert !isLayoutRequested();
+            // happens in scrollDisplayText(). However, isLayoutRequested could be true before
+            // scrollDisplayText() due to what happened within super.layout(), e.g. clear focus.
+            // Note: applyBoundsEllipsis() may request layout when adding/removing spans.
+            assert isLayoutRequestedBeforeScrollDisplayText
+                    || !isLayoutRequested()
+                    || shouldApplyBoundsEllipsis();
         }
     }
 
@@ -1057,26 +1771,62 @@ public class UrlBar extends AutocompleteEditText {
     public boolean bringPointIntoView(int offset) {
         // TextView internally attempts to keep the selection visible, but in the unfocused state
         // this class ensures that the TLD is visible.
-        if (!mFocused) return false;
-        assert !mPendingScroll;
+        if (!mFocused) {
+            boolean draggingSelection = getSelectionStart() != getSelectionEnd();
+            if (!(mPointerDragActive && draggingSelection)) {
+                return false;
+            }
+            // Suppress framework driven auto-scrolling if we're focused and currently selecting all
+            // text so that the beginning of the url remains visible.
+        } else if (!TextUtils.isEmpty(getText())
+                && getSelectionStart() == 0
+                && getSelectionEnd() == getText().length()) {
+            return false;
+        }
+        assert !mPendingScroll || hasFocus();
 
         return super.bringPointIntoView(offset);
     }
 
     @Override
-    public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+    public @Nullable InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+        // CAUTION: Avoid returning `null` from this method.
+        // IMF lifecycle is different from android focus. IMF keeps an InputConnection alive
+        // even after the View it is connected to loses focus.
+        // Returning `null` from here will force IMF to bind a no-op input connection
+        // (see https://crbug.com/512199013), which may result in users in select locales
+        // be unable to work with locale-appropriate keyboards.
+
         InputConnection connection = super.onCreateInputConnection(outAttrs);
         if (mUrlBarDelegate == null || !mUrlBarDelegate.allowKeyboardLearning()) {
             outAttrs.imeOptions |= EditorInfoCompat.IME_FLAG_NO_PERSONALIZED_LEARNING;
         }
-        // Note: we apply this text variation here (as opposed to Constructor), because we want the
-        // Editor to behave slightly differently than Keyboards:
-        // - we want Editor to permit word selection on long-press, and
-        // - we want Soft keyboards to stop auto-correcting user input.
-        // This happens with certain modern soft keyboards, such as SwiftKey, that corrects spelling
-        // of some urls (e.g. "flipkart.com" -> "flip cart. com" or "flipkart. com") despite
-        // TYPE_TEXT_FLAG_NO_SUGGESTIONS and lack of TYPE_TEXT_FLAG_AUTO_CORRECT.
-        outAttrs.inputType |= EditorInfo.TYPE_TEXT_VARIATION_URI;
+        if (mUseNaturalTextIme) {
+            // Configure IME for natural text composition (e.g. AI Mode): allow auto-correct,
+            // sentence capitalization, and dictionary suggestions (which also switches ',' in place
+            // of '/' on soft keyboards).
+            outAttrs.inputType &= ~EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            outAttrs.inputType |=
+                    EditorInfo.TYPE_TEXT_FLAG_AUTO_CORRECT
+                            | EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES;
+            Editable text = getText();
+            int selectionStart = getSelectionStart();
+            if (text != null && selectionStart >= 0) {
+                outAttrs.initialCapsMode =
+                        TextUtils.getCapsMode(text, selectionStart, outAttrs.inputType);
+            }
+        } else {
+            // Note: we apply this text variation here (as opposed to Constructor), because we want
+            // the Editor to behave slightly differently than Keyboards:
+            // - we want Editor to permit word selection on long-press, and
+            // - we want Soft keyboards to stop auto-correcting user input.
+            // This happens with certain modern soft keyboards, such as SwiftKey, that corrects
+            // spelling of some urls (e.g. "flipkart.com" -> "flip cart. com" or "flipkart. com")
+            // despite TYPE_TEXT_FLAG_NO_SUGGESTIONS and lack of TYPE_TEXT_FLAG_AUTO_CORRECT.
+            outAttrs.inputType |= EditorInfo.TYPE_TEXT_VARIATION_URI;
+        }
+        outAttrs.inputType &= ~EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE;
+        outAttrs.imeOptions &= ~EditorInfo.IME_FLAG_NO_ENTER_ACTION;
         return connection;
     }
 
@@ -1094,9 +1844,10 @@ public class UrlBar extends AutocompleteEditText {
     }
 
     private void limitDisplayableLength() {
-        // To limit displayable length we replace middle portion of the string with ellipsis.
-        // That affects only presentation of the text, and doesn't affect other aspects like
-        // copying to the clipboard, getting text with getText(), etc.
+        // To limit displayable length we replace the middle portion of the string with an ellipsis
+        // (or the end of the string when the toolbar variation is enabled). That affects only
+        // presentation of the text, and doesn't affect other aspects like copying to the clipboard,
+        // getting text with getText(), etc.
         final int maxLength =
                 SysUtils.isLowEndDevice() ? MAX_DISPLAYABLE_LENGTH_LOW_END : MAX_DISPLAYABLE_LENGTH;
 
@@ -1121,50 +1872,41 @@ public class UrlBar extends AutocompleteEditText {
         int spanLeft = text.nextSpanTransition(0, textLength, EllipsisSpan.class);
         if (spanLeft != textLength) return;
 
-        spanLeft = maxLength / 2;
-        text.setSpan(
-                EllipsisSpan.INSTANCE,
-                spanLeft,
-                textLength - spanLeft,
-                Editable.SPAN_INCLUSIVE_EXCLUSIVE);
-    }
-
-    @Override
-    public void setTranslationY(float translationY) {
-        // Certain locale (e.g. Burmese) use particularly tall glyphs, which, combined with
-        // font_scale set to 2.0, render outside the Omnibox. We scale these fonts down (see
-        // enforceMaxTextHeight() call below). Despite the computation, Android's ElegantTextHeight
-        // feature imposes an extra margins around the text, forcing the already tall text to
-        // receive additional wide space on top and bottom, shifting the content upwards.
-        // We suppress Y translation here, as the Omnibox is not a vertically scrollable view, and
-        // our font height computation logic appears to produce correct glyph sizes.
-    }
-
-    @Override
-    public void requestLayout() {
-        // TODO(crbug.com/40285597): it is speculated that a requestLayout invoked during an active
-        // layout pass is causing Omnibox/Chrome to become unresponsive.
-        // While Android seemingly supports that, emitting just a warning, we can't rule this out
-        // completely. It is currently unclear where the secondary requestLayout could come from.
-        if (isInLayout()) return;
-        super.requestLayout();
+        if (shouldApplyBoundsEllipsis() && !mFocused) {
+            // If the toolbar variation is active, append trailing ellipsis at the very end for
+            // unfocused
+            // sessions. Preserves middle-chunk masking for standard focused editing behavior.
+            text.setSpan(
+                    EllipsisSpan.INSTANCE,
+                    maxLength,
+                    textLength,
+                    Editable.SPAN_INCLUSIVE_EXCLUSIVE);
+        } else {
+            spanLeft = maxLength / 2;
+            text.setSpan(
+                    EllipsisSpan.INSTANCE,
+                    spanLeft,
+                    textLength - spanLeft,
+                    Editable.SPAN_INCLUSIVE_EXCLUSIVE);
+        }
     }
 
     @Override
     public Editable getText() {
         if (mRequestingAutofillStructure) {
-            // crbug.com/1109186: mTextForAutofillServices must not be null here, but Autofill
+            // crbug.com/40141623: mTextForAutofillServices must not be null here, but Autofill
             // requests can be triggered before it is initialized.
             return new SpannableStringBuilder(
                     mTextForAutofillServices != null ? mTextForAutofillServices : "");
         }
-        return super.getText();
+        Editable superText = super.getText();
+        return superText == null ? new SpannableStringBuilder("") : superText;
     }
 
     @Override
     public CharSequence getAccessibilityClassName() {
         // When UrlBar is used as a read-only TextView, force Talkback to pronounce it like
-        // TextView. Otherwise Talkback will say "Edit box, http://...". crbug.com/636988
+        // TextView. Otherwise Talkback will say "Edit box, http://...". crbug.com/40480292
         if (isEnabled()) {
             return super.getAccessibilityClassName();
         } else {
@@ -1180,7 +1922,9 @@ public class UrlBar extends AutocompleteEditText {
 
     @Override
     public void onAutocompleteTextStateChanged(boolean updateDisplay) {
-        mTextChangeListener.ifPresent(l -> l.onResult(getTextWithoutAutocomplete()));
+        if (mTextChangeListener != null) {
+            mTextChangeListener.onResult(getTextWithoutAutocomplete());
+        }
     }
 
     private boolean containsRtl(CharSequence text) {
@@ -1193,7 +1937,9 @@ public class UrlBar extends AutocompleteEditText {
 
     @VisibleForTesting
     void enforceMaxTextHeight() {
-        int viewHeight = getHeight() - getPaddingTop() - getPaddingBottom();
+        if (mUseSmallTextHeight) return;
+
+        int viewHeight = getResources().getDimensionPixelSize(R.dimen.location_bar_height);
         // Don't touch the text size if the view has not measured and shown yet, or if it's a
         // subject to custom layout constraints (e.g. CCT) that might result with font size being
         // too small.
@@ -1201,22 +1947,19 @@ public class UrlBar extends AutocompleteEditText {
 
         float effectiveFontHeightPx = getMaxHeightOfFont();
 
-        if (getPaint().isElegantTextHeight()) {
-            // http://go/ui-font-deprecation: when enabled, line height will be increased by up to
-            // 60%.
-            effectiveFontHeightPx *= getLineHeight() / getTextSize();
-        } else {
-            // Otherwise, scale the font down a little bit so it doesn't extend edge to edge.
-            // This ensures we present the user with properly rendered UI and that we respect their
-            // choice to use larger font (within the bounds permitted by url bar height).
-            effectiveFontHeightPx *= LINE_HEIGHT_FACTOR;
-        }
+        // http://go/ui-font-deprecation: when enabled, line height will be increased by up to
+        // 60%.
+        effectiveFontHeightPx *= getLineHeight() / getTextSize();
 
         if (effectiveFontHeightPx > viewHeight) {
             // we need to shrink the text to fit in the text field.
             var scaleRatio = viewHeight / effectiveFontHeightPx;
             setTextSize(TypedValue.COMPLEX_UNIT_PX, getTextSize() * scaleRatio);
         }
+    }
+
+    void setUseSmallTextHeight(boolean useSmallTextHeight) {
+        mUseSmallTextHeight = useSmallTextHeight;
     }
 
     @VisibleForTesting
@@ -1227,18 +1970,78 @@ public class UrlBar extends AutocompleteEditText {
     }
 
     /**
+     * Returns the measured width of the displayed text in pixels, caching the result across
+     * repeated measurement passes to avoid UI thread layout stalls.
+     *
+     * <p>At most {@link #MAX_URL_LENGTH_FOR_MEASUREMENT} characters are handed to the text shaper;
+     * longer text is measured by sampling that prefix and scaling the result up to the full length,
+     * clamped to {@link #MAX_REPORTED_TEXT_WIDTH_PX}. The approximation is safe because callers
+     * only use the value to decide whether the text overflows the available width, and then clamp
+     * it to that width.
+     */
+    /* package */ @Px
+    int getTextWidth() {
+        CharSequence textToMeasure = getText();
+        if (TextUtils.isEmpty(textToMeasure)) {
+            textToMeasure = getHint();
+            if (TextUtils.isEmpty(textToMeasure)) {
+                return 0;
+            }
+        }
+
+        int totalLength = textToMeasure.length();
+        int lengthToMeasure = Math.min(totalLength, MAX_URL_LENGTH_FOR_MEASUREMENT);
+        // Never hand the shaper half of a surrogate pair; it would render as a replacement glyph.
+        if (lengthToMeasure < totalLength
+                && Character.isHighSurrogate(textToMeasure.charAt(lengthToMeasure - 1))) {
+            lengthToMeasure--;
+        }
+        float textSize = getPaint().getTextSize();
+
+        // Checked before building the substring so that repeated measure passes allocate nothing.
+        if (mLastMeasuredTextWidth >= 0
+                && textSize == mLastMeasuredTextSize
+                && totalLength == mLastMeasuredTextLength
+                && mLastMeasuredText != null
+                && mLastMeasuredText.length() == lengthToMeasure
+                && TextUtils.regionMatches(
+                        textToMeasure, 0, mLastMeasuredText, 0, lengthToMeasure)) {
+            return mLastMeasuredTextWidth;
+        }
+
+        String measuredSubstr = textToMeasure.subSequence(0, lengthToMeasure).toString();
+        double sampledWidth = getPaint().measureText(measuredSubstr);
+        double extrapolatedWidth = sampledWidth * totalLength / lengthToMeasure;
+        int width = (int) Math.min(MAX_REPORTED_TEXT_WIDTH_PX, Math.ceil(extrapolatedWidth));
+        mLastMeasuredText = measuredSubstr;
+        mLastMeasuredTextSize = textSize;
+        mLastMeasuredTextLength = totalLength;
+        mLastMeasuredTextWidth = width;
+        return width;
+    }
+
+    /* package */ @Px
+    int getWidthWithoutCompoundPadding() {
+        return getWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight();
+    }
+
+    /**
      * Span that displays ellipsis instead of the text. Used to hide portion of very large string to
      * get decent performance from TextView.
      */
-    private static class EllipsisSpan extends ReplacementSpan {
-        private static final String ELLIPSIS = "...";
+    /* package */ static class EllipsisSpan extends ReplacementSpan {
+        static final String ELLIPSIS = "\u2026";
 
         public static final EllipsisSpan INSTANCE = new EllipsisSpan();
 
         @Override
         public int getSize(
-                Paint paint, CharSequence text, int start, int end, Paint.FontMetricsInt fm) {
-            return (int) paint.measureText(ELLIPSIS);
+                Paint paint,
+                CharSequence text,
+                int start,
+                int end,
+                Paint.@Nullable FontMetricsInt fm) {
+            return (int) Math.ceil(paint.measureText(ELLIPSIS));
         }
 
         @Override
@@ -1256,7 +2059,39 @@ public class UrlBar extends AutocompleteEditText {
         }
     }
 
+    /* package */ static class BoundsEllipsisSpan extends EllipsisSpan {
+        public static final BoundsEllipsisSpan INSTANCE = new BoundsEllipsisSpan();
+    }
+
+    /* package */ @Nullable Runnable getManageSearchEnginesCallback() {
+        return mManageSearchEnginesCallback;
+    }
+
+    @Override
+    public boolean showContextMenu(float x, float y) {
+        if (mContextMenuHelper != null) {
+            mContextMenuHelper.setTouchCoordinates(x, y);
+        }
+        return super.showContextMenu(x, y);
+    }
+
+    @Override
+    public boolean showContextMenu() {
+        if (mContextMenuHelper != null) {
+            mContextMenuHelper.clearTouchCoordinates();
+        }
+        return super.showContextMenu();
+    }
+
     /* package */ boolean hasPendingDisplayTextScrollForTesting() {
         return mPendingScroll;
+    }
+
+    /* package */ void setVisibleTextPrefixHintForTesting(CharSequence hintForTesting) {
+        mVisibleTextPrefixHint = hintForTesting;
+    }
+
+    @Nullable UrlBarContextMenuHelper getContextMenuHelperForTesting() {
+        return mContextMenuHelper;
     }
 }

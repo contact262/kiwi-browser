@@ -15,14 +15,16 @@
 #include "base/functional/callback_forward.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
-#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/task/cancelable_task_tracker.h"
 #include "base/time/clock.h"
 #include "base/time/time.h"
+#include "base/timer/elapsed_timer.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "components/critical_actions/core/browser/critical_action_types.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/history/core/browser/history_service_observer.h"
 #include "components/history/core/browser/url_row.h"
@@ -30,9 +32,15 @@
 #include "components/history/core/browser/web_history_service_observer.h"
 #include "components/sync/service/sync_service.h"
 #include "components/sync/service/sync_service_observer.h"
+#include "components/sync_device_info/device_info_tracker.h"
+#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "url/gurl.h"
 
 FORWARD_DECLARE_TEST(BrowsingHistoryHandlerTest, ObservingWebHistoryDeletions);
+
+namespace critical_actions {
+class CriticalActionProvider;
+}  // namespace critical_actions
 
 namespace history {
 
@@ -70,7 +78,9 @@ class BrowsingHistoryService : public HistoryServiceObserver,
                  const GURL& remote_icon_url_for_uma,
                  int visit_count,
                  int typed_count,
-                 std::optional<std::string> app_id);
+                 bool is_actor_visit,
+                 std::optional<std::string> app_id,
+                 history::VisitID visit_id);
     HistoryEntry();
     HistoryEntry(const HistoryEntry& other);
     virtual ~HistoryEntry();
@@ -93,9 +103,9 @@ class BrowsingHistoryService : public HistoryServiceObserver,
     // The sync ID of the client on which the most recent visit occurred.
     std::string client_id;
 
-    // Timestamps of all local or remote visits the same URL on the same day.
-    // TODO(skym): These should probably be converted to base::Time.
-    std::set<int64_t> all_timestamps;
+    // Timestamps of all local or remote visits to this or similar URLs on the
+    // same day. Similar URLs are ones with matching title and host.
+    absl::flat_hash_map<GURL, std::set<base::Time>> all_timestamps;
 
     // If true, this entry is a search result.
     bool is_search_result;
@@ -115,9 +125,22 @@ class BrowsingHistoryService : public HistoryServiceObserver,
     // Number of times this URL has been manually entered in the URL bar.
     int typed_count = 0;
 
+    // Whether the visit is actor-initiated.
+    bool is_actor_visit = false;
+
     // ID of the app this entry was generated for. Set to a non-null value
     // on Android only.
     std::optional<std::string> app_id;
+
+    // All visit IDs in the local database represented by this entry (including
+    // synced visits).
+    std::vector<history::VisitID> all_visit_ids;
+
+    // Critical actions performed during any of the visits represented by this
+    // entry, deduplicated and ordered by visit and timestamp (latest first).
+    // Populated only when `critical_actions::features::kCriticalActionHistory`
+    // is enabled.
+    std::vector<critical_actions::CriticalActionEntry> critical_actions;
   };
 
   // Contains information about a completed history query.
@@ -134,16 +157,28 @@ class BrowsingHistoryService : public HistoryServiceObserver,
     // Whether the last call to Web History timed out.
     bool sync_timed_out = false;
 
-    // Whether the last call to Web History returned successfully with a message
-    // body. During continuation queries we are not guaranteed to always make a
-    // call to WebHistory, and this value could reflect the state from previous
-    // queries.
-    bool has_synced_results = false;
+    // Whether critical actions were queried from the database for these
+    // results. Used by drivers (e.g. `BrowsingHistoryHandler`) to record
+    // query-latency metrics split by whether a critical action lookup ran.
+    bool queried_critical_actions = false;
   };
 
-  BrowsingHistoryService(BrowsingHistoryDriver* driver,
-                         HistoryService* local_history,
-                         syncer::SyncService* sync_service);
+  // Represents a physical device by grouping sync IDs of clients that share a
+  // name and is_local status.
+  struct ClientGroup {
+    std::string name;
+    bool is_local_device = false;
+    std::vector<std::string> client_ids;
+  };
+
+  // `critical_action_provider` may be null if critical actions are not needed.
+  BrowsingHistoryService(
+      BrowsingHistoryDriver* driver,
+      HistoryService* local_history,
+      WebHistoryService* web_history,
+      syncer::SyncService* sync_service,
+      syncer::DeviceInfoTracker* device_info_tracker,
+      critical_actions::CriticalActionProvider* critical_action_provider);
 
   BrowsingHistoryService(const BrowsingHistoryService&) = delete;
   BrowsingHistoryService& operator=(const BrowsingHistoryService&) = delete;
@@ -175,16 +210,20 @@ class BrowsingHistoryService : public HistoryServiceObserver,
   // the actual implementation.
   void RemoveVisits(const std::vector<HistoryEntry>& items);
 
-  // SyncServiceObserver implementation.
-  void OnStateChanged(syncer::SyncService* sync) override;
-  void OnSyncShutdown(syncer::SyncService* sync) override;
+  // Returns synced clients deduplicated by a combination of the name and
+  // is_local status.
+  virtual std::vector<ClientGroup> GetSyncedDevicesForFiltering() const;
 
  protected:
   // Constructor that allows specifying more dependencies for unit tests.
-  BrowsingHistoryService(BrowsingHistoryDriver* driver,
-                         HistoryService* local_history,
-                         syncer::SyncService* sync_service,
-                         std::unique_ptr<base::OneShotTimer> web_history_timer);
+  BrowsingHistoryService(
+      BrowsingHistoryDriver* driver,
+      HistoryService* local_history,
+      WebHistoryService* web_history,
+      syncer::SyncService* sync_service,
+      std::unique_ptr<base::OneShotTimer> web_history_timer,
+      syncer::DeviceInfoTracker* device_info_tracker,
+      critical_actions::CriticalActionProvider* critical_action_provider);
   // Should be used only for tests when mocking the service.
   BrowsingHistoryService();
 
@@ -195,6 +234,24 @@ class BrowsingHistoryService : public HistoryServiceObserver,
   // Used to hold and track query state between asynchronous calls.
   struct QueryHistoryState;
 
+  // Used for grouping/merging similar history entries.
+  // Depending on the algorithm, some fields might be unused and left empty.
+  struct GroupingKey {
+    GURL url;
+    std::string host;
+    std::u16string title;
+    std::optional<std::string> app_id;
+
+    auto operator<=>(const GroupingKey& other) const = default;
+  };
+
+  // Prepare the object for shutdown, clearing all pending requests, and
+  // resetting member variables pointing to other objects that may soon
+  // be destroyed.
+  void Shutdown();
+
+  static bool ShouldQueryRemote(const QueryHistoryState& state);
+
   // Moves results from `state` into `results`, merging both remote and local
   // results together and maintaining reverse chronological order. Any results
   // with the same URL will be merged together for each day. Often holds back
@@ -204,6 +261,24 @@ class BrowsingHistoryService : public HistoryServiceObserver,
   // made against.
   static void MergeDuplicateResults(QueryHistoryState* state,
                                     std::vector<HistoryEntry>* results);
+
+  // Merges both remote and local results together from `state` while
+  // maintaining reverse chronological order and returns the final results. Any
+  // results with the same host and title will be merged together for each day.
+  // Often holds back some results in `state` from one of the two sources to
+  // ensure that they're always returned to the driver in correct order. This
+  // function also updates the end times in `state` for both sources that the
+  // next query should be made against.
+  static std::vector<HistoryEntry> GroupSimilarVisits(QueryHistoryState* state);
+
+  // Holds back some results in `state` from one of the two sources to ensure
+  // that they're always returned to the driver in correct order. This function
+  // also updates the end times in `state` for both sources that the next query
+  // should be made against.
+  static void HoldbackAndPartitionResults(QueryHistoryState* state,
+                                          const base::Time oldest_local,
+                                          const base::Time oldest_remote,
+                                          std::vector<HistoryEntry>* results);
 
   // Core implementation of history querying.
   void QueryHistoryInternal(scoped_refptr<QueryHistoryState> state);
@@ -226,10 +301,31 @@ class BrowsingHistoryService : public HistoryServiceObserver,
       base::OnceCallback<void(base::Time)> callback,
       HistoryLastVisitResult result);
 
-  // Combines the query results from the local history database and the history
-  // server, and sends the combined results to the
-  // BrowsingHistoryDriver.
-  void ReturnResultsToDriver(scoped_refptr<QueryHistoryState> state);
+  // Merges/groups the query results from the local history database and the
+  // history server, fetches critical actions if applicable, and returns the
+  // assembled results to the `BrowsingHistoryDriver`.
+  void AssembleAndReturnResults(scoped_refptr<QueryHistoryState> state);
+
+  // Callback invoked when critical actions for `results` have been fetched.
+  void OnCriticalActionsComplete(
+      scoped_refptr<QueryHistoryState> state,
+      std::vector<HistoryEntry> results,
+      base::ElapsedTimer timer,
+      std::vector<critical_actions::CriticalActionEntry> raw_actions);
+
+  // Sends the assembled `results` (with any critical actions attached) to
+  // `driver_`.
+  void ReturnResultsToDriver(scoped_refptr<QueryHistoryState> state,
+                             const std::vector<HistoryEntry>& results,
+                             bool queried_critical_actions);
+
+  // Records the metrics for results.
+  static void RecordResultsMetrics(const std::vector<HistoryEntry>& results,
+                                   base::Time now);
+
+  // Records the number of duplicate visits removed from a history query.
+  static void RecordDuplicateVisitsCount(
+      const std::vector<HistoryEntry>& results);
 
   // Callback from `web_history_timer_` when a response from web history has
   // not been received in time.
@@ -240,7 +336,7 @@ class BrowsingHistoryService : public HistoryServiceObserver,
       scoped_refptr<QueryHistoryState> state,
       base::Time start_time,
       WebHistoryService::Request* request,
-      base::optional_ref<const base::Value::Dict> results_dict);
+      base::optional_ref<const WebHistoryService::QueryHistoryResult> results);
 
   // Callback telling us whether other forms of browsing history were found
   // on the history server.
@@ -253,9 +349,13 @@ class BrowsingHistoryService : public HistoryServiceObserver,
   // Callback from history server when visits were deleted.
   void RemoveWebHistoryComplete(bool success);
 
+  // SyncServiceObserver implementation.
+  void OnSyncShutdown(syncer::SyncService* sync) override;
+
   // HistoryServiceObserver implementation.
   void OnHistoryDeletions(HistoryService* history_service,
                           const DeletionInfo& deletion_info) override;
+  void HistoryServiceBeingDeleted(HistoryService* history_service) override;
 
   // WebHistoryServiceObserver implementation.
   void OnWebHistoryDeleted() override;
@@ -284,7 +384,7 @@ class BrowsingHistoryService : public HistoryServiceObserver,
   base::ScopedObservation<WebHistoryService, WebHistoryServiceObserver>
       web_history_service_observation_{this};
 
-  // SyncService observer listens to late initialization of history sync.
+  // SyncService observer listens to destruction of the SyncService.
   base::ScopedObservation<syncer::SyncService, syncer::SyncServiceObserver>
       sync_service_observation_{this};
 
@@ -294,16 +394,29 @@ class BrowsingHistoryService : public HistoryServiceObserver,
   // Whether there are other forms of browsing history on the history server.
   bool has_other_forms_of_browsing_history_ = false;
 
-  raw_ptr<BrowsingHistoryDriver> driver_;
+  raw_ptr<BrowsingHistoryDriver, DanglingUntriaged> driver_;
 
   raw_ptr<HistoryService> local_history_;
 
+  raw_ptr<WebHistoryService> web_history_;
+
   raw_ptr<syncer::SyncService> sync_service_;
+
+  raw_ptr<syncer::DeviceInfoTracker> device_info_tracker_ = nullptr;
+
+  base::WeakPtr<critical_actions::CriticalActionProvider>
+      critical_action_provider_;
 
   // The clock used to vend times.
   std::unique_ptr<base::Clock> clock_;
 
   base::WeakPtrFactory<BrowsingHistoryService> weak_factory_{this};
+
+  // Separate factory for in-flight critical action queries so starting a new
+  // history query cancels stale critical action callbacks without cancelling
+  // unrelated callbacks (e.g. RemoveVisits or GetAllAppIds).
+  base::WeakPtrFactory<BrowsingHistoryService> critical_actions_weak_factory_{
+      this};
 };
 
 }  // namespace history

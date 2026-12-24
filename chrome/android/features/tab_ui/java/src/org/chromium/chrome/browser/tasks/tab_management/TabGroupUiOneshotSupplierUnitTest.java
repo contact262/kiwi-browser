@@ -14,6 +14,7 @@ import static org.mockito.Mockito.when;
 
 import android.app.Activity;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 
 import org.junit.After;
 import org.junit.Before;
@@ -25,69 +26,76 @@ import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
-import org.robolectric.shadows.ShadowLooper;
+import org.robolectric.Robolectric;
 
-import org.chromium.base.Callback;
-import org.chromium.base.supplier.ObservableSupplierImpl;
+import org.chromium.base.supplier.MonotonicObservableSupplier;
+import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.OneshotSupplier;
 import org.chromium.base.supplier.OneshotSupplierImpl;
+import org.chromium.base.supplier.SettableNonNullObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.RobolectricUtil;
 import org.chromium.chrome.browser.ActivityTabProvider;
+import org.chromium.chrome.browser.bookmarks.TabBookmarker;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider;
 import org.chromium.chrome.browser.data_sharing.DataSharingTabManager;
 import org.chromium.chrome.browser.layouts.LayoutStateProvider;
+import org.chromium.chrome.browser.share.ShareDelegate;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabObserver;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
+import org.chromium.chrome.browser.tab_ui.undo_tab_close_snackbar.UndoBarThrottle;
 import org.chromium.chrome.browser.tabmodel.TabCreatorManager;
-import org.chromium.chrome.browser.tabmodel.TabGroupModelFilter;
-import org.chromium.chrome.browser.tabmodel.TabGroupModelFilterProvider;
+import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.theme.ThemeColorProvider;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
-import org.chromium.components.browser_ui.widget.scrim.ScrimCoordinator;
+import org.chromium.components.browser_ui.widget.scrim.ScrimManager;
 import org.chromium.ui.modaldialog.ModalDialogManager;
+
+import java.util.function.Supplier;
 
 /** Unit tests for {@link TabGroupUiOneshotSupplier}. */
 @RunWith(BaseRobolectricTestRunner.class)
 public class TabGroupUiOneshotSupplierUnitTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
-    @Mock private ActivityTabProvider mActivityTabProvider;
     @Mock private TabModelSelector mTabModelSelector;
-    @Mock private Activity mActivity;
-    @Mock private ViewGroup mViewGroup;
     @Mock private BrowserControlsStateProvider mBrowserControlsStateProvider;
-    @Mock private ScrimCoordinator mScrimCoordinator;
+    @Mock private ScrimManager mScrimManager;
     @Mock private BottomSheetController mBottomSheetController;
     @Mock private DataSharingTabManager mDataSharingTabManager;
     @Mock private TabContentManager mTabContentManager;
     @Mock private TabCreatorManager mTabCreatorManager;
     @Mock private ModalDialogManager mModalDialogManager;
+    @Mock private UndoBarThrottle mUndoBarThrottle;
 
     @Mock private Tab mTab;
-    @Mock private TabGroupModelFilterProvider mTabGroupModelFilterProvider;
-    @Mock private TabGroupModelFilter mTabGroupModelFilter;
-    @Mock private TabManagementDelegate mTabManagementDelegate;
+    @Mock private TabModel mTabModel;
+    @Mock private TabGroupUiFactory.Factory mTabGroupUiFactory;
     @Mock private TabGroupUi mTabGroupUi;
     @Mock private ThemeColorProvider mThemeColorProvider;
+    @Mock private Supplier<ShareDelegate> mShareDelegateSupplier;
 
     @Captor private ArgumentCaptor<TabObserver> mTabObserverCaptor;
-    @Captor private ArgumentCaptor<Callback<Tab>> mActivityTabObserverCaptor;
 
-    private ObservableSupplierImpl<Boolean> mOmniboxFocusStateSupplier =
-            new ObservableSupplierImpl<>();
-    private OneshotSupplier<LayoutStateProvider> mLayoutStateProviderSupplier =
+    private final ActivityTabProvider mActivityTabProvider = new ActivityTabProvider();
+    private final MonotonicObservableSupplier<TabBookmarker> mTabBookmarkerSupplier =
+            ObservableSuppliers.alwaysNull();
+    private final SettableNonNullObservableSupplier<Boolean> mOmniboxFocusStateSupplier =
+            ObservableSuppliers.createNonNull(false);
+    private final OneshotSupplier<LayoutStateProvider> mLayoutStateProviderSupplier =
             new OneshotSupplierImpl<>();
 
+    private Activity mActivity;
+    private ViewGroup mViewGroup;
     private TabGroupUiOneshotSupplier mTabGroupUiOneshotSupplier;
 
     @Before
     public void setUp() {
-        when(mTabModelSelector.getTabGroupModelFilterProvider())
-                .thenReturn(mTabGroupModelFilterProvider);
-        when(mTabGroupModelFilterProvider.getTabGroupModelFilter(anyBoolean()))
-                .thenReturn(mTabGroupModelFilter);
+        mActivity = Robolectric.buildActivity(Activity.class).setup().get();
+        mViewGroup = new FrameLayout(mActivity);
+        when(mTabModelSelector.getModel(anyBoolean())).thenReturn(mTabModel);
         when(mTab.isIncognito()).thenReturn(false);
         mTabGroupUiOneshotSupplier =
                 new TabGroupUiOneshotSupplier(
@@ -96,7 +104,7 @@ public class TabGroupUiOneshotSupplierUnitTest {
                         mActivity,
                         mViewGroup,
                         mBrowserControlsStateProvider,
-                        mScrimCoordinator,
+                        mScrimManager,
                         mOmniboxFocusStateSupplier,
                         mBottomSheetController,
                         mDataSharingTabManager,
@@ -104,43 +112,43 @@ public class TabGroupUiOneshotSupplierUnitTest {
                         mTabCreatorManager,
                         mLayoutStateProviderSupplier,
                         mModalDialogManager,
-                        mThemeColorProvider);
-        when(mTabManagementDelegate.createTabGroupUi(
+                        mThemeColorProvider,
+                        mUndoBarThrottle,
+                        mTabBookmarkerSupplier,
+                        mShareDelegateSupplier);
+        when(mTabGroupUiFactory.createTabGroupUi(
                         any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
-                        any(), any()))
+                        any(), any(), any(), any(), any()))
                 .thenReturn(mTabGroupUi);
-        TabManagementDelegateProvider.setTabManagementDelegateForTesting(mTabManagementDelegate);
-
-        verify(mActivityTabProvider).addObserver(mActivityTabObserverCaptor.capture());
+        TabGroupUiFactory.setFactoryForTesting(mTabGroupUiFactory);
     }
 
     @After
     public void tearDown() {
         mTabGroupUiOneshotSupplier.destroy();
         verify(mTab).removeObserver(any());
-        verify(mActivityTabProvider).removeObserver(any());
     }
 
     @Test
     public void testNotInGroupWhenFocusedThenInGroup() {
-        when(mTabGroupModelFilter.isTabInTabGroup(mTab)).thenReturn(false);
+        when(mTabModel.isTabInTabGroup(mTab)).thenReturn(false);
 
-        mActivityTabObserverCaptor.getValue().onResult(mTab);
+        mActivityTabProvider.setForTesting(mTab);
         verify(mTab).addObserver(mTabObserverCaptor.capture());
-        verifyNoInteractions(mTabManagementDelegate);
+        verifyNoInteractions(mTabGroupUiFactory);
         assertNull(mTabGroupUiOneshotSupplier.get());
 
-        when(mTabGroupModelFilter.isTabInTabGroup(mTab)).thenReturn(true);
+        when(mTabModel.isTabInTabGroup(mTab)).thenReturn(true);
         mTabObserverCaptor.getValue().onTabGroupIdChanged(mTab, null);
 
-        ShadowLooper.runUiThreadTasks();
+        RobolectricUtil.runAllBackgroundAndUi();
 
-        verify(mTabManagementDelegate)
+        verify(mTabGroupUiFactory)
                 .createTabGroupUi(
                         mActivity,
                         mViewGroup,
                         mBrowserControlsStateProvider,
-                        mScrimCoordinator,
+                        mScrimManager,
                         mOmniboxFocusStateSupplier,
                         mBottomSheetController,
                         mDataSharingTabManager,
@@ -149,27 +157,30 @@ public class TabGroupUiOneshotSupplierUnitTest {
                         mTabCreatorManager,
                         mLayoutStateProviderSupplier,
                         mModalDialogManager,
-                        mThemeColorProvider);
+                        mThemeColorProvider,
+                        mUndoBarThrottle,
+                        mTabBookmarkerSupplier,
+                        mShareDelegateSupplier);
         assertNotNull(mTabGroupUiOneshotSupplier.get());
     }
 
     @Test
     public void testInGroupWhenFocused() {
-        when(mTabGroupModelFilter.isTabInTabGroup(mTab)).thenReturn(true);
+        when(mTabModel.isTabInTabGroup(mTab)).thenReturn(true);
 
-        mActivityTabObserverCaptor.getValue().onResult(mTab);
+        mActivityTabProvider.setForTesting(mTab);
         verify(mTab).addObserver(mTabObserverCaptor.capture());
-        verifyNoInteractions(mTabManagementDelegate);
+        verifyNoInteractions(mTabGroupUiFactory);
         assertNull(mTabGroupUiOneshotSupplier.get());
 
-        ShadowLooper.runUiThreadTasks();
+        RobolectricUtil.runAllBackgroundAndUi();
 
-        verify(mTabManagementDelegate)
+        verify(mTabGroupUiFactory)
                 .createTabGroupUi(
                         mActivity,
                         mViewGroup,
                         mBrowserControlsStateProvider,
-                        mScrimCoordinator,
+                        mScrimManager,
                         mOmniboxFocusStateSupplier,
                         mBottomSheetController,
                         mDataSharingTabManager,
@@ -178,7 +189,10 @@ public class TabGroupUiOneshotSupplierUnitTest {
                         mTabCreatorManager,
                         mLayoutStateProviderSupplier,
                         mModalDialogManager,
-                        mThemeColorProvider);
+                        mThemeColorProvider,
+                        mUndoBarThrottle,
+                        mTabBookmarkerSupplier,
+                        mShareDelegateSupplier);
         assertNotNull(mTabGroupUiOneshotSupplier.get());
     }
 }

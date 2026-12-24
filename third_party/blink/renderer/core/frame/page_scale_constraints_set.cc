@@ -64,7 +64,7 @@ const PageScaleConstraints& PageScaleConstraintsSet::DefaultConstraints()
 
 void PageScaleConstraintsSet::UpdatePageDefinedConstraints(
     const ViewportDescription& description,
-    const Length& legacy_fallback_width) {
+    const ViewportLength& legacy_fallback_width) {
   page_defined_constraints_ =
       description.Resolve(gfx::SizeF(icb_size_), legacy_fallback_width);
 
@@ -82,6 +82,12 @@ void PageScaleConstraintsSet::SetUserAgentConstraints(
   constraints_dirty_ = true;
 }
 
+void PageScaleConstraintsSet::SetAutoResizeConstraints(
+    const PageScaleConstraints& auto_resize_constraints) {
+  auto_resize_constraints_ = auto_resize_constraints;
+  constraints_dirty_ = true;
+}
+
 void PageScaleConstraintsSet::SetFullscreenConstraints(
     const PageScaleConstraints& fullscreen_constraints) {
   fullscreen_constraints_ = fullscreen_constraints;
@@ -92,6 +98,7 @@ PageScaleConstraints PageScaleConstraintsSet::ComputeConstraintsStack() const {
   PageScaleConstraints constraints = DefaultConstraints();
   constraints.OverrideWith(page_defined_constraints_);
   constraints.OverrideWith(user_agent_constraints_);
+  constraints.OverrideWith(auto_resize_constraints_);
   constraints.OverrideWith(fullscreen_constraints_);
   return constraints;
 }

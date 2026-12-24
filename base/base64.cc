@@ -7,11 +7,18 @@
 #include <stddef.h>
 
 #include <string_view>
+#include <utility>
 
+#include "base/base64_rust_shim.rs.h"
 #include "base/check.h"
+#include "base/containers/span.h"
+#include "base/containers/span_rust.h"
+#include "base/features.h"
 #include "base/numerics/checked_math.h"
 #include "base/strings/string_util.h"
+#include "base/strings/string_view_util.h"
 #include "third_party/modp_b64/modp_b64.h"
+#include "third_party/rust/cxx/v1/cxx.h"
 
 namespace base {
 
@@ -26,6 +33,47 @@ ModpDecodePolicy GetModpPolicy(Base64DecodePolicy policy) {
   }
 }
 
+void Base64EncodeAppendModpB64(span<const uint8_t> input, std::string* output) {
+  // Ensure `modp_b64_encode_data_len` will not overflow.
+  CHECK_LE(input.size(), MODP_B64_MAX_INPUT_LEN);
+
+  size_t encode_data_len = modp_b64_encode_data_len(input.size());
+
+  const size_t after_size =
+      CheckAdd(encode_data_len, output->size()).ValueOrDie();
+  output->resize(after_size);
+
+  span<const char> read = as_chars(input);
+  span<char> write = span(*output).last(encode_data_len);
+
+  const size_t written_size = modp_b64_encode_data(
+      write.data(),  // This must point to `encode_data_len` many chars.
+      read.data(), read.size());
+  // If this failed, it would indicate modp_b64_encode_data() wrote OOB or left
+  // bytes uninitialized. It's possible for this to be elided by the compiler,
+  // since writing OOB is UB.
+  CHECK_EQ(written_size, write.size());
+}
+
+void Base64EncodeAppendBase64Simd(span<const uint8_t> input,
+                                  std::string* output) {
+  // Ensure `modp_b64_encode_data_len` will not overflow.
+  // For now, use this with Rust base64 as well for consistency.
+  CHECK_LE(input.size(), MODP_B64_MAX_INPUT_LEN);
+
+  size_t encode_data_len = internal::base64_simd_encoded_length(input.size());
+
+  const size_t after_size =
+      CheckAdd(encode_data_len, output->size()).ValueOrDie();
+  output->resize(after_size);
+
+  span<uint8_t> write = as_writable_bytes(span(*output).last(encode_data_len));
+
+  const size_t written_size = internal::base64_simd_encode(
+      SpanToRustSlice(input), rust::Slice<uint8_t>(write.data(), write.size()));
+  CHECK_EQ(written_size, write.size());
+}
+
 }  // namespace
 
 std::string Base64Encode(span<const uint8_t> input) {
@@ -35,28 +83,32 @@ std::string Base64Encode(span<const uint8_t> input) {
 }
 
 void Base64EncodeAppend(span<const uint8_t> input, std::string* output) {
-  // Ensure `modp_b64_encode_data_len` will not overflow.
-  CHECK_LE(input.size(), MODP_B64_MAX_INPUT_LEN);
-  size_t encode_data_len = modp_b64_encode_data_len(input.size());
+  if (FeatureList::IsEnabled(features::kBase64SimdBase64Encode)) {
+    Base64EncodeAppendBase64Simd(input, output);
+    return;
+  }
 
-  const size_t after_size =
-      base::CheckAdd(encode_data_len, output->size()).ValueOrDie();
-  output->resize(after_size);
+  Base64EncodeAppendModpB64(input, output);
+}
 
-  span<const char> read = base::as_chars(input);
-  span<char> write = base::span(*output).last(encode_data_len);
+void Base64EncodeAppendModpB64ForTesting(span<const uint8_t> input,
+                                         std::string* output) {
+  Base64EncodeAppendModpB64(input, output);
+}
 
-  const size_t written_size = modp_b64_encode_data(
-      write.data(),  // This must point to `encode_data_len` many chars.
-      read.data(), read.size());
-  // If this failed it would indicate we wrote OOB or left bytes uninitialized.
-  // It's possible for this to be elided by the compiler, since writing OOB is
-  // UB.
-  CHECK_EQ(written_size, write.size());
+void Base64EncodeAppendBase64SimdForTesting(span<const uint8_t> input,
+                                            std::string* output) {
+  Base64EncodeAppendBase64Simd(input, output);
 }
 
 std::string Base64Encode(std::string_view input) {
-  return Base64Encode(base::as_byte_span(input));
+  return Base64Encode(as_byte_span(input));
+}
+
+BASE_EXPORT std::string Base64EncodeEarlyStartup(span<const uint8_t> input) {
+  std::string output;
+  Base64EncodeAppendModpB64(input, &output);
+  return output;
 }
 
 bool Base64Decode(std::string_view input,
@@ -81,7 +133,8 @@ bool Base64Decode(std::string_view input,
     // in-place, but it violates the API contract that `output` is only modified
     // on success.
     std::string input_without_whitespace;
-    RemoveChars(input, kInfraAsciiWhitespace, &input_without_whitespace);
+    RemoveChars(input, base::as_string_view(kInfraAsciiWhitespace),
+                &input_without_whitespace);
     // This means that the required size to decode is at most what was needed
     // above, which means `decode_buf` will fit the decoded bytes at its current
     // size and we don't need to call `modp_b64_decode_len()` again.

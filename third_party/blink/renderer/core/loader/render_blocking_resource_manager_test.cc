@@ -4,11 +4,13 @@
 
 #include "third_party/blink/renderer/core/loader/render_blocking_resource_manager.h"
 
-#include "base/test/scoped_feature_list.h"
-#include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/web/web_script_source.h"
+#include "third_party/blink/renderer/core/css/css_computed_style_declaration.h"
 #include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
 #include "third_party/blink/renderer/core/html/html_head_element.h"
+#include "third_party/blink/renderer/core/html/html_iframe_element.h"
 #include "third_party/blink/renderer/core/layout/layout_object.h"
 #include "third_party/blink/renderer/core/layout/layout_shift_tracker.h"
 #include "third_party/blink/renderer/core/style/computed_style.h"
@@ -20,6 +22,11 @@ namespace blink {
 
 class RenderBlockingResourceManagerTest : public SimTest {
  public:
+  explicit RenderBlockingResourceManagerTest(
+      std::optional<base::test::TaskEnvironment::TimeSource> time_source =
+          std::nullopt)
+      : SimTest(time_source) {}
+
   static Vector<char> ReadAhemWoff2() {
     return *test::ReadFromFile(test::CoreTestDataPath("Ahem.woff2"));
   }
@@ -43,12 +50,10 @@ class RenderBlockingResourceManagerTest : public SimTest {
     return GetRenderBlockingResourceManager().FontPreloadTimerIsActiveForTest();
   }
 
-  Element* GetTarget() {
-    return GetDocument().getElementById(AtomicString("target"));
-  }
+  Element* GetTarget() { return GetElementById("target"); }
 
   const Font& GetTargetFont() {
-    return GetTarget()->GetLayoutObject()->Style()->GetFont();
+    return *GetTarget()->GetLayoutObject()->Style().GetFont();
   }
 };
 
@@ -632,19 +637,93 @@ TEST_F(RenderBlockingResourceManagerTest, ParserBlockingScriptBeforeFont) {
   font_resource.Complete();
 }
 
-class RenderBlockingFontTest : public RenderBlockingResourceManagerTest {
- public:
-  void SetUp() override {
-    // Use a longer timeout to prevent flakiness when test is running slow.
-    std::map<std::string, std::string> parameters;
-    parameters["max-fcp-delay"] = "500";
-    scoped_feature_list_.InitAndEnableFeatureWithParameters(
-        features::kRenderBlockingFonts, parameters);
-    SimTest::SetUp();
+TEST_F(RenderBlockingResourceManagerTest, PausedPageBlocksFontLoading) {
+  SimRequest main_resource("https://example.com", "text/html");
+  SimSubresourceRequest font_resource("https://example.com/font.woff2",
+                                      "font/woff2");
+  LoadURL("https://example.com");
+  main_resource.Complete(R"HTML(
+    <!doctype html>
+    <style>
+      @font-face {
+        font-family: custom-font;
+        src: url(https://example.com/font.woff2) format("woff2");
+      }
+      #target {
+        font-size: 10px;
+        position:relative;
+      }
+      @media print {
+        #target {
+            font: 25px/1 custom-font, monospace;
+        }
+      }
+    </style>
+    <span id=target style="">0123456789</span>
+  )HTML");
+
+  auto expected_web_font_width = 250;
+
+  Compositor().BeginFrame();
+  auto original_width = GetTarget()->OffsetWidth();
+  EXPECT_GT(expected_web_font_width, original_width);
+  EXPECT_FALSE(GetTargetFont().ShouldSkipDrawing());
+
+  {
+    // The "custom-font" has not loaded yet.
+    // Print and apply "font: 25px/1 custom-font, monospace" to #target.
+    GetDocument().GetFrame()->StartPrinting(
+        WebPrintParams(gfx::SizeF(300, 400)));
+
+    Compositor().BeginFrame();
+    auto fallback_font_width = GetTarget()->OffsetWidth();
+    // The font size is changed from 10px to 25px.
+    EXPECT_GT(fallback_font_width, original_width);
+    // The web font has not applied yet.
+    EXPECT_GT(expected_web_font_width, fallback_font_width);
+    // The font won't load until the page is resumed, it should render with the
+    // fallback font to avoid invisible text.
+    EXPECT_FALSE(GetTargetFont().ShouldSkipDrawing());
+    GetDocument().GetFrame()->EndPrinting();
   }
 
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
+  Compositor().BeginFrame();
+  // The font size is changed back to 10px.
+  EXPECT_EQ(original_width, GetTarget()->OffsetWidth());
+  EXPECT_FALSE(GetTargetFont().ShouldSkipDrawing());
+
+  // Simulate the font resource being fully loaded after the page resumes.
+  font_resource.Complete(ReadAhemWoff2());
+  Compositor().BeginFrame();
+  EXPECT_EQ(original_width, GetTarget()->OffsetWidth());
+  EXPECT_FALSE(GetTargetFont().ShouldSkipDrawing());
+
+  {
+    // The "custom-font" has loaded now.
+    // Print and apply again "font: 25px/1 custom-font, monospace" to #target.
+    GetDocument().GetFrame()->StartPrinting(
+        WebPrintParams(gfx::SizeF(300, 400)));
+
+    Compositor().BeginFrame();
+    // Now that the web font has loaded, it should be used.
+    EXPECT_EQ(expected_web_font_width, GetTarget()->OffsetWidth());
+    EXPECT_FALSE(GetTargetFont().ShouldSkipDrawing());
+    GetDocument().GetFrame()->EndPrinting();
+  }
+}
+
+namespace {
+
+constexpr base::TimeDelta kMaxBlockingTime = base::Milliseconds(1500);
+constexpr base::TimeDelta kMaxFCPDelay = base::Milliseconds(100);
+
+}  // namespace
+
+class RenderBlockingFontTest : public RenderBlockingResourceManagerTest {
+ public:
+  RenderBlockingFontTest()
+      : RenderBlockingResourceManagerTest(
+            base::test::TaskEnvironment::TimeSource::MOCK_TIME) {}
 };
 
 TEST_F(RenderBlockingFontTest, FastFontPreloadWithoutOtherBlockingResources) {
@@ -688,8 +767,7 @@ TEST_F(RenderBlockingFontTest, SlowFontPreloadWithoutOtherBlockingResources) {
 
   // Wait until we've delayed FCP for the max allowed amount of time, and the
   // relevant timeout fires.
-  test::RunDelayedTasks(
-      base::Milliseconds(features::kMaxFCPDelayMsForRenderBlockingFonts.Get()));
+  test::RunDelayedTasks(kMaxFCPDelay);
 
   // Rendering is unblocked as max FCP delay is reached.
   EXPECT_FALSE(Compositor().DeferMainFrameUpdate());
@@ -715,8 +793,7 @@ TEST_F(RenderBlockingFontTest,
 
   // Wait until we've blocked rendering for the max allowed amount of time since
   // navigation, and the relevant timeout fires.
-  test::RunDelayedTasks(base::Milliseconds(
-      features::kMaxBlockingTimeMsForRenderBlockingFonts.Get()));
+  test::RunDelayedTasks(kMaxBlockingTime);
 
   // The font preload is no longer render-blocking, but Rendering is still
   // blocked because the document has no body.
@@ -778,8 +855,7 @@ TEST_F(RenderBlockingFontTest, FontPreloadExceedingMaxBlockingTime) {
 
   // Wait until we've blocked rendering for the max allowed amount of time since
   // navigation, and the relevant timeout fires.
-  test::RunDelayedTasks(base::Milliseconds(
-      features::kMaxBlockingTimeMsForRenderBlockingFonts.Get()));
+  test::RunDelayedTasks(kMaxBlockingTime);
 
   // The font preload is no longer render-blocking, but we still have a
   // render-blocking style sheet.
@@ -822,8 +898,7 @@ TEST_F(RenderBlockingFontTest, FontPreloadExceedingMaxFCPDelay) {
       GetRenderBlockingResourceManager().HasNonFontRenderBlockingResources());
   EXPECT_TRUE(Compositor().DeferMainFrameUpdate());
 
-  test::RunDelayedTasks(
-      base::Milliseconds(features::kMaxFCPDelayMsForRenderBlockingFonts.Get()));
+  test::RunDelayedTasks(kMaxFCPDelay);
 
   // After delaying FCP for the max allowed time, the font is no longer
   // render-blocking.
@@ -853,14 +928,228 @@ TEST_F(RenderBlockingFontTest, FontPreloadExceedingBothLimits) {
 
   EXPECT_TRUE(Compositor().DeferMainFrameUpdate());
 
-  test::RunDelayedTasks(
-      base::Milliseconds(features::kMaxFCPDelayMsForRenderBlockingFonts.Get()));
-  test::RunDelayedTasks(base::Milliseconds(
-      features::kMaxBlockingTimeMsForRenderBlockingFonts.Get()));
+  test::RunDelayedTasks(kMaxFCPDelay);
+  test::RunDelayedTasks(kMaxBlockingTime);
 
   EXPECT_FALSE(Compositor().DeferMainFrameUpdate());
 
   font_resource.Complete(ReadAhemWoff2());
+}
+
+TEST_F(RenderBlockingResourceManagerTest,
+       FontReadyPromiseResolvesWhileRenderThrottled) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  SimRequest iframe_resource("https://cross-origin.com/", "text/html");
+  SimSubresourceRequest font_resource("https://cross-origin.com/font.woff2",
+                                      "font/woff2");
+
+  LoadURL("https://example.com/");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <iframe sandbox="allow-scripts" src="https://cross-origin.com/"></iframe>
+    <div style='height: 200vh'></div>
+  )HTML");
+
+  iframe_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <style>
+      @font-face {
+        font-family: custom-font;
+        src: url(font.woff2) format("woff2");
+      }
+      div {
+        font-family: custom-font;
+      }
+    </style>
+    <div>text</div>
+    <script>
+      var promise_resolved = false;
+      document.fonts.ready.then(() => {
+        promise_resolved = true;
+      });
+    </script>
+  )HTML");
+
+  Compositor().BeginFrame();
+
+  auto* iframe_element = To<HTMLIFrameElement>(
+      GetDocument().QuerySelector(AtomicString("iframe")));
+  LocalFrame* iframe_frame = To<LocalFrame>(iframe_element->ContentFrame());
+  LocalFrameView* iframe_view = iframe_frame->View();
+
+  // Scroll the iframe out of view; iframe rendering should become throttled.
+  GetDocument().domWindow()->scrollByForTesting(
+      0, GetDocument().View()->Size().height());
+  GetDocument().View()->ScheduleAnimation();
+  Compositor().BeginFrame();
+  ASSERT_TRUE(iframe_view->CanThrottleRendering());
+
+  // Complete load of the font resource; this will schedule
+  // FireDoneEventIfPossible via PostTask.
+  font_resource.Complete(ReadAhemWoff2());
+
+  // Dirty layout; this is equivalent to JS:
+  //   div.style.height = "2rem"; getComputedStyle(div).color;
+  Element* iframe_div =
+      iframe_frame->GetDocument()->QuerySelector(AtomicString("div"));
+  iframe_div->SetInlineStyleProperty(CSSPropertyID::kHeight, "2rem");
+  MakeGarbageCollected<CSSComputedStyleDeclaration>(iframe_div)
+      ->GetPropertyCSSValue(CSSPropertyID::kColor);
+
+  // Iframe is throttled, layout should remain dirty after BeginFrame().
+  Compositor().BeginFrame();
+  ASSERT_TRUE(iframe_view->NeedsLayout());
+
+  // Even with dirty layout, we should still resolve `document.fonts.ready`.
+  test::RunPendingTasks();
+  v8::HandleScope scope(iframe_frame->DomWindow()->GetIsolate());
+  EXPECT_TRUE(WebLocalFrameImpl::FromFrame(iframe_frame)
+                  ->ExecuteScriptAndReturnValue(
+                      WebScriptSource(WebString::FromAscii("promise_resolved")))
+                  ->IsTrue());
+}
+
+TEST_F(RenderBlockingResourceManagerTest,
+       RenderBlockingAttributeTargetingIframeUseCounter) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <head>
+      <link rel="expect" href="#target-iframe" blocking="render">
+    </head>
+    <body>
+      <iframe id="target-iframe"></iframe>
+    </body>
+  )HTML");
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kRenderBlockingAttributeTargetingFrameOwner));
+}
+
+TEST_F(RenderBlockingResourceManagerTest,
+       RenderBlockingAttributeTargetingObjectUseCounter) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <head>
+      <link rel="expect" href="#target-object" blocking="render">
+    </head>
+    <body>
+      <object id="target-object"></object>
+    </body>
+  )HTML");
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kRenderBlockingAttributeTargetingFrameOwner));
+}
+
+TEST_F(RenderBlockingResourceManagerTest,
+       RenderBlockingAttributeUntargetedIframeWithIdDoesNotCount) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  // The order matters here: the untargeted iframe must be parsed before
+  // #target-div so that the expect link is still pending when the iframe
+  // finishes parsing. RemovePendingParsingElement is called for every element
+  // with an id while a link is pending, so this verifies that we only count
+  // elements which are actually targeted by a link.
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <head>
+      <link rel="expect" href="#target-div" blocking="render">
+    </head>
+    <body>
+      <iframe id="unrelated-iframe"></iframe>
+      <div id="target-div"></div>
+    </body>
+  )HTML");
+
+  EXPECT_FALSE(GetDocument().IsUseCounted(
+      WebFeature::kRenderBlockingAttributeTargetingFrameOwner));
+}
+
+TEST_F(RenderBlockingResourceManagerTest,
+       RenderBlockingAttributeTargetingNonFrameOwnerDoesNotCount) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <head>
+      <link rel="expect" href="#target-div" blocking="render">
+    </head>
+    <body>
+      <div id="target-div"></div>
+    </body>
+  )HTML");
+
+  EXPECT_FALSE(GetDocument().IsUseCounted(
+      WebFeature::kRenderBlockingAttributeTargetingFrameOwner));
+}
+
+TEST_F(RenderBlockingResourceManagerTest,
+       RenderBlockingAttributeTargetingScriptInsertedIframeUseCounter) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <head>
+      <link rel="expect" href="#target-iframe" blocking="render">
+    </head>
+    <body>
+      <script>
+        const iframe = document.createElement('iframe');
+        iframe.id = 'target-iframe';
+        document.body.appendChild(iframe);
+      </script>
+    </body>
+  )HTML");
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kRenderBlockingAttributeTargetingFrameOwner));
+}
+
+TEST_F(RenderBlockingResourceManagerTest,
+       RenderBlockingAttributeTargetingIframeIdSetAfterInsertionUseCounter) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <head>
+      <link rel="expect" href="#target-iframe" blocking="render">
+    </head>
+    <body>
+      <script>
+        const iframe = document.createElement('iframe');
+        document.body.appendChild(iframe);
+        iframe.id = 'target-iframe';
+      </script>
+    </body>
+  )HTML");
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kRenderBlockingAttributeTargetingFrameOwner));
+}
+
+TEST_F(RenderBlockingResourceManagerTest,
+       RenderBlockingAttributeTargetingIframeUrlEscapedIdUseCounter) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  // The link's href is URL-escaped, so the iframe is matched via the second
+  // erase in RemoveTargetElementFromElementLinkMap.
+  main_resource.Complete(R"HTML(
+    <!DOCTYPE html>
+    <head>
+      <meta charset="utf-8">
+      <link rel="expect" href="#caf%C3%A9" blocking="render">
+    </head>
+    <body>
+      <iframe id="caf&#xE9;"></iframe>
+    </body>
+  )HTML");
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kRenderBlockingAttributeTargetingFrameOwner));
 }
 
 }  // namespace blink

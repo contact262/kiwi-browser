@@ -9,13 +9,13 @@
 #include "third_party/blink/renderer/core/layout/block_node.h"
 #include "third_party/blink/renderer/core/layout/constraint_space.h"
 #include "third_party/blink/renderer/core/layout/constraint_space_builder.h"
+#include "third_party/blink/renderer/core/layout/fragmentation_layout_input.h"
 #include "third_party/blink/renderer/core/layout/fragmentation_utils.h"
 #include "third_party/blink/renderer/core/layout/min_max_sizes.h"
 #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
 
 namespace blink {
 
-class ColumnSpannerPath;
 class ComputedStyle;
 class EarlyBreak;
 class LayoutResult;
@@ -25,28 +25,17 @@ struct LayoutAlgorithmParams {
   STACK_ALLOCATED();
 
  public:
-  LayoutAlgorithmParams(
-      BlockNode node,
-      const FragmentGeometry& fragment_geometry,
-      const ConstraintSpace& space,
-      const BlockBreakToken* break_token = nullptr,
-      const EarlyBreak* early_break = nullptr,
-      const HeapVector<Member<EarlyBreak>>* additional_early_breaks = nullptr)
-      : node(node),
-        fragment_geometry(fragment_geometry),
-        space(space),
-        break_token(break_token),
-        early_break(early_break),
-        additional_early_breaks(additional_early_breaks) {}
+  LayoutAlgorithmParams(BlockNode node,
+                        const FragmentGeometry& fragment_geometry,
+                        const ConstraintSpace& space)
+      : node(node), fragment_geometry(fragment_geometry), space(space) {}
 
   BlockNode node;
   const FragmentGeometry& fragment_geometry;
   const ConstraintSpace& space;
-  const BlockBreakToken* break_token;
-  const EarlyBreak* early_break;
-  const ColumnSpannerPath* column_spanner_path = nullptr;
+  FragmentationLayoutInput fragmentation;
   const LayoutResult* previous_result = nullptr;
-  const HeapVector<Member<EarlyBreak>>* additional_early_breaks;
+  const HeapVector<Member<EarlyBreak>>* additional_early_breaks = nullptr;
 };
 
 // Base class template for all layout algorithms.
@@ -54,7 +43,7 @@ struct LayoutAlgorithmParams {
 // Subclassed template specializations (actual layout algorithms) are required
 // to define the following two functions:
 //
-//   MinMaxSizesResult ComputeMinMaxSizes(const MinMaxSizesFloatInput&);
+//   MinMaxSizesResult ComputeMinMaxSizes(const MinMaxSizesInput&);
 //   const LayoutResult* Layout();
 //
 // ComputeMinMaxSizes() should compute the min-content and max-content intrinsic
@@ -86,22 +75,29 @@ class CORE_EXPORT LayoutAlgorithm {
   // BlockBreakToken.
   explicit LayoutAlgorithm(const LayoutAlgorithmParams& params)
       : node_(To<InputNodeType>(params.node)),
-        early_break_(params.early_break),
+        early_break_(params.fragmentation.early_break),
         container_builder_(
             params.node,
             &params.node.Style(),
             params.space,
             {params.space.GetWritingMode(), params.space.Direction()},
-            params.break_token),
+            params.fragmentation.break_token),
         additional_early_breaks_(params.additional_early_breaks) {
     container_builder_.SetIsNewFormattingContext(
         params.space.IsNewFormattingContext());
     container_builder_.SetInitialFragmentGeometry(params.fragment_geometry);
     if (params.space.HasBlockFragmentation() ||
-        IsBreakInside(params.break_token)) [[unlikely]] {
-      SetupFragmentBuilderForFragmentation(
-          params.space, params.node, params.break_token, &container_builder_);
+        IsBreakInside(params.fragmentation.break_token)) [[unlikely]] {
+      SetupFragmentBuilderForFragmentation(params.space, params.node,
+                                           params.fragmentation.break_token,
+                                           &container_builder_);
     }
+    container_builder_.SetFragmentedOofContainer(
+        params.fragmentation.fragmented_oof_container);
+  }
+
+  const GapGeometry* GetGapGeometry() const {
+    return container_builder_.GetGapGeometry();
   }
 
  protected:
@@ -113,11 +109,15 @@ class CORE_EXPORT LayoutAlgorithm {
     kNoRelayout = 0,
     kRelayoutForEarlyBreak = 1,
     kRelayoutIgnoringLineClamp = 2,
-    kRelayoutWithLineClampBlockSize = 4,
+    kRelayoutClampingByLines = 4,
     kRelayoutForTextBoxTrim = 8,
     kRelayoutWithoutFragmentation = 16,
     kRelayoutIgnoringChildScrollbarChanges = 32,
     kRelayoutAsLastTableBox = 64,
+    kRelayoutClampingAfterLayoutObject = 128,
+    kRelayoutForMarginTrim = 256,
+    kRelayoutForFragmentedOof = 512,
+    kRelayoutWithNewRowSizes = 1024,
   };
   // Bitmask of active relayout types (`RelayoutType`).
   typedef int RelayoutMode;
@@ -177,7 +177,7 @@ class CORE_EXPORT LayoutAlgorithm {
                                        LayoutUnit fragmentainer_block_offset,
                                        bool has_container_separation) {
     return ::blink::BreakBeforeChildIfNeeded(
-        GetConstraintSpace(), child, layout_result, fragmentainer_block_offset,
+        child, layout_result, fragmentainer_block_offset,
         FragmentainerCapacityForChildren(), has_container_separation,
         &container_builder_);
   }
@@ -199,18 +199,38 @@ class CORE_EXPORT LayoutAlgorithm {
         FragmentainerCapacityForChildren(), appeal_before, &container_builder_);
   }
 
+  // Before layout of a child, set up fragmentation layout input.
+  FragmentationLayoutInput GetFragmentationLayoutInputForChild(
+      BlockNode child,
+      const BlockBreakToken* child_break_token) {
+    if (!InvolvedInBlockFragmentation(container_builder_)) {
+      return FragmentationLayoutInput();
+    }
+    return ::blink::GetFragmentationLayoutInputForChild(
+        child, child_break_token, early_break_, container_builder_);
+  }
+
   // Carry over any previous relayout data from the previous layout algorithm,
   // and set up any new relayout data for the additional relayout type.
   // Subclasses that have data to set up on their own should override this
   // function and do their stuff in addition to calling this function.
   void SetupRelayoutData(const LayoutAlgorithm& previous_algorithm,
                          RelayoutType relayout_type) {
+    if (relayout_mode_ & kRelayoutWithoutFragmentation) {
+      // Keep any page name we got from fragmented layout.
+      container_builder_.SetPageNameIfNeeded(
+          previous_algorithm.container_builder_.PageName());
+    }
     if (relayout_mode_ & kRelayoutForEarlyBreak) {
       // We're not going to run out of space in the next layout pass, since
       // we're breaking earlier, so no space shortage will be detected. Repeat
       // what we found in this pass.
       container_builder_.PropagateSpaceShortage(
           previous_algorithm.container_builder_.MinimalSpaceShortage());
+    }
+    if (relayout_mode_ & kRelayoutForFragmentedOof) {
+      container_builder_.SetupRelayoutDataForOofFragmentation(
+          previous_algorithm.container_builder_);
     }
 
     if (relayout_type != kRelayoutForEarlyBreak) {
@@ -235,7 +255,7 @@ class CORE_EXPORT LayoutAlgorithm {
     DCHECK(!breakpoint || relayout_type == kRelayoutForEarlyBreak);
     DCHECK(!additional_early_breaks || relayout_type == kRelayoutForEarlyBreak);
 
-    ConstraintSpace new_space = GetConstraintSpace();
+    std::optional<const ConstraintSpace> new_space;
     RelayoutMode new_relayout_mode = relayout_mode_ | relayout_type;
     if (new_relayout_mode & kRelayoutWithoutFragmentation) {
       // We'll relayout with a special cloned constraint space that disables
@@ -245,12 +265,17 @@ class CORE_EXPORT LayoutAlgorithm {
       // be the right thing, since, as far as input is concerned, this node is
       // meant to perform block fragmentation (and it may already have produced
       // multiple fragments, but this one will be the last).
-      new_space = new_space.CloneWithoutFragmentation();
+      new_space.emplace(GetConstraintSpace().CloneWithoutFragmentation());
     }
 
     LayoutAlgorithmParams params(
-        Node(), container_builder_.InitialFragmentGeometry(), new_space,
-        GetBreakToken(), breakpoint, additional_early_breaks);
+        Node(), container_builder_.InitialFragmentGeometry(),
+        new_space ? new_space.value() : GetConstraintSpace());
+    params.fragmentation.break_token = GetBreakToken();
+    params.fragmentation.early_break = breakpoint;
+    params.fragmentation.fragmented_oof_container =
+        container_builder_.GetFragmentedOofContainer();
+    params.additional_early_breaks = additional_early_breaks;
 
     Algorithm relayout_algorithm(params);
     relayout_algorithm.relayout_mode_ = new_relayout_mode;
@@ -283,6 +308,14 @@ class CORE_EXPORT LayoutAlgorithm {
   const LayoutResult* RelayoutWithoutFragmentation() {
     DCHECK(GetConstraintSpace().HasBlockFragmentation());
     return Relayout<Algorithm>(kRelayoutWithoutFragmentation);
+  }
+
+  template <typename Algorithm>
+  const LayoutResult* RelayoutWithPrecollectedOofs() {
+    // We should be at the outermost fragmentation context root, which itself
+    // does not participate in block fragmentation.
+    DCHECK(!GetConstraintSpace().HasBlockFragmentation());
+    return Relayout<Algorithm>(kRelayoutForFragmentedOof);
   }
 
   InputNodeType node_;

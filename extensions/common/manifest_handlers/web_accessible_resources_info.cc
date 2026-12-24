@@ -9,7 +9,6 @@
 #include <string_view>
 #include <utility>
 
-#include "base/containers/contains.h"
 #include "base/feature_list.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
@@ -21,6 +20,7 @@
 #include "extensions/common/error_utils.h"
 #include "extensions/common/extension_features.h"
 #include "extensions/common/extension_id.h"
+#include "extensions/common/extension_urls.h"
 #include "extensions/common/manifest.h"
 #include "extensions/common/manifest_constants.h"
 #include "url/url_constants.h"
@@ -38,11 +38,6 @@ using WebAccessibleResourcesMv2ManifestKeys =
     api::web_accessible_resources_mv2::ManifestKeys;
 
 namespace {
-
-const WebAccessibleResourcesInfo* GetResourcesInfo(const Extension* extension) {
-  return static_cast<WebAccessibleResourcesInfo*>(extension->GetManifestData(
-      WebAccessibleResourcesManifestKeys::kWebAccessibleResources));
-}
 
 URLPattern GetPattern(std::string relative_path, const Extension& extension) {
   URLPattern pattern(URLPattern::SCHEME_EXTENSION);
@@ -63,11 +58,12 @@ std::unique_ptr<WebAccessibleResourcesInfo> ParseResourceStringList(
     return nullptr;
   }
 
+  CHECK(manifest_keys.web_accessible_resources.has_value());
   auto info = std::make_unique<WebAccessibleResourcesInfo>();
   URLPatternSet resource_set;
 
   for (std::string& web_accessible_resource :
-       manifest_keys.web_accessible_resources) {
+       *manifest_keys.web_accessible_resources) {
     resource_set.AddPattern(
         GetPattern(std::move(web_accessible_resource), extension));
   }
@@ -100,8 +96,10 @@ std::unique_ptr<WebAccessibleResourcesInfo> ParseEntryList(
     return nullptr;
   }
 
+  CHECK(manifest_keys.web_accessible_resources.has_value());
   size_t i = 0;
-  for (auto& web_accessible_resource : manifest_keys.web_accessible_resources) {
+  for (auto& web_accessible_resource :
+       *manifest_keys.web_accessible_resources) {
     bool use_dynamic_url_bool = web_accessible_resource.use_dynamic_url &&
                                 *web_accessible_resource.use_dynamic_url;
 
@@ -164,35 +162,88 @@ std::unique_ptr<WebAccessibleResourcesInfo> ParseEntryList(
   return info;
 }
 
-bool IsResourceWebAccessibleImpl(
-    const Extension& extension,
-    const std::optional<url::Origin>& initiator_origin,
-    const GURL& upstream_url,
-    const GURL& target_url) {
-  std::string relative_path = target_url.path();
-
-  // Set the intiator_url.
+// Returns the initiator URL to use for the given `initiator_origin`. This
+// depends on whether the origin is present, as well as if it's opaque -- in the
+// case of an opaque origin, this falls back to the precursor origin.
+GURL GetInitiatorUrl(const std::optional<url::Origin>& initiator_origin) {
   GURL initiator_url;
   if (initiator_origin) {
-    if (initiator_origin->opaque()) {
-      initiator_url =
-          initiator_origin->GetTupleOrPrecursorTupleIfOpaque().GetURL();
-    } else {
-      initiator_url = initiator_origin->GetURL();
+    initiator_url =
+        initiator_origin->opaque()
+            ? initiator_origin->GetTupleOrPrecursorTupleIfOpaque().GetURL()
+            : initiator_origin->GetURL();
+  }
+  return initiator_url;
+}
+
+// Returns true if `pattern` explicitly references the favicon path.
+// Generated paths like _favicon are not exposed by blanket wildcards (e.g.
+// "*").
+bool PatternExplicitlyReferencesFavicon(const URLPattern& pattern) {
+  // `GetPattern()` prepends '/' to every resource path, so "_favicon/*" is
+  // stored as "/_favicon/*".
+  std::string_view pattern_path = pattern.path();
+  if (!pattern_path.starts_with('/') ||
+      !pattern_path.substr(1).starts_with(kFaviconSourcePath)) {
+    return false;
+  }
+  std::string_view remainder =
+      pattern_path.substr(1 + std::string_view(kFaviconSourcePath).length());
+  return remainder.empty() || remainder.starts_with('/');
+}
+
+// Returns true if any pattern in `resources` explicitly matches the favicon
+// path.
+bool EntryExplicitlyMatchesFavicon(const Extension& extension,
+                                   const URLPatternSet& resources,
+                                   std::string_view relative_path) {
+  for (const URLPattern& pattern : resources) {
+    if (PatternExplicitlyReferencesFavicon(pattern)) {
+      URLPatternSet single_pattern_set;
+      single_pattern_set.AddPattern(pattern);
+      if (extension.ResourceMatches(single_pattern_set, relative_path,
+                                    /*case_sensitive=*/true)) {
+        return true;
+      }
     }
   }
+  return false;
+}
 
-  const WebAccessibleResourcesInfo* info = GetResourcesInfo(&extension);
+// Shared implementation for `IsResourceWebAccessible` and
+// `IsResourceWebAccessibleRedirect`.
+bool IsResourceWebAccessibleImpl(
+    const Extension& extension,
+    const GURL& target_url,
+    const std::optional<url::Origin>& initiator_origin,
+    const GURL& upstream_url) {
+  const auto* info = extension.GetManifestData<WebAccessibleResourcesInfo>();
   if (!info) {
     return false;
   }
 
-  bool using_dynamic_url_extension_feature = base::FeatureList::IsEnabled(
-      extensions_features::kExtensionDynamicURLRedirection);
+  const bool restrict_generated_paths = base::FeatureList::IsEnabled(
+      extensions_features::kRestrictGeneratedPathsInWebAccessibleResources);
+
+  // Generated background pages should never be web accessible.
+  if (restrict_generated_paths && IsGeneratedBackgroundPageURL(target_url)) {
+    return false;
+  }
+
+  const bool is_favicon =
+      restrict_generated_paths && IsGeneratedFaviconURL(target_url);
+
+  GURL initiator_url = GetInitiatorUrl(initiator_origin);
+  std::string relative_path = target_url.GetPath();
 
   // Look for the first match in the array of web accessible resources.
   for (const auto& entry : info->web_accessible_resources) {
-    if (extension.ResourceMatches(entry.resources, relative_path)) {
+    bool matches =
+        is_favicon ? EntryExplicitlyMatchesFavicon(extension, entry.resources,
+                                                   relative_path)
+                   : extension.ResourceMatches(entry.resources, relative_path,
+                                               /*case_sensitive=*/true);
+    if (matches) {
       bool result = true;
 
       // Prior to MV3, web-accessible resources were accessible by any site.
@@ -206,20 +257,27 @@ bool IsResourceWebAccessibleImpl(
       // dynamic url should be ok to accept if it's a `host_piece` of either the
       // `upstream_url` or the `target_url` because the goal of this feature is
       // to ensure that the dynamic url was used for fetching the resource.
-      if (using_dynamic_url_extension_feature && entry.use_dynamic_url) {
-        bool is_guid_target_url = extension.guid() == target_url.host_piece();
+      if (entry.use_dynamic_url) {
+        bool is_guid_target_url = extension.guid() == target_url.host();
         if (upstream_url.is_empty()) {
           result = is_guid_target_url;
         } else {
-          result = extension.guid() == upstream_url.host_piece() ||
-                   is_guid_target_url;
+          result =
+              extension.guid() == upstream_url.host() || is_guid_target_url;
         }
         if (!result) {
           continue;
         }
+
+        // If a site calls e.g. document.location.replace, then `upstream_url`
+        // will contain the site that requested the resource and `initiator url`
+        // will only be chrome-extension://<guid>.
+        if (entry.matches.MatchesURL(upstream_url)) {
+          return result;
+        }
       }
 
-      // Determine if the `intiator_url` is allowed to access this resource.
+      // Determine if the `initiator_url` is allowed to access this resource.
       if (entry.matches.MatchesURL(initiator_url)) {
         return result;
       }
@@ -228,8 +286,8 @@ bool IsResourceWebAccessibleImpl(
       // extension, or if the initiator host matches an entry extension id.
       if (initiator_url.SchemeIs(extensions::kExtensionScheme) &&
           (entry.allow_all_extensions ||
-           extension.id() == initiator_url.host() ||
-           base::Contains(entry.extension_ids, initiator_url.host()))) {
+           extension.id() == initiator_url.GetHost() ||
+           entry.extension_ids.contains(initiator_url.GetHost()))) {
         return result;
       }
     }
@@ -240,6 +298,10 @@ bool IsResourceWebAccessibleImpl(
 }
 
 }  // namespace
+
+// static
+const char* WebAccessibleResourcesInfo::kManifestDataKey =
+    WebAccessibleResourcesManifestKeys::kWebAccessibleResources;
 
 WebAccessibleResourcesInfo::WebAccessibleResourcesInfo() = default;
 
@@ -253,9 +315,10 @@ bool WebAccessibleResourcesInfo::IsResourceWebAccessible(
     const url::Origin* initiator_origin) {
   CHECK(extension);
   return IsResourceWebAccessibleImpl(
-      *extension, base::OptionalFromPtr(initiator_origin),
-      /*upstream_url=*/GURL(),
-      /*target_url=*/extension->GetResourceURL(relative_path));
+      *extension,
+      /*target_url=*/extension->ResolveExtensionURL(relative_path),
+      base::OptionalFromPtr(initiator_origin),
+      /*upstream_url=*/GURL());
 }
 
 // static
@@ -267,27 +330,39 @@ bool WebAccessibleResourcesInfo::IsResourceWebAccessibleRedirect(
   CHECK(extension);
   CHECK(target_url.SchemeIs(kExtensionScheme));
 
-  return IsResourceWebAccessibleImpl(*extension, initiator_origin, upstream_url,
-                                     target_url);
+  return IsResourceWebAccessibleImpl(*extension, target_url, initiator_origin,
+                                     upstream_url);
 }
 
 // static
 bool WebAccessibleResourcesInfo::HasWebAccessibleResources(
     const Extension* extension) {
-  const WebAccessibleResourcesInfo* info = GetResourcesInfo(extension);
+  const auto* info = extension->GetManifestData<WebAccessibleResourcesInfo>();
   return info && (info->web_accessible_resources.size() > 0);
 }
 
 // static
 bool WebAccessibleResourcesInfo::ShouldUseDynamicUrl(const Extension* extension,
                                                      const std::string& path) {
-  const WebAccessibleResourcesInfo* info = GetResourcesInfo(extension);
+  const auto* info = extension->GetManifestData<WebAccessibleResourcesInfo>();
   if (!info) {
     return false;
   }
+  const bool restrict_generated_paths = base::FeatureList::IsEnabled(
+      extensions_features::kRestrictGeneratedPathsInWebAccessibleResources);
+  GURL target_url = extension->ResolveExtensionURL(path);
+  if (restrict_generated_paths && IsGeneratedBackgroundPageURL(target_url)) {
+    return false;
+  }
+  const bool is_favicon =
+      restrict_generated_paths && IsGeneratedFaviconURL(target_url);
   for (const auto& entry : info->web_accessible_resources) {
-    if (extension->ResourceMatches(entry.resources, path) &&
-        entry.use_dynamic_url) {
+    bool matches =
+        is_favicon
+            ? EntryExplicitlyMatchesFavicon(*extension, entry.resources, path)
+            : extension->ResourceMatches(entry.resources, path,
+                                         /*case_sensitive=*/true);
+    if (matches && entry.use_dynamic_url) {
       return true;
     }
   }
@@ -321,11 +396,10 @@ bool WebAccessibleResourcesHandler::Parse(Extension* extension,
   auto info = extension->manifest_version() < 3
                   ? ParseResourceStringList(*extension, error)
                   : ParseEntryList(*extension, error);
-  if (!info)
+  if (!info) {
     return false;
-  extension->SetManifestData(
-      WebAccessibleResourcesManifestKeys::kWebAccessibleResources,
-      std::move(info));
+  }
+  extension->SetManifestData(std::move(info));
   return true;
 }
 base::span<const char* const> WebAccessibleResourcesHandler::Keys() const {

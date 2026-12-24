@@ -34,6 +34,7 @@
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/renderer/core/css/css_default_style_sheets.h"
 #include "third_party/blink/renderer/core/css/css_keyframes_rule.h"
+#include "third_party/blink/renderer/core/css/css_private_bindings.h"
 #include "third_party/blink/renderer/core/css/css_rule_list.h"
 #include "third_party/blink/renderer/core/css/css_test_helpers.h"
 #include "third_party/blink/renderer/core/css/style_sheet_contents.h"
@@ -60,9 +61,161 @@ StyleRule* CreateDummyStyleRule() {
   return rules.front().Rule();
 }
 
+// Returns the internal name `name` refers to in `rule_data`'s rule, or null if
+// it isn't private there.
+AtomicString PrivateNameFor(const RuleSet& rule_set,
+                            const RuleData& rule_data,
+                            const char* name) {
+  const CSSPrivateBindings* bindings =
+      rule_set.GetCSSPrivateBindings(*rule_data.Rule());
+  return bindings ? bindings->Lookup(AtomicString(name)) : g_null_atom;
+}
+
 }  // namespace
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_CustomPseudoElements) {
+TEST(RuleSetTest, CSSPrivateBindingsForNestedRules) {
+  test::TaskEnvironment task_environment;
+  ScopedCSSPrivateForTest scoped_feature(true);
+  css_test_helpers::TestStyleSheet sheet;
+
+  sheet.AddCSSRules(R"CSS(
+    #outer {
+      @private {
+        --x: outer;
+        --y: parent;
+      }
+      #inherited {
+        color: green;
+      }
+      #shadow {
+        @private {
+          --x: inner;
+        }
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  ASSERT_EQ(1u, rule_set.IdRules(AtomicString("outer")).size());
+  ASSERT_EQ(1u, rule_set.IdRules(AtomicString("inherited")).size());
+  ASSERT_EQ(1u, rule_set.IdRules(AtomicString("shadow")).size());
+  const RuleData& outer = rule_set.IdRules(AtomicString("outer")).front();
+  const RuleData& inherited =
+      rule_set.IdRules(AtomicString("inherited")).front();
+  const RuleData& shadow = rule_set.IdRules(AtomicString("shadow")).front();
+
+  AtomicString outer_x = PrivateNameFor(rule_set, outer, "--x");
+  AtomicString outer_y = PrivateNameFor(rule_set, outer, "--y");
+  ASSERT_FALSE(outer_x.IsNull());
+  ASSERT_FALSE(outer_y.IsNull());
+  EXPECT_TRUE(PrivateNameFor(rule_set, outer, "--z").IsNull());
+
+  // Nested rules inherit the enclosing scope...
+  EXPECT_EQ(outer_x, PrivateNameFor(rule_set, inherited, "--x"));
+  // ...unless they declare the same name themselves.
+  AtomicString shadow_x = PrivateNameFor(rule_set, shadow, "--x");
+  ASSERT_FALSE(shadow_x.IsNull());
+  EXPECT_NE(outer_x, shadow_x);
+  EXPECT_EQ(outer_y, PrivateNameFor(rule_set, shadow, "--y"));
+}
+
+TEST(RuleSetTest, CSSPrivateBindingsShareNameInSameScope) {
+  test::TaskEnvironment task_environment;
+  ScopedCSSPrivateForTest scoped_feature(true);
+  css_test_helpers::TestStyleSheet sheet;
+
+  sheet.AddCSSRules(R"CSS(
+    #target {
+      @private {
+        --x: green;
+      }
+      @private {
+        --x: blue;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  base::span<const RuleData> rules = rule_set.IdRules(AtomicString("target"));
+  ASSERT_EQ(1u, rules.size());
+
+  // Both @private blocks declare the same private property.
+  const StyleRule* rule = rules.front().Rule();
+  ASSERT_EQ(2u, rule->ChildRules()->size());
+  AtomicString name = PrivateNameFor(rule_set, rules.front(), "--x");
+  for (const StyleRuleBase* child : *rule->ChildRules()) {
+    EXPECT_EQ(
+        name,
+        To<StyleRule>(child)->Properties().PropertyAt(0).CustomPropertyName());
+  }
+}
+
+TEST(RuleSetTest, CSSPrivateBindingsInsideGroupRule) {
+  test::TaskEnvironment task_environment;
+  ScopedCSSPrivateForTest scoped_feature(true);
+  css_test_helpers::TestStyleSheet sheet;
+
+  sheet.AddCSSRules(R"CSS(
+    #outer {
+      @media all {
+        @private {
+          --x: group;
+        }
+        #nested {
+          color: green;
+        }
+      }
+      @media not all {
+        @private {
+          --y: unmatched;
+        }
+      }
+      #sibling {
+        color: green;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  ASSERT_EQ(1u, rule_set.IdRules(AtomicString("outer")).size());
+  ASSERT_EQ(1u, rule_set.IdRules(AtomicString("nested")).size());
+  ASSERT_EQ(1u, rule_set.IdRules(AtomicString("sibling")).size());
+  const RuleData& outer = rule_set.IdRules(AtomicString("outer")).front();
+
+  // @private names in nested group rules belong to the whole style rule,
+  // whether or not the condition matches.
+  AtomicString x = PrivateNameFor(rule_set, outer, "--x");
+  ASSERT_FALSE(x.IsNull());
+  EXPECT_FALSE(PrivateNameFor(rule_set, outer, "--y").IsNull());
+  EXPECT_EQ(x, PrivateNameFor(rule_set,
+                              rule_set.IdRules(AtomicString("nested")).front(),
+                              "--x"));
+  EXPECT_EQ(x, PrivateNameFor(rule_set,
+                              rule_set.IdRules(AtomicString("sibling")).front(),
+                              "--x"));
+}
+
+TEST(RuleSetTest, CSSPrivateBindingsAbsentWithoutPrivate) {
+  test::TaskEnvironment task_environment;
+  ScopedCSSPrivateForTest scoped_feature(true);
+  css_test_helpers::TestStyleSheet sheet;
+
+  // #target has no @private names in scope, including those of the previous
+  // rule.
+  sheet.AddCSSRules(R"CSS(
+    #other {
+      @private {
+        --x: 1px;
+      }
+    }
+    #target {
+      color: green;
+    }
+  )CSS");
+  base::span<const RuleData> rules =
+      sheet.GetRuleSet().IdRules(AtomicString("target"));
+  ASSERT_EQ(1u, rules.size());
+  EXPECT_FALSE(sheet.GetRuleSet().GetCSSPrivateBindings(*rules.front().Rule()));
+}
+
+TEST(RuleSetTest, FindBestBucketAndAdd_CustomPseudoElements) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -74,7 +227,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_CustomPseudoElements) {
   ASSERT_EQ(str, rules.front().Selector().Value());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_Id) {
+TEST(RuleSetTest, FindBestBucketAndAdd_Id) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -86,7 +239,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_Id) {
   ASSERT_EQ(str, rules.front().Selector().Value());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_NthChild) {
+TEST(RuleSetTest, FindBestBucketAndAdd_NthChild) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -98,7 +251,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_NthChild) {
   ASSERT_EQ(str, rules.front().Selector().TagQName().LocalName());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_ClassThenId) {
+TEST(RuleSetTest, FindBestBucketAndAdd_ClassThenId) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -112,7 +265,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_ClassThenId) {
   ASSERT_EQ(class_str, rules.front().Selector().Value());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_IdThenClass) {
+TEST(RuleSetTest, FindBestBucketAndAdd_IdThenClass) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -124,7 +277,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_IdThenClass) {
   ASSERT_EQ(str, rules.front().Selector().Value());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_AttrThenId) {
+TEST(RuleSetTest, FindBestBucketAndAdd_AttrThenId) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -137,7 +290,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_AttrThenId) {
   ASSERT_EQ(attr_str, rules.front().Selector().Attribute().LocalName());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_TagThenAttrThenId) {
+TEST(RuleSetTest, FindBestBucketAndAdd_TagThenAttrThenId) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -150,7 +303,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_TagThenAttrThenId) {
   ASSERT_EQ(tag_str, rules.front().Selector().TagQName().LocalName());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_TagThenAttr) {
+TEST(RuleSetTest, FindBestBucketAndAdd_TagThenAttr) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -162,7 +315,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_TagThenAttr) {
 
 // It's arbitrary which of these we choose, but it needs to match
 // the behavior in IsCoveredByBucketing().
-TEST(RuleSetTest, findBestRuleSetAndAdd_ThreeClasses) {
+TEST(RuleSetTest, FindBestBucketAndAdd_ThreeClasses) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -173,7 +326,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_ThreeClasses) {
   EXPECT_EQ(1u, rule_set.ClassRules(AtomicString("c")).size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_AttrThenClass) {
+TEST(RuleSetTest, FindBestBucketAndAdd_AttrThenClass) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -183,17 +336,17 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_AttrThenClass) {
   ASSERT_EQ(1u, rule_set.ClassRules(AtomicString("class")).size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_Host) {
+TEST(RuleSetTest, FindBestBucketAndAdd_Host) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
-  sheet.AddCSSRules(":host { }");
+  sheet.AddCSSRules(":host { } :not(:not(:host)):host { }");
   RuleSet& rule_set = sheet.GetRuleSet();
   const base::span<const RuleData> rules = rule_set.ShadowHostRules();
-  ASSERT_EQ(1u, rules.size());
+  ASSERT_EQ(2u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_HostWithId) {
+TEST(RuleSetTest, FindBestBucketAndAdd_HostWithId) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -203,7 +356,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_HostWithId) {
   ASSERT_EQ(1u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_HostContext) {
+TEST(RuleSetTest, FindBestBucketAndAdd_HostContext) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -213,7 +366,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_HostContext) {
   ASSERT_EQ(1u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_HostContextWithId) {
+TEST(RuleSetTest, FindBestBucketAndAdd_HostContextWithId) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -223,7 +376,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_HostContextWithId) {
   ASSERT_EQ(1u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_HostAndHostContextNotInRightmost) {
+TEST(RuleSetTest, FindBestBucketAndAdd_HostAndHostContextNotInRightmost) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -238,7 +391,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_HostAndHostContextNotInRightmost) {
   ASSERT_EQ(1u, class_rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_HostAndClass) {
+TEST(RuleSetTest, FindBestBucketAndAdd_HostAndClass) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -248,7 +401,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_HostAndClass) {
   ASSERT_EQ(0u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_HostContextAndClass) {
+TEST(RuleSetTest, FindBestBucketAndAdd_HostContextAndClass) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -258,18 +411,18 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_HostContextAndClass) {
   ASSERT_EQ(0u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_Focus) {
+TEST(RuleSetTest, FindBestBucketAndAdd_Focus) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
   sheet.AddCSSRules(":focus { }");
   sheet.AddCSSRules("[attr]:focus { }");
   RuleSet& rule_set = sheet.GetRuleSet();
-  ASSERT_EQ(1u, rule_set.FocusPseudoClassRules().size());
-  ASSERT_EQ(1u, rule_set.AttrRules(AtomicString("attr")).size());
+  ASSERT_EQ(2u, rule_set.FocusPseudoClassRules().size());
+  ASSERT_EQ(0u, rule_set.AttrRules(AtomicString("attr")).size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_LinkVisited) {
+TEST(RuleSetTest, FindBestBucketAndAdd_LinkVisited) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -286,7 +439,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_LinkVisited) {
   ASSERT_EQ(5u, rule_set.AttrRules(AtomicString("attr")).size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_Cue) {
+TEST(RuleSetTest, FindBestBucketAndAdd_Cue) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -297,7 +450,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_Cue) {
   ASSERT_EQ(2u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_PlaceholderPseudo) {
+TEST(RuleSetTest, FindBestBucketAndAdd_PlaceholderPseudo) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -309,18 +462,17 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_PlaceholderPseudo) {
   ASSERT_EQ(2u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_PartPseudoElements) {
+TEST(RuleSetTest, FindBestBucketAndAdd_PartPseudoElements) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
-  sheet.AddCSSRules("::part(dummy):focus, #id::part(dummy) { }");
+  sheet.AddCSSRules("::part(dummy):disabled, #id::part(dummy) { }");
   RuleSet& rule_set = sheet.GetRuleSet();
   const base::span<const RuleData> rules = rule_set.PartPseudoRules();
   ASSERT_EQ(2u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_ShadowPseudoAfterPart) {
-  ScopedCSSCascadeCorrectScopeForTest scoped_feature(true);
+TEST(RuleSetTest, FindBestBucketAndAdd_ShadowPseudoAfterPart) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -333,7 +485,57 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_ShadowPseudoAfterPart) {
   ASSERT_EQ(0u, part_rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_IsSingleArg) {
+TEST(RuleSetTest, FindBestBucketAndAdd_PartBefore) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+
+  sheet.AddCSSRules("::part(p)::before { }");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  const base::span<const RuleData> part_rules = rule_set.PartPseudoRules();
+  ASSERT_EQ(1u, part_rules.size());
+}
+
+TEST(RuleSetTest, FindBestBucketAndAdd_PartFocus) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+
+  sheet.AddCSSRules("::part(p):focus { }");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  const base::span<const RuleData> part_rules = rule_set.PartPseudoRules();
+  ASSERT_EQ(1u, part_rules.size());
+}
+
+TEST(RuleSetTest, FindBestBucketAndAdd_Slotted) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+
+  sheet.AddCSSRules("::slotted(.a) { }");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  const base::span<const RuleData> rules = rule_set.SlottedPseudoElementRules();
+  ASSERT_EQ(1u, rules.size());
+}
+
+TEST(RuleSetTest, FindBestBucketAndAdd_SlottedBefore) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+
+  sheet.AddCSSRules("::slotted(.a)::before { }");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  const base::span<const RuleData> rules = rule_set.SlottedPseudoElementRules();
+  ASSERT_EQ(1u, rules.size());
+}
+
+TEST(RuleSetTest, FindBestBucketAndAdd_SlottedUAShadow) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+
+  sheet.AddCSSRules("::slotted(.a)::file-selector-button { }");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  const base::span<const RuleData> rules = rule_set.SlottedPseudoElementRules();
+  ASSERT_EQ(1u, rules.size());
+}
+
+TEST(RuleSetTest, FindBestBucketAndAdd_IsSingleArg) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -344,7 +546,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_IsSingleArg) {
   ASSERT_EQ(1u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_WhereSingleArg) {
+TEST(RuleSetTest, FindBestBucketAndAdd_WhereSingleArg) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -355,7 +557,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_WhereSingleArg) {
   ASSERT_EQ(1u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_WhereSingleArgNested) {
+TEST(RuleSetTest, FindBestBucketAndAdd_WhereSingleArgNested) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -366,7 +568,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_WhereSingleArgNested) {
   ASSERT_EQ(1u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_IsMultiArg) {
+TEST(RuleSetTest, FindBestBucketAndAdd_IsMultiArg) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -376,7 +578,7 @@ TEST(RuleSetTest, findBestRuleSetAndAdd_IsMultiArg) {
   ASSERT_EQ(1u, rules.size());
 }
 
-TEST(RuleSetTest, findBestRuleSetAndAdd_WhereMultiArg) {
+TEST(RuleSetTest, FindBestBucketAndAdd_WhereMultiArg) {
   test::TaskEnvironment task_environment;
   css_test_helpers::TestStyleSheet sheet;
 
@@ -534,7 +736,7 @@ TEST(RuleSetTest, IsCoveredByBucketing) {
   EXPECT_THAT(
       CoveredByBucketing(".a.b.c"),
       ElementsAreArray(
-          {false, false, true}));  // See findBestRuleSetAndAdd_ThreeClasses.
+          {false, false, true}));  // See FindBestBucketAndAdd_ThreeClasses.
   EXPECT_THAT(CoveredByBucketing(".c > [attr]"),
               ElementsAreArray({false, false}));
   EXPECT_THAT(CoveredByBucketing("*"), ElementsAreArray({true}));
@@ -575,6 +777,8 @@ TEST(RuleSetTest, IsCoveredByBucketing) {
   EXPECT_THAT(CoveredByBucketing(":focus"), ElementsAreArray({true}));
   EXPECT_THAT(CoveredByBucketing(":focus-visible"), ElementsAreArray({true}));
   EXPECT_THAT(CoveredByBucketing(":host"), ElementsAreArray({false}));
+  EXPECT_THAT(CoveredByBucketing(":active-view-transition"),
+              ElementsAreArray({true}));
 }
 
 TEST(RuleSetTest, VisitedDependentRuleCount) {
@@ -622,13 +826,13 @@ TEST(RuleSetTest, RuleDataPositionLimit) {
   StyleRule* rule = CreateDummyStyleRule();
   AddRuleFlags flags = kRuleHasNoSpecialState;
   const unsigned selector_index = 0;
-  const ContainerQuery* container_query = nullptr;
+  const ContainerQuerySet* container_query_set = nullptr;
   const CascadeLayer* cascade_layer = nullptr;
   const StyleScope* style_scope = nullptr;
 
   auto* rule_set = MakeGarbageCollected<RuleSet>();
   for (int i = 0; i < (1 << RuleData::kPositionBits) + 1; ++i) {
-    rule_set->AddRule(rule, selector_index, flags, container_query,
+    rule_set->AddRule(rule, selector_index, flags, container_query_set,
                       cascade_layer, style_scope);
   }
   EXPECT_EQ(1u << RuleData::kPositionBits, rule_set->RuleCount());
@@ -643,7 +847,7 @@ TEST(RuleSetTest, RuleCountNotIncreasedByInvalidRuleData) {
   StyleRule* rule = CreateDummyStyleRule();
 
   // Add with valid selector_index=0.
-  rule_set->AddRule(rule, 0, flags, nullptr /* container_query */,
+  rule_set->AddRule(rule, 0, flags, nullptr /* container_query_set */,
                     nullptr /* cascade_layer */, nullptr /* scope */);
   EXPECT_EQ(1u, rule_set->RuleCount());
 
@@ -794,6 +998,152 @@ TEST(RuleSetTest, SingleScope) {
   }
 }
 
+TEST(RuleSetTest, ParentPseudoBucketing_Single) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    .a {
+      & {
+        color: green;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(0u, rule_set.UniversalRules().size());
+  EXPECT_EQ(2u, rule_set.ClassRules(AtomicString("a")).size());
+}
+
+TEST(RuleSetTest, ParentPseudoBucketing_Multiple) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    .a, .b {
+      & {
+        color: green;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(1u, rule_set.UniversalRules().size());
+  EXPECT_EQ(1u, rule_set.ClassRules(AtomicString("a")).size());
+  EXPECT_EQ(1u, rule_set.ClassRules(AtomicString("b")).size());
+}
+
+TEST(RuleSetTest, ScopePseudoBucketing_Single) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    @scope (.a) {
+      :scope {
+        color: green;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(0u, rule_set.UniversalRules().size());
+  EXPECT_EQ(1u, rule_set.ClassRules(AtomicString("a")).size());
+}
+
+TEST(RuleSetTest, ScopePseudoBucketing_Multiple) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    @scope (.a, .b) {
+      :scope {
+        color: green;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(1u, rule_set.UniversalRules().size());
+  EXPECT_EQ(0u, rule_set.ClassRules(AtomicString("a")).size());
+  EXPECT_EQ(0u, rule_set.ClassRules(AtomicString("b")).size());
+}
+
+TEST(RuleSetTest, ScopePseudoBucketing_WhereIs) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    @scope (.a) {
+      :where(:scope) {
+        color: green;
+      }
+      :is(:scope) {
+        color: green;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(0u, rule_set.UniversalRules().size());
+  EXPECT_EQ(2u, rule_set.ClassRules(AtomicString("a")).size());
+}
+
+TEST(RuleSetTest, ScopePseudoBucketing_WhereIsMultiple) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    @scope (.a, .b) {
+      :where(:scope) {
+        color: green;
+      }
+      :is(:scope) {
+        color: green;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(2u, rule_set.UniversalRules().size());
+  EXPECT_EQ(0u, rule_set.ClassRules(AtomicString("a")).size());
+  EXPECT_EQ(0u, rule_set.ClassRules(AtomicString("b")).size());
+}
+
+TEST(RuleSetTest, ScopePseudoBucketing_Implicit) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    @scope {
+      :scope {
+        color: green;
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(1u, rule_set.UniversalRules().size());
+}
+
+// https://issues.chromium.org/issues/454830626
+TEST(RuleSetTest, ScopePseudoBucketing_NestedScopePseudo) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    @scope (.a) {
+      @scope(:scope) {
+        :scope {
+          color: green;
+        }
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(0u, rule_set.UniversalRules().size());
+  EXPECT_EQ(1u, rule_set.ClassRules(AtomicString("a")).size());
+}
+
+TEST(RuleSetTest, ScopePseudoBucketing_NestedDeclarations) {
+  test::TaskEnvironment task_environment;
+  css_test_helpers::TestStyleSheet sheet;
+  sheet.AddCSSRules(R"CSS(
+    .a {
+      @scope (&) {
+        color: green; /* Matches like :where(:scope) */
+      }
+    }
+  )CSS");
+  RuleSet& rule_set = sheet.GetRuleSet();
+  EXPECT_EQ(0u, rule_set.UniversalRules().size());
+  EXPECT_EQ(2u, rule_set.ClassRules(AtomicString("a")).size());
+}
+
 class RuleSetCascadeLayerTest : public SimTest {
  public:
   using LayerName = StyleRuleBase::LayerName;
@@ -804,7 +1154,8 @@ class RuleSetCascadeLayerTest : public SimTest {
         To<HTMLStyleElement>(GetDocument().QuerySelector(AtomicString("style")))
             ->sheet()
             ->Contents()
-            ->EnsureRuleSet(MediaQueryEvaluator(GetDocument().GetFrame()));
+            ->EnsureRuleSet(MediaQueryEvaluator(GetDocument().GetFrame()),
+                            /*mixins=*/{});
     rule_set.CompactRulesIfNeeded();
     return rule_set;
   }

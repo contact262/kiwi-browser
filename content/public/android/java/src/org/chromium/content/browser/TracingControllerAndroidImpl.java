@@ -4,6 +4,8 @@
 
 package org.chromium.content.browser;
 
+import static org.chromium.build.NullUtil.assumeNonNull;
+
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -14,12 +16,19 @@ import android.util.Pair;
 
 import org.jni_zero.CalledByNative;
 import org.jni_zero.JNINamespace;
+import org.jni_zero.JniPtr;
+import org.jni_zero.JniType;
+import org.jni_zero.JniTypeToken;
+import org.jni_zero.JniUniquePtr;
 import org.jni_zero.NativeMethods;
 
 import org.chromium.base.Callback;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.Log;
+import org.chromium.base.PathUtils;
 import org.chromium.base.StrictModeContext;
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.content.R;
 import org.chromium.content_public.browser.TracingControllerAndroid;
 import org.chromium.ui.widget.Toast;
@@ -50,8 +59,12 @@ import java.util.TimeZone;
  */
 @JNINamespace("content")
 @SuppressWarnings("InlineFormatString")
+@NullMarked
 public class TracingControllerAndroidImpl implements TracingControllerAndroid {
     private static final String TAG = "TracingController";
+
+    @JniType("::content::TracingControllerAndroid")
+    interface NativeTracingControllerAndroid extends JniTypeToken {}
 
     private static final String ACTION_START = "GPU_PROFILER_START";
     private static final String ACTION_STOP = "GPU_PROFILER_STOP";
@@ -75,7 +88,7 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
     // showing the toast impacts performance.  This gives us the chance to disable them.
     private boolean mShowToasts = true;
 
-    private String mFilename;
+    private @Nullable String mFilename;
     private boolean mCompressFile;
     private boolean mUseProtobuf;
 
@@ -112,16 +125,18 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
     }
 
     @Override
-    public String getOutputPath() {
+    public @Nullable String getOutputPath() {
         return mFilename;
     }
 
     /**
      * Generates a filepath to be used for tracing in the Downloads directory.
+     *
      * @param basename The basename to be used, if empty a unique one will be generated.
      */
     @CalledByNative
-    private static String generateTracingFilePath(String basename) {
+    private static @Nullable @JniType("std::string") String generateTracingFilePath(
+            @JniType("std::string_view") String basename) {
         try (StrictModeContext ignored = StrictModeContext.allowDiskWrites()) {
             String state = Environment.getExternalStorageState();
             if (!Environment.MEDIA_MOUNTED.equals(state)) {
@@ -136,9 +151,11 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
                 basename = "chrome-profile-results-" + formatter.format(new Date());
             }
 
-            Context context = ContextUtils.getApplicationContext();
-            File dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            File file = new File(dir, basename);
+            String downloadsDir = PathUtils.getDownloadsDirectory();
+            if (downloadsDir.isEmpty()) {
+                return null;
+            }
+            File file = new File(downloadsDir, basename);
             return file.getPath();
         }
     }
@@ -162,15 +179,14 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
     }
 
     private void initializeNativeControllerIfNeeded() {
-        if (mNativeTracingControllerAndroid == 0) {
-            mNativeTracingControllerAndroid =
-                    TracingControllerAndroidImplJni.get().init(TracingControllerAndroidImpl.this);
+        if (mNativeTracingControllerAndroid == null) {
+            mNativeTracingControllerAndroid = TracingControllerAndroidImplJni.get().init(this);
         }
     }
 
     @Override
     public boolean startTracing(
-            String filename,
+            @Nullable String filename,
             boolean showToasts,
             String categories,
             String traceOptions,
@@ -196,8 +212,7 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
         initializeNativeControllerIfNeeded();
         if (!TracingControllerAndroidImplJni.get()
                 .startTracing(
-                        mNativeTracingControllerAndroid,
-                        TracingControllerAndroidImpl.this,
+                        assumeNonNull(mNativeTracingControllerAndroid),
                         categories,
                         traceOptions,
                         useProtobuf)) {
@@ -215,12 +230,11 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
     }
 
     @Override
-    public void stopTracing(Callback<Void> callback) {
+    public void stopTracing(@Nullable Callback<Void> callback) {
         if (isTracing()) {
             TracingControllerAndroidImplJni.get()
                     .stopTracing(
-                            mNativeTracingControllerAndroid,
-                            TracingControllerAndroidImpl.this,
+                            assumeNonNull(mNativeTracingControllerAndroid),
                             mFilename,
                             mCompressFile,
                             mUseProtobuf,
@@ -237,6 +251,7 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
             Log.e(TAG, "Received onTracingStopped, but we aren't tracing");
             return;
         }
+        assumeNonNull(mFilename);
 
         logForProfiler(String.format(PROFILER_FINISHED_FMT, mFilename));
         showToast(mContext.getString(R.string.profiler_stopped_toast, mFilename));
@@ -244,7 +259,7 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
         mFilename = null;
         mCompressFile = false;
 
-        if (callback != null) ((Callback<Void>) callback).onResult(null);
+        if (callback != null) ((Callback<@Nullable Void>) callback).onResult(null);
     }
 
     /** Get known categories and log them for the profiler. */
@@ -255,14 +270,11 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
     }
 
     @Override
-    public boolean getKnownCategories(Callback<String[]> callback) {
+    public boolean getKnownCategories(@Nullable Callback<String[]> callback) {
         // Lazy initialize the native side, to allow construction before the library is loaded.
         initializeNativeControllerIfNeeded();
         return TracingControllerAndroidImplJni.get()
-                .getKnownCategoriesAsync(
-                        mNativeTracingControllerAndroid,
-                        TracingControllerAndroidImpl.this,
-                        callback);
+                .getKnownCategoriesAsync(assumeNonNull(mNativeTracingControllerAndroid), callback);
     }
 
     /**
@@ -286,10 +298,7 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
         // Lazy initialize the native side, to allow construction before the library is loaded.
         initializeNativeControllerIfNeeded();
         return TracingControllerAndroidImplJni.get()
-                .getTraceBufferUsageAsync(
-                        mNativeTracingControllerAndroid,
-                        TracingControllerAndroidImpl.this,
-                        callback);
+                .getTraceBufferUsageAsync(assumeNonNull(mNativeTracingControllerAndroid), callback);
     }
 
     @CalledByNative
@@ -302,10 +311,9 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
 
     @Override
     public void destroy() {
-        if (mNativeTracingControllerAndroid != 0) {
-            TracingControllerAndroidImplJni.get()
-                    .destroy(mNativeTracingControllerAndroid, TracingControllerAndroidImpl.this);
-            mNativeTracingControllerAndroid = 0;
+        if (mNativeTracingControllerAndroid != null) {
+            mNativeTracingControllerAndroid.destroy();
+            mNativeTracingControllerAndroid = null;
         }
     }
 
@@ -336,19 +344,16 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
     class TracingBroadcastReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent.getAction().endsWith(ACTION_START)) {
+            String action = assumeNonNull(intent.getAction());
+            if (action.endsWith(ACTION_START)) {
                 String categories = intent.getStringExtra(CATEGORIES_EXTRA);
                 if (TextUtils.isEmpty(categories)) {
-                    categories =
-                            TracingControllerAndroidImplJni.get()
-                                    .getDefaultCategories(TracingControllerAndroidImpl.this);
+                    categories = TracingControllerAndroidImplJni.get().getDefaultCategories();
                 } else {
                     categories =
                             categories.replaceFirst(
                                     DEFAULT_CHROME_CATEGORIES_PLACE_HOLDER,
-                                    TracingControllerAndroidImplJni.get()
-                                            .getDefaultCategories(
-                                                    TracingControllerAndroidImpl.this));
+                                    TracingControllerAndroidImplJni.get().getDefaultCategories());
                 }
                 String traceOptions =
                         intent.getStringExtra(RECORD_CONTINUOUSLY_EXTRA) == null
@@ -366,9 +371,9 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
                 } else {
                     startTracing(true, categories, traceOptions);
                 }
-            } else if (intent.getAction().endsWith(ACTION_STOP)) {
+            } else if (action.endsWith(ACTION_STOP)) {
                 stopTracing(null);
-            } else if (intent.getAction().endsWith(ACTION_LIST_CATEGORIES)) {
+            } else if (action.endsWith(ACTION_LIST_CATEGORIES)) {
                 getKnownCategories();
             } else {
                 Log.e(TAG, "Unexpected intent: %s", intent);
@@ -376,39 +381,31 @@ public class TracingControllerAndroidImpl implements TracingControllerAndroid {
         }
     }
 
-    private long mNativeTracingControllerAndroid;
+    private @Nullable JniUniquePtr<NativeTracingControllerAndroid> mNativeTracingControllerAndroid;
 
     @NativeMethods
     interface Natives {
-        long init(TracingControllerAndroidImpl caller);
-
-        void destroy(long nativeTracingControllerAndroid, TracingControllerAndroidImpl caller);
+        JniUniquePtr<NativeTracingControllerAndroid> init(TracingControllerAndroidImpl self);
 
         boolean startTracing(
-                long nativeTracingControllerAndroid,
-                TracingControllerAndroidImpl caller,
+                JniPtr<NativeTracingControllerAndroid> self,
                 String categories,
                 String traceOptions,
                 boolean useProtobuf);
 
         void stopTracing(
-                long nativeTracingControllerAndroid,
-                TracingControllerAndroidImpl caller,
-                String filename,
+                JniPtr<NativeTracingControllerAndroid> self,
+                @Nullable String filename,
                 boolean compressFile,
                 boolean useProtobuf,
-                Callback<Void> callback);
+                @Nullable Callback<Void> callback);
 
         boolean getKnownCategoriesAsync(
-                long nativeTracingControllerAndroid,
-                TracingControllerAndroidImpl caller,
-                Callback<String[]> callback);
+                JniPtr<NativeTracingControllerAndroid> self, @Nullable Callback<String[]> callback);
 
-        String getDefaultCategories(TracingControllerAndroidImpl caller);
+        String getDefaultCategories();
 
         boolean getTraceBufferUsageAsync(
-                long nativeTracingControllerAndroid,
-                TracingControllerAndroidImpl caller,
-                Callback<Pair<Float, Long>> callback);
+                JniPtr<NativeTracingControllerAndroid> self, Callback<Pair<Float, Long>> callback);
     }
 }

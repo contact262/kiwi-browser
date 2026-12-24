@@ -19,38 +19,48 @@
  * Boston, MA 02110-1301, USA.
  */
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "third_party/blink/renderer/core/css/style_rule.h"
 
-#include "third_party/blink/renderer/core/css/cascade_layer.h"
+#include <limits>
+
+#include "base/compiler_specific.h"
+#include "third_party/blink/renderer/core/css/css_apply_mixin_rule.h"
 #include "third_party/blink/renderer/core/css/css_container_rule.h"
+#include "third_party/blink/renderer/core/css/css_contents_mixin_rule.h"
 #include "third_party/blink/renderer/core/css/css_counter_style_rule.h"
+#include "third_party/blink/renderer/core/css/css_custom_media_rule.h"
 #include "third_party/blink/renderer/core/css/css_font_face_rule.h"
 #include "third_party/blink/renderer/core/css/css_font_feature_values_rule.h"
 #include "third_party/blink/renderer/core/css/css_font_palette_values_rule.h"
+#include "third_party/blink/renderer/core/css/css_function_declarations_rule.h"
+#include "third_party/blink/renderer/core/css/css_function_rule.h"
 #include "third_party/blink/renderer/core/css/css_identifier_value.h"
 #include "third_party/blink/renderer/core/css/css_import_rule.h"
 #include "third_party/blink/renderer/core/css/css_keyframes_rule.h"
 #include "third_party/blink/renderer/core/css/css_layer_block_rule.h"
 #include "third_party/blink/renderer/core/css/css_layer_statement_rule.h"
+#include "third_party/blink/renderer/core/css/css_location_rule.h"
 #include "third_party/blink/renderer/core/css/css_margin_rule.h"
 #include "third_party/blink/renderer/core/css/css_markup.h"
 #include "third_party/blink/renderer/core/css/css_media_rule.h"
+#include "third_party/blink/renderer/core/css/css_mixin_rule.h"
 #include "third_party/blink/renderer/core/css/css_namespace_rule.h"
+#include "third_party/blink/renderer/core/css/css_navigation_rule.h"
 #include "third_party/blink/renderer/core/css/css_nested_declarations_rule.h"
 #include "third_party/blink/renderer/core/css/css_page_rule.h"
 #include "third_party/blink/renderer/core/css/css_position_try_rule.h"
+#include "third_party/blink/renderer/core/css/css_private_rule.h"
 #include "third_party/blink/renderer/core/css/css_property_rule.h"
+#include "third_party/blink/renderer/core/css/css_result_rule.h"
 #include "third_party/blink/renderer/core/css/css_scope_rule.h"
 #include "third_party/blink/renderer/core/css/css_starting_style_rule.h"
 #include "third_party/blink/renderer/core/css/css_style_rule.h"
 #include "third_party/blink/renderer/core/css/css_style_sheet.h"
 #include "third_party/blink/renderer/core/css/css_supports_rule.h"
 #include "third_party/blink/renderer/core/css/css_view_transition_rule.h"
+#include "third_party/blink/renderer/core/css/media_list.h"
+#include "third_party/blink/renderer/core/css/media_query_exp.h"
+#include "third_party/blink/renderer/core/css/navigation_query.h"
 #include "third_party/blink/renderer/core/css/parser/container_query_parser.h"
 #include "third_party/blink/renderer/core/css/parser/css_parser.h"
 #include "third_party/blink/renderer/core/css/parser/css_parser_context.h"
@@ -59,19 +69,25 @@
 #include "third_party/blink/renderer/core/css/parser/css_parser_token_stream.h"
 #include "third_party/blink/renderer/core/css/parser/css_supports_parser.h"
 #include "third_party/blink/renderer/core/css/parser/css_tokenizer.h"
+#include "third_party/blink/renderer/core/css/parser/navigation_parser.h"
 #include "third_party/blink/renderer/core/css/style_rule_counter_style.h"
 #include "third_party/blink/renderer/core/css/style_rule_font_feature_values.h"
 #include "third_party/blink/renderer/core/css/style_rule_font_palette_values.h"
+#include "third_party/blink/renderer/core/css/style_rule_function_declarations.h"
 #include "third_party/blink/renderer/core/css/style_rule_import.h"
 #include "third_party/blink/renderer/core/css/style_rule_keyframe.h"
+#include "third_party/blink/renderer/core/css/style_rule_location.h"
 #include "third_party/blink/renderer/core/css/style_rule_namespace.h"
 #include "third_party/blink/renderer/core/css/style_rule_nested_declarations.h"
 #include "third_party/blink/renderer/core/css/style_rule_view_transition.h"
 #include "third_party/blink/renderer/core/css/style_sheet_contents.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/frame/web_feature.h"
+#include "third_party/blink/renderer/core/url_pattern/url_pattern.h"
+#include "third_party/blink/renderer/platform/heap/visitor.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/wtf/size_assertions.h"
+#include "third_party/blink/renderer/platform/wtf/wtf_size_t.h"
 
 namespace blink {
 
@@ -113,6 +129,12 @@ void StyleRuleBase::Trace(Visitor* visitor) const {
     case kProperty:
       To<StyleRuleProperty>(this)->TraceAfterDispatch(visitor);
       return;
+    case kLocation:
+      To<StyleRuleLocation>(this)->TraceAfterDispatch(visitor);
+      return;
+    case kNavigation:
+      To<StyleRuleNavigation>(this)->TraceAfterDispatch(visitor);
+      return;
     case kFontFace:
       To<StyleRuleFontFace>(this)->TraceAfterDispatch(visitor);
       return;
@@ -130,6 +152,9 @@ void StyleRuleBase::Trace(Visitor* visitor) const {
       return;
     case kNestedDeclarations:
       To<StyleRuleNestedDeclarations>(this)->TraceAfterDispatch(visitor);
+      return;
+    case kFunctionDeclarations:
+      To<StyleRuleFunctionDeclarations>(this)->TraceAfterDispatch(visitor);
       return;
     case kScope:
       To<StyleRuleScope>(this)->TraceAfterDispatch(visitor);
@@ -173,11 +198,23 @@ void StyleRuleBase::Trace(Visitor* visitor) const {
     case kMixin:
       To<StyleRuleMixin>(this)->TraceAfterDispatch(visitor);
       return;
+    case kResult:
+      To<StyleRuleResult>(this)->TraceAfterDispatch(visitor);
+      return;
     case kApplyMixin:
       To<StyleRuleApplyMixin>(this)->TraceAfterDispatch(visitor);
       return;
+    case kContents:
+      To<StyleRuleContentsStatement>(this)->TraceAfterDispatch(visitor);
+      return;
     case kPositionTry:
       To<StyleRulePositionTry>(this)->TraceAfterDispatch(visitor);
+      return;
+    case kCustomMedia:
+      To<StyleRuleCustomMedia>(this)->TraceAfterDispatch(visitor);
+      return;
+    case kPrivate:
+      To<StyleRule>(this)->TraceAfterDispatch(visitor);
       return;
   }
   DUMP_WILL_BE_NOTREACHED();
@@ -200,6 +237,12 @@ void StyleRuleBase::FinalizeGarbageCollectedObject() {
     case kProperty:
       To<StyleRuleProperty>(this)->~StyleRuleProperty();
       return;
+    case kLocation:
+      To<StyleRuleLocation>(this)->~StyleRuleLocation();
+      return;
+    case kNavigation:
+      To<StyleRuleNavigation>(this)->~StyleRuleNavigation();
+      return;
     case kFontFace:
       To<StyleRuleFontFace>(this)->~StyleRuleFontFace();
       return;
@@ -217,6 +260,9 @@ void StyleRuleBase::FinalizeGarbageCollectedObject() {
       return;
     case kNestedDeclarations:
       To<StyleRuleNestedDeclarations>(this)->~StyleRuleNestedDeclarations();
+      return;
+    case kFunctionDeclarations:
+      To<StyleRuleFunctionDeclarations>(this)->~StyleRuleFunctionDeclarations();
       return;
     case kScope:
       To<StyleRuleScope>(this)->~StyleRuleScope();
@@ -260,69 +306,24 @@ void StyleRuleBase::FinalizeGarbageCollectedObject() {
     case kMixin:
       To<StyleRuleMixin>(this)->~StyleRuleMixin();
       return;
+    case kResult:
+      To<StyleRuleResult>(this)->~StyleRuleResult();
+      return;
     case kApplyMixin:
       To<StyleRuleApplyMixin>(this)->~StyleRuleApplyMixin();
+      return;
+    case kContents:
+      To<StyleRuleContentsStatement>(this)->~StyleRuleContentsStatement();
       return;
     case kPositionTry:
       To<StyleRulePositionTry>(this)->~StyleRulePositionTry();
       return;
-  }
-  NOTREACHED();
-}
-
-StyleRuleBase* StyleRuleBase::Copy() const {
-  switch (GetType()) {
-    case kStyle:
-      return To<StyleRule>(this)->Copy();
-    case kPage:
-      return To<StyleRulePage>(this)->Copy();
-    case kPageMargin:
-      return To<StyleRulePageMargin>(this)->Copy();
-    case kProperty:
-      return To<StyleRuleProperty>(this)->Copy();
-    case kFontFace:
-      return To<StyleRuleFontFace>(this)->Copy();
-    case kFontPaletteValues:
-      return To<StyleRuleFontPaletteValues>(this)->Copy();
-    case kFontFeatureValues:
-      return To<StyleRuleFontFeatureValues>(this)->Copy();
-    case kFontFeature:
-      return To<StyleRuleFontFeature>(this)->Copy();
-    case kMedia:
-      return To<StyleRuleMedia>(this)->Copy();
-    case kNestedDeclarations:
-      return To<StyleRuleNestedDeclarations>(this)->Copy();
-    case kScope:
-      return To<StyleRuleScope>(this)->Copy();
-    case kSupports:
-      return To<StyleRuleSupports>(this)->Copy();
-    case kImport:
-      // FIXME: Copy import rules.
-      NOTREACHED();
-    case kKeyframes:
-      return To<StyleRuleKeyframes>(this)->Copy();
-    case kLayerBlock:
-      return To<StyleRuleLayerBlock>(this)->Copy();
-    case kLayerStatement:
-      return To<StyleRuleLayerStatement>(this)->Copy();
-    case kNamespace:
-      return To<StyleRuleNamespace>(this)->Copy();
-    case kCharset:
-    case kKeyframe:
-    case kFunction:
-    case kMixin:
-    case kApplyMixin:
-      NOTREACHED();
-    case kContainer:
-      return To<StyleRuleContainer>(this)->Copy();
-    case kCounterStyle:
-      return To<StyleRuleCounterStyle>(this)->Copy();
-    case kStartingStyle:
-      return To<StyleRuleStartingStyle>(this)->Copy();
-    case kViewTransition:
-      return To<StyleRuleViewTransition>(this)->Copy();
-    case kPositionTry:
-      return To<StyleRulePositionTry>(this)->Copy();
+    case kCustomMedia:
+      To<StyleRuleCustomMedia>(this)->~StyleRuleCustomMedia();
+      return;
+    case kPrivate:
+      To<StyleRule>(this)->~StyleRule();
+      return;
   }
   NOTREACHED();
 }
@@ -350,6 +351,14 @@ CSSRule* StyleRuleBase::CreateCSSOMWrapper(wtf_size_t position_hint,
       rule = MakeGarbageCollected<CSSMarginRule>(To<StyleRulePageMargin>(self),
                                                  parent_sheet);
       break;
+    case kLocation:
+      rule = MakeGarbageCollected<CSSLocationRule>(To<StyleRuleLocation>(self),
+                                                   parent_sheet);
+      break;
+    case kNavigation:
+      rule = MakeGarbageCollected<CSSNavigationRule>(
+          To<StyleRuleNavigation>(self), parent_sheet);
+      break;
     case kProperty:
       rule = MakeGarbageCollected<CSSPropertyRule>(To<StyleRuleProperty>(self),
                                                    parent_sheet);
@@ -373,6 +382,14 @@ CSSRule* StyleRuleBase::CreateCSSOMWrapper(wtf_size_t position_hint,
     case kNestedDeclarations:
       rule = MakeGarbageCollected<CSSNestedDeclarationsRule>(
           To<StyleRuleNestedDeclarations>(self), parent_sheet);
+      break;
+    case kFunctionDeclarations:
+      rule = MakeGarbageCollected<CSSFunctionDeclarationsRule>(
+          To<StyleRuleFunctionDeclarations>(self), parent_sheet);
+      break;
+    case kFunction:
+      rule = MakeGarbageCollected<CSSFunctionRule>(To<StyleRuleFunction>(self),
+                                                   parent_sheet);
       break;
     case kScope:
       rule = MakeGarbageCollected<CSSScopeRule>(To<StyleRuleScope>(self),
@@ -422,12 +439,36 @@ CSSRule* StyleRuleBase::CreateCSSOMWrapper(wtf_size_t position_hint,
       rule = MakeGarbageCollected<CSSPositionTryRule>(
           To<StyleRulePositionTry>(self), parent_sheet);
       break;
+    case kCustomMedia:
+      rule = MakeGarbageCollected<CSSCustomMediaRule>(
+          To<StyleRuleCustomMedia>(self), parent_sheet);
+      break;
+    case kMixin:
+      rule = MakeGarbageCollected<CSSMixinRule>(To<StyleRuleMixin>(self),
+                                                parent_sheet);
+      break;
+    case kResult:
+      rule = MakeGarbageCollected<CSSResultRule>(To<StyleRuleResult>(self),
+                                                 parent_sheet);
+      break;
+    case kPrivate: {
+      DCHECK(parent_rule);
+      CSSStyleSheet* containing_sheet = parent_rule->parentStyleSheet();
+      rule = MakeGarbageCollected<CSSPrivateRule>(To<StyleRule>(self),
+                                                  containing_sheet);
+      break;
+    }
+    case kApplyMixin:
+      rule = MakeGarbageCollected<CSSApplyMixinRule>(
+          To<StyleRuleApplyMixin>(self), parent_sheet);
+      break;
+    case kContents:
+      rule = MakeGarbageCollected<CSSContentsMixinRule>(
+          To<StyleRuleContentsStatement>(self), parent_sheet);
+      break;
     case kFontFeature:
     case kKeyframe:
     case kCharset:
-    case kFunction:
-    case kMixin:
-    case kApplyMixin:
       NOTREACHED();
   }
   if (parent_rule) {
@@ -443,15 +484,22 @@ unsigned StyleRule::AverageSizeInBytes() {
 
 StyleRule::StyleRule(base::PassKey<StyleRule>,
                      base::span<CSSSelector> selector_vector,
-                     CSSPropertyValueSet* properties)
-    : StyleRuleBase(kStyle), properties_(properties) {
+                     CSSPropertyValueSet* properties,
+                     const MixinParameterBindings* mixin_parameter_bindings)
+    : StyleRuleBase(kStyle),
+      properties_(properties),
+      mixin_parameter_bindings_(mixin_parameter_bindings) {
   CSSSelectorList::AdoptSelectorVector(selector_vector, SelectorArray());
 }
 
 StyleRule::StyleRule(base::PassKey<StyleRule>,
                      base::span<CSSSelector> selector_vector,
-                     CSSLazyPropertyParser* lazy_property_parser)
-    : StyleRuleBase(kStyle), lazy_property_parser_(lazy_property_parser) {
+                     CSSLazyParsingState* lazy_state,
+                     wtf_size_t lazy_offset)
+    : StyleRuleBase(kStyle),
+      lazy_state_(lazy_state),
+      lazy_offset_(lazy_offset) {
+  DCHECK(lazy_state);
   CSSSelectorList::AdoptSelectorVector(selector_vector, SelectorArray());
 }
 
@@ -466,38 +514,28 @@ StyleRule::StyleRule(base::PassKey<StyleRule>,
                      StyleRule&& other)
     : StyleRuleBase(kStyle),
       properties_(other.properties_),
-      lazy_property_parser_(other.lazy_property_parser_),
-      child_rules_(std::move(other.child_rules_)) {
+      lazy_state_(other.lazy_state_),
+      child_rules_(std::move(other.child_rules_)),
+      lazy_offset_(other.lazy_offset_) {
   CSSSelectorList::AdoptSelectorVector(selector_vector, SelectorArray());
 }
 
+StyleRule::StyleRule(base::PassKey<StyleRule>, CSSPropertyValueSet* properties)
+    : StyleRuleBase(kPrivate), properties_(properties) {}
+
 const CSSPropertyValueSet& StyleRule::Properties() const {
   if (!properties_) {
-    properties_ = lazy_property_parser_->ParseProperties();
-    lazy_property_parser_.Clear();
+    properties_ = CSSParserImpl::ParseDeclarationListForLazyStyle(
+        lazy_state_->SheetText(), lazy_offset_, lazy_state_->Context());
+    lazy_state_.Clear();
   }
   return *properties_;
 }
 
-StyleRule::StyleRule(const StyleRule& other, size_t flattened_size)
-    : StyleRuleBase(kStyle), properties_(other.Properties().MutableCopy()) {
-  for (unsigned i = 0; i < flattened_size; ++i) {
-    new (&SelectorArray()[i]) CSSSelector(other.SelectorArray()[i]);
-  }
-  if (other.child_rules_ != nullptr) {
-    // Since we are getting copied, we also need to copy any child rules
-    // so that both old and new can be freely mutated. This also
-    // parses them eagerly (see comment in StyleSheetContents'
-    // copy constructor).
-    child_rules_ = MakeGarbageCollected<HeapVector<Member<StyleRuleBase>>>();
-    child_rules_->ReserveInitialCapacity(other.child_rules_->size());
-    for (const StyleRuleBase* child_rule : *other.child_rules_) {
-      child_rules_->push_back(child_rule->Copy());
-    }
-  }
-}
-
 StyleRule::~StyleRule() {
+  if (IsPrivateRule()) {
+    return;
+  }
   // Clean up any RareData that the selectors may be owning.
   CSSSelector* selector = SelectorArray();
   for (;;) {
@@ -505,9 +543,8 @@ StyleRule::~StyleRule() {
     selector->~CSSSelector();
     if (is_last) {
       break;
-    } else {
-      ++selector;
     }
+    UNSAFE_BUFFERS(++selector);
   }
 }
 
@@ -519,82 +556,289 @@ MutableCSSPropertyValueSet& StyleRule::MutableProperties() {
   return *To<MutableCSSPropertyValueSet>(properties_.Get());
 }
 
-bool StyleRule::PropertiesHaveFailedOrCanceledSubresources() const {
-  return properties_ && properties_->HasFailedOrCanceledSubresources();
+wtf_size_t StyleRule::ReplaceChildRuleIfExists(StyleRuleBase* old_rule,
+                                               StyleRuleBase* new_rule,
+                                               wtf_size_t position_hint) {
+  if (child_rules_) {
+    return ReplaceStyleRuleInVector(old_rule, new_rule, position_hint,
+                                    *child_rules_);
+  }
+  return std::numeric_limits<wtf_size_t>::max();  // Not found.
+}
+
+void StyleRule::WrapperInsertRule(CSSStyleSheet* parent_sheet,
+                                  unsigned index,
+                                  StyleRuleBase* rule) {
+  EnsureChildRules();
+  child_rules_->insert(index, rule);
+  if (parent_sheet) {
+    parent_sheet->Contents()->NotifyRuleChanged(rule);
+  }
+}
+
+void StyleRule::WrapperRemoveRule(CSSStyleSheet* parent_sheet, unsigned index) {
+  if (parent_sheet) {
+    parent_sheet->Contents()->NotifyRuleChanged((*child_rules_)[index]);
+  }
+  child_rules_->erase(UNSAFE_BUFFERS(child_rules_->begin() + index));
+}
+
+bool StyleRule::PropertiesHaveFailedOrCanceledSubresources(
+    ResourceFetcher* fetcher) const {
+  return properties_ && properties_->HasFailedOrCanceledSubresources(fetcher);
 }
 
 bool StyleRule::HasParsedProperties() const {
-  // StyleRule should only have one of {lazy_property_parser_, properties_} set.
-  DCHECK(lazy_property_parser_ || properties_);
-  DCHECK(!lazy_property_parser_ || !properties_);
-  return !lazy_property_parser_;
+  // StyleRule should only have one of {lazy_state_, properties_} set.
+  DCHECK(lazy_state_ || properties_);
+  DCHECK(!lazy_state_ || !properties_);
+  return !lazy_state_;
 }
 
 void StyleRule::TraceAfterDispatch(blink::Visitor* visitor) const {
   visitor->Trace(properties_);
-  visitor->Trace(lazy_property_parser_);
+  visitor->Trace(lazy_state_);
   visitor->Trace(child_rules_);
+  visitor->Trace(mixin_parameter_bindings_);
 
-  const CSSSelector* current = SelectorArray();
-  do {
-    visitor->Trace(*current);
-  } while (!(current++)->IsLastInSelectorList());
+  if (!IsPrivateRule()) {
+    const CSSSelector* current = SelectorArray();
+    do {
+      visitor->Trace(*current);
+    } while (!(UNSAFE_BUFFERS(current++))->IsLastInSelectorListForOilpan());
+  }
 
   StyleRuleBase::TraceAfterDispatch(visitor);
 }
 
-void StyleRuleBase::Reparent(StyleRule* new_parent) {
+namespace {
+
+HeapVector<Member<StyleRuleBase>> CloneRules(
+    const HeapVector<Member<StyleRuleBase>>& old_rules,
+    StyleRule* new_parent,
+    const MixinParameterBindings* mixin_parameter_bindings) {
+  HeapVector<Member<StyleRuleBase>> result;
+  for (StyleRuleBase* old_rule : old_rules) {
+    result.push_back(old_rule->Clone(new_parent, mixin_parameter_bindings));
+  }
+  return result;
+}
+
+template <typename T>
+StyleRuleBase* CloneGroupRule(
+    T* group_rule,
+    StyleRule* new_parent,
+    const MixinParameterBindings* mixin_parameter_bindings) {
+  return MakeGarbageCollected<T>(
+      *group_rule, CloneRules(group_rule->ChildRules(), new_parent,
+                              mixin_parameter_bindings));
+}
+
+HeapVector<CSSSelector> CloneSelectorListWithDummyFallback(
+    StyleRule* new_parent) {
+  if (new_parent) {
+    return CSSSelectorList::Copy(new_parent->FirstSelector());
+  }
+  // A StyleRule cannot have an empty selector; create a dummy.
+  HeapVector<CSSSelector> selectors;
+  selectors.emplace_back(/*parent_rule=*/nullptr, /*is_implicit=*/true);
+  selectors.back().SetLastInSelectorList(true);
+  selectors.back().SetLastInComplexSelector(true);
+  return selectors;
+}
+
+}  // namespace
+
+StyleRuleBase* StyleRuleBase::Clone(
+    StyleRule* new_parent,
+    const MixinParameterBindings* mixin_parameter_bindings) {
   switch (GetType()) {
-    case kStyle:
-      CSSSelectorList::Reparent(To<StyleRule>(this)->SelectorArray(),
-                                new_parent);
-      break;
-    case kScope:
+    case kStyle: {
+      HeapVector<CSSSelector> selectors;
+      CSSSelectorList::Renest(To<StyleRule>(this)->FirstSelector(), new_parent,
+                              selectors);
+      auto* new_rule = StyleRule::Create(
+          selectors, To<StyleRule>(this)->Properties().ImmutableCopyIfNeeded(),
+          mixin_parameter_bindings);
+      if (GCedHeapVector<Member<StyleRuleBase>>* child_rules =
+              To<StyleRule>(this)->ChildRules()) {
+        for (StyleRuleBase* child_rule : *child_rules) {
+          new_rule->AddChildRule(
+              child_rule->Clone(new_rule, mixin_parameter_bindings));
+        }
+      }
+      return new_rule;
+    }
+    case kScope: {
+      const StyleScope* old_style_scope =
+          &To<StyleRuleScope>(this)->GetStyleScope();
+      const StyleScope* new_style_scope = old_style_scope->Clone(new_parent);
+      CHECK(new_style_scope);
+      HeapVector<Member<StyleRuleBase>> new_child_rules = CloneRules(
+          To<StyleRuleScope>(this)->ChildRules(),
+          new_style_scope->RuleForNesting(), mixin_parameter_bindings);
+      return MakeGarbageCollected<StyleRuleScope>(*new_style_scope,
+                                                  std::move(new_child_rules));
+    }
     case kLayerBlock:
-    case kContainer:
+      return CloneGroupRule(To<StyleRuleLayerBlock>(this), new_parent,
+                            mixin_parameter_bindings);
+    case kContainer: {
+      StyleRuleContainer* container_rule = To<StyleRuleContainer>(this);
+      return MakeGarbageCollected<StyleRuleContainer>(
+          *MakeGarbageCollected<ContainerQuerySet>(
+              container_rule->GetContainerQuerySet()),
+          CloneRules(container_rule->ChildRules(), new_parent,
+                     mixin_parameter_bindings));
+    }
     case kMedia:
+      return CloneGroupRule(To<StyleRuleMedia>(this), new_parent,
+                            mixin_parameter_bindings);
+    case kLocation:
+      return MakeGarbageCollected<StyleRuleLocation>(
+          To<StyleRuleLocation>(*this));
+    case kNavigation:
+      return CloneGroupRule(To<StyleRuleNavigation>(this), new_parent,
+                            mixin_parameter_bindings);
     case kSupports:
+      return CloneGroupRule(To<StyleRuleSupports>(this), new_parent,
+                            mixin_parameter_bindings);
     case kStartingStyle:
-      for (StyleRuleBase* child :
-           DynamicTo<StyleRuleGroup>(this)->ChildRules()) {
-        child->Reparent(new_parent);
-      }
-      break;
-    case kPage:
-      for (StyleRuleBase* child :
-           DynamicTo<StyleRulePage>(this)->ChildRules()) {
-        child->Reparent(new_parent);
-      }
-      break;
+      return CloneGroupRule(To<StyleRuleStartingStyle>(this), new_parent,
+                            mixin_parameter_bindings);
+    case kPage: {
+      return MakeGarbageCollected<StyleRulePage>(
+          To<StyleRulePage>(this)->SelectorList()->Renest(new_parent),
+          To<StyleRulePage>(this)->Properties().ImmutableCopyIfNeeded(),
+          CloneRules(To<StyleRulePage>(this)->ChildRules(), new_parent,
+                     mixin_parameter_bindings));
+    }
     case kMixin:
+      return CloneGroupRule(To<StyleRuleMixin>(this), new_parent,
+                            mixin_parameter_bindings);
+    case kResult:
+      return CloneGroupRule(To<StyleRuleResult>(this), new_parent,
+                            mixin_parameter_bindings);
     case kApplyMixin:
-      // The parent pointers in mixins don't really matter;
-      // they are always replaced during application anyway.
-      break;
-    case kNestedDeclarations:
-      // CSSNestedDeclarations rules hold a *copy* of their parent
-      // selector instead of just referencing them with '&'.
-      DynamicTo<StyleRuleNestedDeclarations>(this)->ReplaceSelectorList(
-          new_parent->SelectorArray());
-      break;
-    case kPageMargin:
+      return CloneGroupRule(To<StyleRuleApplyMixin>(this), new_parent,
+                            mixin_parameter_bindings);
+    case kContents:
+      return CloneGroupRule(To<StyleRuleContentsStatement>(this), new_parent,
+                            mixin_parameter_bindings);
+    case kNestedDeclarations: {
+      auto* nested_declarations_rule = To<StyleRuleNestedDeclarations>(this);
+      HeapVector<CSSSelector> selectors;
+      StyleRule* old_inner_rule = nested_declarations_rule->InnerStyleRule();
+      // Nested declaration rules are different from regular nested style rules,
+      // since they don't refer to their parent rule with any '&' selector.
+      // Instead the outer selector list is *copied* parse-time. Now that we're
+      // being re-nested, we need to create a new StyleRuleNestedDeclarations
+      // rule, again with a copy of the new parent rule's selector list.
+      //
+      // The copying behavior does not apply to nested declaration rules held
+      // by @scope rules, however, since they always just behave like
+      // :where(:scope).
+      if (nested_declarations_rule->NestingType() == CSSNestingType::kScope) {
+        selectors = CSSSelectorList::Copy(old_inner_rule->FirstSelector());
+      } else {
+        selectors = CloneSelectorListWithDummyFallback(new_parent);
+      }
+      auto* new_inner_rule = StyleRule::Create(
+          selectors, old_inner_rule->Properties().ImmutableCopyIfNeeded(),
+          mixin_parameter_bindings);
+      return MakeGarbageCollected<StyleRuleNestedDeclarations>(
+          nested_declarations_rule->NestingType(), new_inner_rule);
+    }
+    case kFunctionDeclarations:
+      return MakeGarbageCollected<StyleRuleFunctionDeclarations>(
+          To<StyleRuleFunctionDeclarations>(*this));
+    case kFunction: {
+      StyleRuleFunction* function_rule = To<StyleRuleFunction>(this);
+      HeapVector<Member<StyleRuleBase>> result = CloneRules(
+          function_rule->ChildRules(), new_parent, mixin_parameter_bindings);
+      return MakeGarbageCollected<StyleRuleFunction>(
+          function_rule->Name(), function_rule->GetParameters(),
+          std::move(result), function_rule->GetReturnType());
+    }
     case kProperty:
+      return MakeGarbageCollected<StyleRuleProperty>(
+          To<StyleRuleProperty>(*this));
+    case kPageMargin:
+      return MakeGarbageCollected<StyleRulePageMargin>(
+          To<StyleRulePageMargin>(*this));
     case kFontFace:
+      return MakeGarbageCollected<StyleRuleFontFace>(
+          To<StyleRuleFontFace>(*this));
     case kFontPaletteValues:
+      return MakeGarbageCollected<StyleRuleFontPaletteValues>(
+          To<StyleRuleFontPaletteValues>(*this));
     case kFontFeatureValues:
+      return MakeGarbageCollected<StyleRuleFontFeatureValues>(
+          To<StyleRuleFontFeatureValues>(*this));
     case kFontFeature:
+      return MakeGarbageCollected<StyleRuleFontFeature>(
+          To<StyleRuleFontFeature>(*this));
     case kImport:
-    case kKeyframes:
+      return MakeGarbageCollected<StyleRuleImport>(To<StyleRuleImport>(*this));
+    case kKeyframes: {
+      StyleRuleKeyframes* keyframes_rule = To<StyleRuleKeyframes>(this);
+      HeapVector<Member<StyleRuleKeyframe>> new_keyframes;
+      for (const Member<StyleRuleKeyframe>& keyframe :
+           keyframes_rule->Keyframes()) {
+        new_keyframes.push_back(To<StyleRuleKeyframe>(
+            keyframe->Clone(new_parent, mixin_parameter_bindings)));
+      }
+      return MakeGarbageCollected<StyleRuleKeyframes>(
+          std::move(new_keyframes), keyframes_rule->GetName(),
+          keyframes_rule->Version(), keyframes_rule->IsVendorPrefixed());
+    }
     case kLayerStatement:
+      return MakeGarbageCollected<StyleRuleLayerStatement>(
+          To<StyleRuleLayerStatement>(*this));
     case kNamespace:
-    case kCounterStyle:
-    case kKeyframe:
+      return MakeGarbageCollected<StyleRuleNamespace>(
+          To<StyleRuleNamespace>(*this));
+    case kCounterStyle: {
+      auto* counter_style = To<StyleRuleCounterStyle>(this);
+      return MakeGarbageCollected<StyleRuleCounterStyle>(
+          counter_style->GetName(),
+          counter_style->Properties().ImmutableCopyIfNeeded());
+    }
+    case kKeyframe: {
+      auto* keyframe_rule = To<StyleRuleKeyframe>(this);
+      std::unique_ptr<Vector<KeyframeOffset>> keys =
+          std::make_unique<Vector<KeyframeOffset>>(keyframe_rule->Keys());
+      return MakeGarbageCollected<StyleRuleKeyframe>(
+          std::move(keys), keyframe_rule->Properties().ImmutableCopyIfNeeded());
+    }
     case kCharset:
+      return MakeGarbageCollected<StyleRuleCharset>(
+          To<StyleRuleCharset>(*this));
     case kViewTransition:
-    case kFunction:
-    case kPositionTry:
-      // Cannot have any child rules.
-      break;
+      return MakeGarbageCollected<StyleRuleViewTransition>(
+          To<StyleRuleViewTransition>(*this));
+    case kPositionTry: {
+      auto* position_try = To<StyleRulePositionTry>(this);
+      return MakeGarbageCollected<StyleRulePositionTry>(
+          position_try->Name(),
+          position_try->Properties().ImmutableCopyIfNeeded());
+    }
+    case kCustomMedia:
+      return MakeGarbageCollected<StyleRuleCustomMedia>(
+          To<StyleRuleCustomMedia>(*this));
+    case kPrivate: {
+      auto* private_rule = To<StyleRule>(this);
+      auto* new_rule = StyleRule::CreatePrivateRule(
+          private_rule->Properties().ImmutableCopyIfNeeded());
+      if (GCedHeapVector<Member<StyleRuleBase>>* child_rules =
+              private_rule->ChildRules()) {
+        for (StyleRuleBase* child_rule : *child_rules) {
+          new_rule->AddChildRule(
+              child_rule->Clone(new_parent, mixin_parameter_bindings));
+        }
+      }
+      return new_rule;
+    }
   }
 }
 
@@ -639,7 +883,6 @@ bool StyleRuleProperty::SetNameText(const ExecutionContext* execution_context,
 
 void StyleRuleProperty::TraceAfterDispatch(blink::Visitor* visitor) const {
   visitor->Trace(properties_);
-  visitor->Trace(layer_);
   StyleRuleBase::TraceAfterDispatch(visitor);
 }
 
@@ -659,7 +902,6 @@ MutableCSSPropertyValueSet& StyleRuleFontFace::MutableProperties() {
 
 void StyleRuleFontFace::TraceAfterDispatch(blink::Visitor* visitor) const {
   visitor->Trace(properties_);
-  visitor->Trace(layer_);
   StyleRuleBase::TraceAfterDispatch(visitor);
 }
 
@@ -667,45 +909,20 @@ StyleRuleScope::StyleRuleScope(const StyleScope& style_scope,
                                HeapVector<Member<StyleRuleBase>> rules)
     : StyleRuleGroup(kScope, std::move(rules)), style_scope_(&style_scope) {}
 
-StyleRuleScope::StyleRuleScope(const StyleRuleScope& other)
-    : StyleRuleGroup(other),
-      style_scope_(MakeGarbageCollected<StyleScope>(*other.style_scope_)) {}
-
 void StyleRuleScope::TraceAfterDispatch(blink::Visitor* visitor) const {
   visitor->Trace(style_scope_);
   StyleRuleGroup::TraceAfterDispatch(visitor);
-}
-
-void StyleRuleScope::SetPreludeText(const ExecutionContext* execution_context,
-                                    String value,
-                                    CSSNestingType nesting_type,
-                                    StyleRule* parent_rule_for_nesting,
-                                    bool is_within_scope,
-                                    StyleSheetContents* style_sheet) {
-  auto* parser_context =
-      MakeGarbageCollected<CSSParserContext>(*execution_context);
-  CSSParserTokenStream stream(value);
-
-  style_scope_ =
-      StyleScope::Parse(stream, parser_context, nesting_type,
-                        parent_rule_for_nesting, is_within_scope, style_sheet);
-  if (!stream.AtEnd()) {
-    style_scope_ = nullptr;
-  }
-
-  // Reparent rules within the @scope's body.
-  Reparent(style_scope_->RuleForNesting());
 }
 
 StyleRuleGroup::StyleRuleGroup(RuleType type,
                                HeapVector<Member<StyleRuleBase>> rules)
     : StyleRuleBase(type), child_rules_(std::move(rules)) {}
 
-StyleRuleGroup::StyleRuleGroup(const StyleRuleGroup& group_rule)
-    : StyleRuleBase(group_rule), child_rules_(group_rule.child_rules_.size()) {
-  for (unsigned i = 0; i < child_rules_.size(); ++i) {
-    child_rules_[i] = group_rule.child_rules_[i]->Copy();
-  }
+wtf_size_t StyleRuleGroup::ReplaceChildRuleIfExists(StyleRuleBase* old_rule,
+                                                    StyleRuleBase* new_rule,
+                                                    wtf_size_t position_hint) {
+  return ReplaceStyleRuleInVector(old_rule, new_rule, position_hint,
+                                  child_rules_);
 }
 
 void StyleRuleGroup::WrapperInsertRule(CSSStyleSheet* parent_sheet,
@@ -744,12 +961,14 @@ String StyleRuleBase::LayerNameAsString(
 }
 
 StyleRuleLayerBlock::StyleRuleLayerBlock(
-    LayerName&& name,
+    LayerName name,
     HeapVector<Member<StyleRuleBase>> rules)
     : StyleRuleGroup(kLayerBlock, std::move(rules)), name_(std::move(name)) {}
 
-StyleRuleLayerBlock::StyleRuleLayerBlock(const StyleRuleLayerBlock& other) =
-    default;
+StyleRuleLayerBlock::StyleRuleLayerBlock(
+    const StyleRuleLayerBlock& other,
+    HeapVector<Member<StyleRuleBase>> rules)
+    : StyleRuleLayerBlock(other.name_, std::move(rules)) {}
 
 void StyleRuleLayerBlock::TraceAfterDispatch(blink::Visitor* visitor) const {
   StyleRuleGroup::TraceAfterDispatch(visitor);
@@ -778,17 +997,12 @@ Vector<String> StyleRuleLayerStatement::GetNamesAsStrings() const {
   return result;
 }
 
-StyleRulePage::StyleRulePage(CSSSelectorList* selector_list,
+StyleRulePage::StyleRulePage(const CSSSelectorList* selector_list,
                              CSSPropertyValueSet* properties,
                              HeapVector<Member<StyleRuleBase>> child_rules)
     : StyleRuleGroup(kPage, std::move(child_rules)),
       properties_(properties),
       selector_list_(selector_list) {}
-
-StyleRulePage::StyleRulePage(const StyleRulePage& page_rule)
-    : StyleRuleGroup(page_rule),
-      properties_(page_rule.properties_->MutableCopy()),
-      selector_list_(page_rule.selector_list_->Copy()) {}
 
 MutableCSSPropertyValueSet& StyleRulePage::MutableProperties() {
   if (!properties_->IsMutable()) {
@@ -799,7 +1013,6 @@ MutableCSSPropertyValueSet& StyleRulePage::MutableProperties() {
 
 void StyleRulePage::TraceAfterDispatch(blink::Visitor* visitor) const {
   visitor->Trace(properties_);
-  visitor->Trace(layer_);
   visitor->Trace(selector_list_);
   StyleRuleGroup::TraceAfterDispatch(visitor);
 }
@@ -811,6 +1024,7 @@ StyleRulePageMargin::StyleRulePageMargin(CSSAtRuleID id,
 StyleRulePageMargin::StyleRulePageMargin(
     const StyleRulePageMargin& page_margin_rule)
     : StyleRuleBase(page_margin_rule),
+      id_(page_margin_rule.id_),
       properties_(page_margin_rule.properties_->MutableCopy()) {}
 
 MutableCSSPropertyValueSet& StyleRulePageMargin::MutableProperties() {
@@ -834,12 +1048,13 @@ StyleRuleCondition::StyleRuleCondition(RuleType type,
                                        HeapVector<Member<StyleRuleBase>> rules)
     : StyleRuleGroup(type, std::move(rules)), condition_text_(condition_text) {}
 
-StyleRuleCondition::StyleRuleCondition(
-    const StyleRuleCondition& condition_rule) = default;
-
 StyleRuleMedia::StyleRuleMedia(const MediaQuerySet* media,
                                HeapVector<Member<StyleRuleBase>> rules)
     : StyleRuleCondition(kMedia, std::move(rules)), media_queries_(media) {}
+
+StyleRuleMedia::StyleRuleMedia(const StyleRuleMedia& other,
+                               HeapVector<Member<StyleRuleBase>> rules)
+    : StyleRuleMedia(other.media_queries_, std::move(rules)) {}
 
 void StyleRuleMedia::TraceAfterDispatch(blink::Visitor* visitor) const {
   StyleRuleCondition::TraceAfterDispatch(visitor);
@@ -852,12 +1067,15 @@ StyleRuleSupports::StyleRuleSupports(const String& condition_text,
     : StyleRuleCondition(kSupports, condition_text, std::move(rules)),
       condition_is_supported_(condition_is_supported) {}
 
-StyleRuleSupports::StyleRuleSupports(const StyleRuleSupports& supports_rule)
-    : StyleRuleCondition(supports_rule),
-      condition_is_supported_(supports_rule.condition_is_supported_) {}
+StyleRuleSupports::StyleRuleSupports(const StyleRuleSupports& other,
+                                     HeapVector<Member<StyleRuleBase>> rules)
+    : StyleRuleSupports(other.condition_text_,
+                        other.condition_is_supported_,
+                        std::move(rules)) {}
 
 void StyleRuleSupports::SetConditionText(
     const ExecutionContext* execution_context,
+    StyleSheetContents* parent_sheet_contents,
     String value) {
   CSSParserTokenStream stream(value);
   auto* context = MakeGarbageCollected<CSSParserContext>(*execution_context);
@@ -867,77 +1085,223 @@ void StyleRuleSupports::SetConditionText(
       CSSSupportsParser::ConsumeSupportsCondition(stream, parser);
   condition_text_ = value;
   condition_is_supported_ = result == CSSSupportsParser::Result::kSupported;
+  if (parent_sheet_contents) {
+    parent_sheet_contents->NotifyRuleChanged(this);
+  }
 }
 
-StyleRuleContainer::StyleRuleContainer(ContainerQuery& container_query,
-                                       HeapVector<Member<StyleRuleBase>> rules)
+StyleRuleContainer::StyleRuleContainer(
+    const ContainerQuerySet& container_query_set,
+    HeapVector<Member<StyleRuleBase>> rules)
     : StyleRuleCondition(kContainer,
-                         container_query.ToString(),
+                         container_query_set.ToString(),
                          std::move(rules)),
-      container_query_(&container_query) {}
+      container_query_set_(&container_query_set) {}
 
-StyleRuleContainer::StyleRuleContainer(const StyleRuleContainer& container_rule)
-    : StyleRuleCondition(container_rule) {
-  DCHECK(container_rule.container_query_);
-  container_query_ =
-      MakeGarbageCollected<ContainerQuery>(*container_rule.container_query_);
-}
+StyleRuleContainer::StyleRuleContainer(const StyleRuleContainer& other,
+                                       HeapVector<Member<StyleRuleBase>> rules)
+    : StyleRuleContainer(*other.container_query_set_, std::move(rules)) {}
 
 void StyleRuleContainer::SetConditionText(
     const ExecutionContext* execution_context,
+    StyleSheetContents* parent_sheet_contents,
     String value) {
+  auto* context = MakeGarbageCollected<CSSParserContext>(*execution_context);
+
+  if (const ContainerQuerySet* container_query_set =
+          ContainerQueryParser::ParseContainerQuerySet(value, *context)) {
+    condition_text_ = container_query_set->ToString();
+    container_query_set_ = container_query_set;
+    if (parent_sheet_contents) {
+      parent_sheet_contents->NotifyRuleChanged(this);
+    }
+  }
+}
+
+void StyleRuleContainer::SetQueryText(const ExecutionContext* execution_context,
+                                      StyleSheetContents* parent_sheet_contents,
+                                      String value) {
+  const ContainerQuery* query = container_query_set_->SingleQuery();
+  if (!query) {
+    return;
+  }
   auto* context = MakeGarbageCollected<CSSParserContext>(*execution_context);
   ContainerQueryParser parser(*context);
 
-  if (const MediaQueryExpNode* exp_node = parser.ParseCondition(value)) {
+  if (const ConditionalExpNode* exp_node = parser.ParseCondition(value)) {
     condition_text_ = exp_node->Serialize();
 
-    ContainerSelector selector(container_query_->Selector().Name(), *exp_node);
-    container_query_ =
-        MakeGarbageCollected<ContainerQuery>(std::move(selector), exp_node);
+    ContainerSelector selector(query->Selector().Name(), exp_node);
+
+    HeapVector<Member<const ContainerQuery>> queries;
+    queries.push_back(
+        MakeGarbageCollected<ContainerQuery>(std::move(selector), exp_node));
+    container_query_set_ =
+        MakeGarbageCollected<ContainerQuerySet>(std::move(queries));
+    if (parent_sheet_contents) {
+      parent_sheet_contents->NotifyRuleChanged(this);
+    }
   }
 }
 
 void StyleRuleContainer::TraceAfterDispatch(blink::Visitor* visitor) const {
-  visitor->Trace(container_query_);
+  visitor->Trace(container_query_set_);
   StyleRuleCondition::TraceAfterDispatch(visitor);
+}
+
+StyleRuleNavigation::StyleRuleNavigation(
+    NavigationQuery* query,
+    HeapVector<Member<StyleRuleBase>> child_rules)
+    : StyleRuleCondition(kNavigation, std::move(child_rules)),
+      navigation_query_(query) {}
+
+StyleRuleNavigation::StyleRuleNavigation(
+    const StyleRuleNavigation& other,
+    HeapVector<Member<StyleRuleBase>> child_rules)
+    : StyleRuleCondition(kNavigation, std::move(child_rules)),
+      navigation_query_(other.navigation_query_) {}
+
+void StyleRuleNavigation::TraceAfterDispatch(Visitor* v) const {
+  v->Trace(navigation_query_);
+  StyleRuleCondition::TraceAfterDispatch(v);
+}
+
+void StyleRuleNavigation::SetConditionText(
+    const ExecutionContext* execution_context,
+    StyleSheetContents* parent_sheet_contents,
+    String value) {
+  CSSParserTokenStream stream(value);
+  NavigationQuery* query = NavigationParser::ParseQuery(stream);
+
+  if (query) {
+    navigation_query_ = query;
+    if (parent_sheet_contents) {
+      parent_sheet_contents->NotifyRuleChanged(this);
+    }
+  }
 }
 
 StyleRuleStartingStyle::StyleRuleStartingStyle(
     HeapVector<Member<StyleRuleBase>> rules)
     : StyleRuleGroup(kStartingStyle, std::move(rules)) {}
 
+void StyleRuleFunction::Parameter::Trace(blink::Visitor* visitor) const {
+  visitor->Trace(default_value);
+}
+
 StyleRuleFunction::StyleRuleFunction(
     AtomicString name,
-    Vector<StyleRuleFunction::Parameter> parameters,
-    CSSVariableData* function_body,
-    StyleRuleFunction::Type return_type)
-    : StyleRuleBase(kFunction),
+    HeapVector<StyleRuleFunction::Parameter> parameters,
+    HeapVector<Member<StyleRuleBase>> child_rules,
+    CSSSyntaxDefinition return_type)
+    : StyleRuleGroup(kFunction, std::move(child_rules)),
       name_(std::move(name)),
       parameters_(std::move(parameters)),
-      function_body_(function_body),
       return_type_(return_type) {}
 
 void StyleRuleFunction::TraceAfterDispatch(blink::Visitor* visitor) const {
-  visitor->Trace(function_body_);
-  StyleRuleBase::TraceAfterDispatch(visitor);
+  StyleRuleGroup::TraceAfterDispatch(visitor);
+  visitor->Trace(parameters_);
 }
 
-StyleRuleMixin::StyleRuleMixin(AtomicString name, StyleRule* fake_parent_rule)
-    : StyleRuleBase(kMixin),
+StyleRuleMixin::StyleRuleMixin(
+    AtomicString name,
+    HeapVector<StyleRuleFunction::Parameter> parameters,
+    HeapVector<Member<StyleRuleBase>> child_rules)
+    : StyleRuleGroup(kMixin, child_rules),
       name_(std::move(name)),
-      fake_parent_rule_(fake_parent_rule) {}
+      parameters_(std::move(parameters)) {}
+
+StyleRuleMixin::StyleRuleMixin(const StyleRuleMixin& other,
+                               HeapVector<Member<StyleRuleBase>> child_rules)
+    : StyleRuleGroup(kMixin, child_rules),
+      name_(other.name_),
+      parameters_(other.parameters_) {}
 
 void StyleRuleMixin::TraceAfterDispatch(blink::Visitor* visitor) const {
-  StyleRuleBase::TraceAfterDispatch(visitor);
-  visitor->Trace(fake_parent_rule_);
+  StyleRuleGroup::TraceAfterDispatch(visitor);
+  visitor->Trace(parameters_);
 }
 
-StyleRuleApplyMixin::StyleRuleApplyMixin(AtomicString name)
-    : StyleRuleBase(kApplyMixin), name_(std::move(name)) {}
+StyleRuleResult::StyleRuleResult(HeapVector<Member<StyleRuleBase>> child_rules)
+    : StyleRuleGroup(kResult, child_rules) {}
+
+StyleRuleResult::StyleRuleResult(const StyleRuleResult& other,
+                                 HeapVector<Member<StyleRuleBase>> child_rules)
+    : StyleRuleGroup(kResult, child_rules) {}
+
+void StyleRuleResult::TraceAfterDispatch(blink::Visitor* visitor) const {
+  StyleRuleGroup::TraceAfterDispatch(visitor);
+}
+
+StyleRuleApplyMixin::StyleRuleApplyMixin(
+    const StyleRuleApplyMixin& other,
+    HeapVector<Member<StyleRuleBase>> child_rules)
+    : StyleRuleGroup(kApplyMixin, child_rules),
+      name_(other.name_),
+      arguments_(other.arguments_),
+      has_contents_block_(other.has_contents_block_) {}
 
 void StyleRuleApplyMixin::TraceAfterDispatch(blink::Visitor* visitor) const {
+  StyleRuleGroup::TraceAfterDispatch(visitor);
+  visitor->Trace(arguments_);
+}
+
+StyleRuleContentsStatement::StyleRuleContentsStatement(
+    const StyleRuleContentsStatement& other,
+    HeapVector<Member<StyleRuleBase>> child_rules)
+    : StyleRuleGroup(kContents, child_rules) {}
+
+void StyleRuleContentsStatement::TraceAfterDispatch(
+    blink::Visitor* visitor) const {
+  StyleRuleGroup::TraceAfterDispatch(visitor);
+}
+
+StyleRuleCustomMedia::StyleRuleCustomMedia(AtomicString name,
+                                           MediaQuerySet* media_query_set)
+    : StyleRuleBase(kCustomMedia),
+      name_(std::move(name)),
+      media_query_value_(media_query_set) {
+  CHECK(media_query_set);
+}
+
+StyleRuleCustomMedia::StyleRuleCustomMedia(AtomicString name, bool value)
+    : StyleRuleBase(kCustomMedia),
+      name_(std::move(name)),
+      boolean_value_(value) {}
+
+void StyleRuleCustomMedia::TraceAfterDispatch(blink::Visitor* visitor) const {
   StyleRuleBase::TraceAfterDispatch(visitor);
+  visitor->Trace(media_query_value_);
+}
+
+uint32_t MixinParameterBindings::ComputeHash() const {
+  uint32_t hash = parent_mixin_ ? parent_mixin_->GetHash() : 1234;
+  for (const auto& [key, value] : bindings_) {
+    hash = HashInts(hash, HashInts(key.Impl()->GetHash(),
+                                   value.value ? value.value->Hash() : 5678));
+  }
+  for (const auto& [key, value] : base_locals_) {
+    hash =
+        HashInts(hash, HashInts(key.Impl()->GetHash() ^ 4321, value->Hash()));
+  }
+  return hash;
+}
+
+bool MixinParameterBindings::operator==(
+    const MixinParameterBindings& other) const {
+  if (bindings_ != other.bindings_) {
+    return false;
+  }
+  if (base_locals_ != other.base_locals_) {
+    return false;
+  }
+  return base::ValuesEquivalent(parent_mixin_, other.parent_mixin_);
+}
+
+void MixinParameterBindings::CQDependentValue::Trace(Visitor* visitor) const {
+  visitor->Trace(data);
+  visitor->Trace(container_queries);
 }
 
 }  // namespace blink

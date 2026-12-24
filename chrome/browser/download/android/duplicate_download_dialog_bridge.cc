@@ -16,17 +16,17 @@
 #include "chrome/browser/android/android_theme_resources.h"
 #include "chrome/browser/download/android/download_dialog_utils.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/grit/generated_resources.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/download_item_utils.h"
 #include "content/public/browser/web_contents.h"
+#include "third_party/jni_zero/jni_zero.h"
 #include "ui/android/window_android.h"
 #include "ui/base/l10n/l10n_util.h"
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
 #include "chrome/android/chrome_jni_headers/DuplicateDownloadDialogBridge_jni.h"
 
-using base::android::JavaParamRef;
+using base::android::JavaRef;
 
 // static
 DuplicateDownloadDialogBridge* DuplicateDownloadDialogBridge::GetInstance() {
@@ -35,8 +35,8 @@ DuplicateDownloadDialogBridge* DuplicateDownloadDialogBridge::GetInstance() {
 
 DuplicateDownloadDialogBridge::DuplicateDownloadDialogBridge() {
   JNIEnv* env = base::android::AttachCurrentThread();
-  java_object_.Reset(Java_DuplicateDownloadDialogBridge_create(
-      env, reinterpret_cast<intptr_t>(this)));
+  java_object_.Reset(
+      Java_DuplicateDownloadDialogBridge_create(env, jni_zero::MakeRaw(this)));
 }
 
 DuplicateDownloadDialogBridge::~DuplicateDownloadDialogBridge() {
@@ -51,7 +51,7 @@ void DuplicateDownloadDialogBridge::Show(
     bool duplicate_request_exists,
     content::WebContents* web_contents,
     DuplicateDownloadDialogCallback callback) {
-  DCHECK(web_contents);
+  CHECK(web_contents, base::NotFatalUntil::M161);
   JNIEnv* env = base::android::AttachCurrentThread();
   base::android::ScopedJavaLocalRef<jobject> j_otr_profile_id;
   ui::WindowAndroid* window_android = web_contents->GetTopLevelNativeWindow();
@@ -73,7 +73,7 @@ void DuplicateDownloadDialogBridge::Show(
   // Copy |callback| on the heap to pass the pointer through JNI. This callback
   // will be deleted when it's run.
   CHECK(!callback.is_null());
-  jlong callback_id = reinterpret_cast<jlong>(
+  int64_t callback_id = reinterpret_cast<int64_t>(
       new DuplicateDownloadDialogCallback(std::move(callback)));
   validator_.AddJavaCallback(callback_id);
   Java_DuplicateDownloadDialogBridge_showDialog(
@@ -82,8 +82,8 @@ void DuplicateDownloadDialogBridge::Show(
 }
 
 void DuplicateDownloadDialogBridge::OnConfirmed(JNIEnv* env,
-                                                jlong callback_id,
-                                                jboolean accepted) {
+                                                int64_t callback_id,
+                                                bool accepted) {
   if (!validator_.ValidateAndClearJavaCallback(callback_id))
     return;
   // Convert java long long int to c++ pointer, take ownership.
@@ -91,3 +91,5 @@ void DuplicateDownloadDialogBridge::OnConfirmed(JNIEnv* env,
       reinterpret_cast<DuplicateDownloadDialogCallback*>(callback_id));
   std::move(*cb).Run(accepted);
 }
+
+DEFINE_JNI(DuplicateDownloadDialogBridge)

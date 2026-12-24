@@ -7,18 +7,30 @@
 
 #include "base/functional/callback_forward.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
+#include "build/config/linux/dbus/buildflags.h"
 #include "chrome/common/buildflags.h"
 #include "ui/gfx/geometry/rect.h"
-#include "ui/gfx/native_widget_types.h"
+#include "ui/gfx/native_ui_types.h"
 
-class Browser;
+#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+#include <string>
+
+#include "base/memory/scoped_refptr.h"
+#endif
+
+class BrowserWindowInterface;
 class GURL;
 class Profile;
 
 namespace base {
 class FilePath;
 }
+
+#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+namespace dbus {
+class Bus;
+}
+#endif
 
 namespace platform_util {
 
@@ -56,6 +68,10 @@ typedef base::OnceCallback<void(OpenOperationResult)> OpenOperationCallback;
 // Note: On all platforms, the user may be shown additional UI if there is no
 // suitable handler for |full_path|. On Chrome OS, all errors will result in
 // visible error messages iff |callback| is not specified.
+//
+// The |profile| is used to determine the running profile of file manager app in
+// Chrome OS only. |profile| is not used in platforms other than Chrome OS.
+//
 // Must be called on the UI thread.
 void OpenItem(Profile* profile,
               const base::FilePath& full_path,
@@ -63,16 +79,26 @@ void OpenItem(Profile* profile,
               OpenOperationCallback callback);
 
 // Opens the folder containing the item specified by |full_path| in the
-// desktop's default manner. If possible, the item will be selected. The
-// |profile| is used to determine the running profile of file manager app in
-// Chrome OS only. |profile| is not used in platforms other than Chrome OS. Must
-// be called on the UI thread.
+// desktop's default manner. If possible, the item will be selected.
+//
+// The |profile| is used to determine the running profile of file manager app in
+// Chrome OS only. |profile| is not used in platforms other than Chrome OS.
+//
+// Must be called on the UI thread.
 void ShowItemInFolder(Profile* profile, const base::FilePath& full_path);
+
+#if BUILDFLAG(IS_WIN)
+// Shows the Windows "Open with" dialog for the file specified by `full_path`,
+// letting the user pick an application to open it with.
+//
+// Must be called on the UI thread.
+void OpenFileWithDialog(const base::FilePath& full_path);
+#endif
 
 // Open the given external protocol URL in the desktop's default manner.
 // (For example, mailto: URLs in the default mail user agent.)
 // Must be called from the UI thread.
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
 void OpenExternal(Profile* profile, const GURL& url);
 #else
 void OpenExternal(const GURL& url);
@@ -107,18 +133,31 @@ bool IsVisible(gfx::NativeView view);
 bool IsSwipeTrackingFromScrollEventsEnabled();
 
 // Returns the active window which accepts keyboard inputs.
-NSWindow* GetActiveWindow();
-
-// Returns the screen bounds of a window. Top left screen corner is (0, 0).
-// TODO(crbug.com/365733574): used for debugging the misplaced bubble issue on
-// mac fullscreen.
-gfx::Rect GetWindowScreenBounds(gfx::NativeWindow window);
+gfx::NativeWindow GetActiveWindow();
 #endif
 
+#if BUILDFLAG(IS_CHROMEOS)
 // Returns true if the given browser window is in locked fullscreen mode
 // (a special type of fullscreen where the user is locked into one browser
 // window).
-bool IsBrowserLockedFullscreen(const Browser* browser);
+// TODO(crbug.com/365146870): Deprecate in favor of LockedStateController and
+// BrowserDelegate::IsOnTaskState.
+bool IsBrowserLockedFullscreen(const BrowserWindowInterface* browser);
+#endif
+
+#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+using RunCommandCallbackForTesting =
+    base::RepeatingCallback<void(const std::string& command,
+                                 const base::FilePath& working_directory,
+                                 const std::string& arg)>;
+
+// Overrides the D-Bus session bus and the external command runner for unit
+// tests, and resets cached portal state. Pass `nullptr` for `bus_override` and
+// a null callback to restore defaults.
+void SetPortalHooksForTesting(
+    scoped_refptr<dbus::Bus> bus_override,
+    RunCommandCallbackForTesting run_command_callback);
+#endif
 
 }  // namespace platform_util
 

@@ -9,18 +9,19 @@
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
+#include "base/strings/to_string.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/lock.h"
 #include "base/thread_annotations.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/net/system_network_context_manager.h"
+#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/renderer_context_menu/render_view_context_menu.h"
 #include "chrome/browser/renderer_context_menu/render_view_context_menu_browsertest_util.h"
-#include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_commands.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/pref_names.h"
@@ -45,8 +46,8 @@
 #include "third_party/blink/public/common/input/web_mouse_event.h"
 #include "third_party/blink/public/common/loader/referrer_utils.h"
 #include "third_party/blink/public/common/switches.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 
 class ReferrerPolicyTest : public InProcessBrowserTest {
  public:
@@ -165,7 +166,7 @@ class ReferrerPolicyTest : public InProcessBrowserTest {
                        StartOnProtocol start_protocol,
                        LinkType link_type,
                        RedirectType redirect,
-                       WindowOpenDisposition disposition,
+                       ui::mojom::WindowOpenDisposition disposition,
                        blink::WebMouseEvent::Button button,
                        ExpectedReferrer expected_referrer,
                        network::mojom::ReferrerPolicy expected_referrer_policy,
@@ -207,10 +208,8 @@ class ReferrerPolicyTest : public InProcessBrowserTest {
         std::string("/referrer_policy/referrer-policy-start.html?") +
         "policy=" + content::ReferrerPolicyToString(referrer_policy) +
         "&redirect=" + redirect_url.spec() + "&link=" +
-        ((button == blink::WebMouseEvent::Button::kNoButton &&
-          renderer_or_browser_initiated == RENDERER_INITIATED)
-             ? "false"
-             : "true") +
+        base::ToString(!(button == blink::WebMouseEvent::Button::kNoButton &&
+                         renderer_or_browser_initiated == RENDERER_INITIATED)) +
         "&target=" + (link_type == LINK_WITH_TARGET_BLANK ? "_blank" : "");
 
     auto* start_test_server = start_protocol == START_ON_HTTPS
@@ -243,7 +242,7 @@ class ReferrerPolicyTest : public InProcessBrowserTest {
     EXPECT_TRUE(ui_test_utils::NavigateToURL(browser(), start_url));
 
     if (renderer_or_browser_initiated == BROWSER_INITIATED) {
-      CHECK(disposition == WindowOpenDisposition::CURRENT_TAB);
+      CHECK(disposition == ui::mojom::WindowOpenDisposition::kCurrentTab);
       NavigateParams params(browser(), redirect_url, ui::PAGE_TRANSITION_LINK);
       params.referrer = content::Referrer(
           tab->GetController().GetVisibleEntry()->GetURL(), referrer_policy);
@@ -268,7 +267,7 @@ class ReferrerPolicyTest : public InProcessBrowserTest {
           ->ForwardMouseEvent(mouse_event);
     }
 
-    if (disposition == WindowOpenDisposition::CURRENT_TAB) {
+    if (disposition == ui::mojom::WindowOpenDisposition::kCurrentTab) {
       EXPECT_EQ(expected_title, title_watcher.WaitAndGetTitle());
     } else {
       tab = add_tab.Wait();
@@ -295,7 +294,7 @@ class ReferrerPolicyTest : public InProcessBrowserTest {
                        StartOnProtocol start_protocol,
                        LinkType link_type,
                        RedirectType redirect,
-                       WindowOpenDisposition disposition,
+                       ui::mojom::WindowOpenDisposition disposition,
                        blink::WebMouseEvent::Button button,
                        ExpectedReferrer expected_referrer) {
     return RunReferrerTest(referrer_policy, start_protocol, link_type, redirect,
@@ -328,41 +327,41 @@ class ReferrerPolicyTest : public InProcessBrowserTest {
 
 // Content initiated navigation, from HTTP to HTTP.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, Origin) {
-  RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
-                  REGULAR_LINK, NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
-                  blink::WebMouseEvent::Button::kNoButton,
-                  EXPECT_ORIGIN_AS_REFERRER);
+  RunReferrerTest(
+      network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP, REGULAR_LINK,
+      NO_REDIRECT, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      blink::WebMouseEvent::Button::kNoButton, EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // Content initiated navigation, from HTTPS to HTTP.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsDefault) {
-  RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
-                  REGULAR_LINK, NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
-                  blink::WebMouseEvent::Button::kNoButton,
-                  EXPECT_ORIGIN_AS_REFERRER);
+  RunReferrerTest(
+      network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS, REGULAR_LINK,
+      NO_REDIRECT, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      blink::WebMouseEvent::Button::kNoButton, EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // User initiated navigation, from HTTP to HTTP.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, LeftClickOrigin) {
-  RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
-                  REGULAR_LINK, NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
-                  blink::WebMouseEvent::Button::kLeft,
-                  EXPECT_ORIGIN_AS_REFERRER);
+  RunReferrerTest(
+      network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP, REGULAR_LINK,
+      NO_REDIRECT, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      blink::WebMouseEvent::Button::kLeft, EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // User initiated navigation, from HTTPS to HTTP.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsLeftClickOrigin) {
-  RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
-                  REGULAR_LINK, NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
-                  blink::WebMouseEvent::Button::kLeft,
-                  EXPECT_ORIGIN_AS_REFERRER);
+  RunReferrerTest(
+      network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS, REGULAR_LINK,
+      NO_REDIRECT, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      blink::WebMouseEvent::Button::kLeft, EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // User initiated navigation, middle click, from HTTP to HTTP.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MiddleClickOrigin) {
   RunReferrerTest(
       network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP, REGULAR_LINK,
-      NO_REDIRECT, WindowOpenDisposition::NEW_BACKGROUND_TAB,
+      NO_REDIRECT, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
       blink::WebMouseEvent::Button::kMiddle, EXPECT_ORIGIN_AS_REFERRER);
 }
 
@@ -370,7 +369,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MiddleClickOrigin) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsMiddleClickOrigin) {
   RunReferrerTest(
       network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS, REGULAR_LINK,
-      NO_REDIRECT, WindowOpenDisposition::NEW_BACKGROUND_TAB,
+      NO_REDIRECT, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
       blink::WebMouseEvent::Button::kMiddle, EXPECT_ORIGIN_AS_REFERRER);
 }
 
@@ -378,7 +377,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsMiddleClickOrigin) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, TargetBlankOrigin) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
                   LINK_WITH_TARGET_BLANK, NO_REDIRECT,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kLeft,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -387,7 +386,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, TargetBlankOrigin) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsTargetBlankOrigin) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
                   LINK_WITH_TARGET_BLANK, NO_REDIRECT,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kLeft,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -396,7 +395,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsTargetBlankOrigin) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MiddleClickTargetBlankOrigin) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
                   LINK_WITH_TARGET_BLANK, NO_REDIRECT,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kMiddle,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -405,30 +404,24 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MiddleClickTargetBlankOrigin) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsMiddleClickTargetBlankOrigin) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
                   LINK_WITH_TARGET_BLANK, NO_REDIRECT,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kMiddle,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // Context menu, from HTTP to HTTP.
-// TODO(crbug.com/40804570): Flaky on Lacros.
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-#define MAYBE_ContextMenuOrigin DISABLED_ContextMenuOrigin
-#else
-#define MAYBE_ContextMenuOrigin ContextMenuOrigin
-#endif
-IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MAYBE_ContextMenuOrigin) {
+IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, ContextMenuOrigin) {
   ContextMenuNotificationObserver context_menu_observer(
       IDC_CONTENT_CONTEXT_OPENLINKNEWTAB);
   RunReferrerTest(
       network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP, REGULAR_LINK,
-      NO_REDIRECT, WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      NO_REDIRECT, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       blink::WebMouseEvent::Button::kRight, EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // Context menu, from HTTPS to HTTP.
-// TODO(crbug.com/40803947): Fix flakiness on Linux and Lacros then reenable.
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS_LACROS)
+// TODO(crbug.com/40803947): Fix flakiness on Linux then reenable.
+#if BUILDFLAG(IS_LINUX)
 #define MAYBE_HttpsContextMenuOrigin DISABLED_HttpsContextMenuOrigin
 #else
 #define MAYBE_HttpsContextMenuOrigin HttpsContextMenuOrigin
@@ -438,40 +431,44 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MAYBE_HttpsContextMenuOrigin) {
       IDC_CONTENT_CONTEXT_OPENLINKNEWTAB);
   RunReferrerTest(
       network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS, REGULAR_LINK,
-      NO_REDIRECT, WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      NO_REDIRECT, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       blink::WebMouseEvent::Button::kRight, EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // Content initiated navigation, from HTTP to HTTP via server redirect.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, Redirect) {
-  RunReferrerTest(
-      network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP, REGULAR_LINK,
-      SERVER_REDIRECT_FROM_HTTPS_TO_HTTP, WindowOpenDisposition::CURRENT_TAB,
-      blink::WebMouseEvent::Button::kNoButton, EXPECT_ORIGIN_AS_REFERRER);
+  RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
+                  REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
+                  blink::WebMouseEvent::Button::kNoButton,
+                  EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // Content initiated navigation, from HTTPS to HTTP via server redirect.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsRedirect) {
-  RunReferrerTest(
-      network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS, REGULAR_LINK,
-      SERVER_REDIRECT_FROM_HTTPS_TO_HTTP, WindowOpenDisposition::CURRENT_TAB,
-      blink::WebMouseEvent::Button::kNoButton, EXPECT_ORIGIN_AS_REFERRER);
+  RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
+                  REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
+                  blink::WebMouseEvent::Button::kNoButton,
+                  EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // User initiated navigation, from HTTP to HTTP via server redirect.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, LeftClickRedirect) {
-  RunReferrerTest(
-      network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP, REGULAR_LINK,
-      SERVER_REDIRECT_FROM_HTTP_TO_HTTP, WindowOpenDisposition::CURRENT_TAB,
-      blink::WebMouseEvent::Button::kLeft, EXPECT_ORIGIN_AS_REFERRER);
+  RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
+                  REGULAR_LINK, SERVER_REDIRECT_FROM_HTTP_TO_HTTP,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
+                  blink::WebMouseEvent::Button::kLeft,
+                  EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // User initiated navigation, from HTTPS to HTTP via server redirect.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsLeftClickRedirect) {
-  RunReferrerTest(
-      network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS, REGULAR_LINK,
-      SERVER_REDIRECT_FROM_HTTPS_TO_HTTP, WindowOpenDisposition::CURRENT_TAB,
-      blink::WebMouseEvent::Button::kLeft, EXPECT_ORIGIN_AS_REFERRER);
+  RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
+                  REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
+                  blink::WebMouseEvent::Button::kLeft,
+                  EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // User initiated navigation, middle click, from HTTP to HTTP via server
@@ -479,7 +476,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsLeftClickRedirect) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MiddleClickRedirect) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
                   REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::NEW_BACKGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
                   blink::WebMouseEvent::Button::kMiddle,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -489,7 +486,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MiddleClickRedirect) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsMiddleClickRedirect) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
                   REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::NEW_BACKGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
                   blink::WebMouseEvent::Button::kMiddle,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -499,7 +496,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsMiddleClickRedirect) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, TargetBlankRedirect) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
                   LINK_WITH_TARGET_BLANK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kLeft,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -509,7 +506,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, TargetBlankRedirect) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsTargetBlankRedirect) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
                   LINK_WITH_TARGET_BLANK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kLeft,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -519,7 +516,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsTargetBlankRedirect) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MiddleClickTargetBlankRedirect) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
                   LINK_WITH_TARGET_BLANK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kMiddle,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -530,14 +527,14 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
                        HttpsMiddleClickTargetBlankRedirect) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
                   LINK_WITH_TARGET_BLANK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kMiddle,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // Context menu, from HTTP to HTTP via server redirect.
-// TODO(crbug.com/40803947): Fix flakiness on Linux and Lacros then reenable.
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS_LACROS)
+// TODO(crbug.com/40803947): Fix flakiness on Linux then reenable.
+#if BUILDFLAG(IS_LINUX)
 #define MAYBE_ContextMenuRedirect DISABLED_ContextMenuRedirect
 #else
 #define MAYBE_ContextMenuRedirect ContextMenuRedirect
@@ -547,24 +544,18 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MAYBE_ContextMenuRedirect) {
       IDC_CONTENT_CONTEXT_OPENLINKNEWTAB);
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTP,
                   REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kRight,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
 
 // Context menu, from HTTPS to HTTP via server redirect.
-// TODO(crbug.com/40804570): Flaky on Lacros.
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-#define MAYBE_HttpsContextMenuRedirect DISABLED_HttpsContextMenuRedirect
-#else
-#define MAYBE_HttpsContextMenuRedirect HttpsContextMenuRedirect
-#endif
-IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, MAYBE_HttpsContextMenuRedirect) {
+IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, HttpsContextMenuRedirect) {
   ContextMenuNotificationObserver context_menu_observer(
       IDC_CONTENT_CONTEXT_OPENLINKNEWTAB);
   RunReferrerTest(network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS,
                   REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                  ui::mojom::WindowOpenDisposition::kNewForegroundTab,
                   blink::WebMouseEvent::Button::kRight,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -575,7 +566,8 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, History) {
   // Navigate from A to B.
   GURL start_url = RunReferrerTest(
       network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS, REGULAR_LINK,
-      SERVER_REDIRECT_FROM_HTTPS_TO_HTTP, WindowOpenDisposition::CURRENT_TAB,
+      SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
+      ui::mojom::WindowOpenDisposition::kCurrentTab,
       blink::WebMouseEvent::Button::kLeft, EXPECT_ORIGIN_AS_REFERRER);
 
   // Navigate to C.
@@ -593,21 +585,22 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, History) {
   AddAllPossibleTitles(start_url, title_watcher.get());
 
   // Go back to B.
-  chrome::GoBack(browser(), WindowOpenDisposition::CURRENT_TAB);
+  chrome::GoBack(browser(), ui::mojom::WindowOpenDisposition::kCurrentTab);
   EXPECT_EQ(expected_title, title_watcher->WaitAndGetTitle());
 
   title_watcher = std::make_unique<content::TitleWatcher>(tab, expected_title);
   AddAllPossibleTitles(start_url, title_watcher.get());
 
   // Reload to B.
-  chrome::Reload(browser(), WindowOpenDisposition::CURRENT_TAB);
+  chrome::Reload(browser(), ui::mojom::WindowOpenDisposition::kCurrentTab);
   EXPECT_EQ(expected_title, title_watcher->WaitAndGetTitle());
 
   title_watcher = std::make_unique<content::TitleWatcher>(tab, expected_title);
   AddAllPossibleTitles(start_url, title_watcher.get());
 
   // Shift-reload to B.
-  chrome::ReloadBypassingCache(browser(), WindowOpenDisposition::CURRENT_TAB);
+  chrome::ReloadBypassingCache(browser(),
+                               ui::mojom::WindowOpenDisposition::kCurrentTab);
   EXPECT_EQ(expected_title, title_watcher->WaitAndGetTitle());
 }
 
@@ -616,7 +609,8 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, History) {
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, RequestTabletSite) {
   GURL start_url = RunReferrerTest(
       network::mojom::ReferrerPolicy::kOrigin, START_ON_HTTPS, REGULAR_LINK,
-      SERVER_REDIRECT_FROM_HTTP_TO_HTTP, WindowOpenDisposition::CURRENT_TAB,
+      SERVER_REDIRECT_FROM_HTTP_TO_HTTP,
+      ui::mojom::WindowOpenDisposition::kCurrentTab,
       blink::WebMouseEvent::Button::kLeft, EXPECT_ORIGIN_AS_REFERRER);
 
   std::u16string expected_title =
@@ -646,7 +640,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, RequestTabletSite) {
 // the load was triggered by the parent, or from the iframe itself, if the
 // navigations was started by the iframe.
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest, IFrame) {
-  browser()->profile()->GetPrefs()->SetBoolean(
+  browser()->GetProfile()->GetPrefs()->SetBoolean(
       prefs::kWebKitAllowRunningInsecureContent, true);
   content::WebContents* tab =
       browser()->tab_strip_model()->GetActiveWebContents();
@@ -709,8 +703,8 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
   RunReferrerTest(
       network::mojom::ReferrerPolicy::kOriginWhenCrossOrigin, START_ON_HTTPS,
       REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-      WindowOpenDisposition::CURRENT_TAB, blink::WebMouseEvent::Button::kLeft,
-      EXPECT_ORIGIN_AS_REFERRER);
+      ui::mojom::WindowOpenDisposition::kCurrentTab,
+      blink::WebMouseEvent::Button::kLeft, EXPECT_ORIGIN_AS_REFERRER);
 }
 
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
@@ -718,8 +712,8 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
   RunReferrerTest(
       network::mojom::ReferrerPolicy::kOriginWhenCrossOrigin, START_ON_HTTP,
       REGULAR_LINK, SERVER_REDIRECT_FROM_HTTP_TO_HTTPS,
-      WindowOpenDisposition::CURRENT_TAB, blink::WebMouseEvent::Button::kLeft,
-      EXPECT_ORIGIN_AS_REFERRER);
+      ui::mojom::WindowOpenDisposition::kCurrentTab,
+      blink::WebMouseEvent::Button::kLeft, EXPECT_ORIGIN_AS_REFERRER);
 }
 
 IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
@@ -727,7 +721,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
   RunReferrerTest(network::mojom::ReferrerPolicy::kOriginWhenCrossOrigin,
                   START_ON_HTTP, REGULAR_LINK,
                   SERVER_REDIRECT_FROM_HTTP_TO_HTTP,
-                  WindowOpenDisposition::CURRENT_TAB,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kLeft, EXPECT_FULL_REFERRER);
 }
 
@@ -737,7 +731,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
                        HttpLeftClickHTTPRedirectToHTTPSameOrigin) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kSameOrigin, START_ON_HTTP,
                   REGULAR_LINK, SERVER_REDIRECT_FROM_HTTP_TO_HTTP,
-                  WindowOpenDisposition::CURRENT_TAB,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kLeft, EXPECT_FULL_REFERRER);
 }
 
@@ -745,7 +739,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
                        HttpLeftClickHTTPRedirectToHTTPSSameOrigin) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kSameOrigin, START_ON_HTTPS,
                   REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::CURRENT_TAB,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kLeft, EXPECT_EMPTY_REFERRER);
 }
 
@@ -755,7 +749,7 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
                        HttpLeftClickHTTPRedirectToHTTPStrictOrigin) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kStrictOrigin, START_ON_HTTP,
                   REGULAR_LINK, SERVER_REDIRECT_FROM_HTTP_TO_HTTP,
-                  WindowOpenDisposition::CURRENT_TAB,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kLeft,
                   EXPECT_ORIGIN_AS_REFERRER);
 }
@@ -764,15 +758,13 @@ IN_PROC_BROWSER_TEST_F(ReferrerPolicyTest,
                        HttpLeftClickHTTPSRedirectToHTTPStrictOrigin) {
   RunReferrerTest(network::mojom::ReferrerPolicy::kStrictOrigin, START_ON_HTTPS,
                   REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::CURRENT_TAB,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kLeft, EXPECT_EMPTY_REFERRER);
 }
 
 // Parameters for testing functionality imposing ad-hoc restrictions
 // on the behavior of referrers, for instance absolute caps like
-// "never send referrers" (as of writing, features::kNoReferrers)
-// or "on cross-origin requests, never send more than the initiator's
-// origin" (features::kCapReferrerToOriginOnCrossOrigin).
+// "never send referrers" (as of writing, features::kNoReferrers).
 //
 // These tests assume a default policy of no-referrer-when-downgrade.
 struct ReferrerOverrideParams {
@@ -803,27 +795,6 @@ struct ReferrerOverrideParams {
      .same_origin_subresource = ReferrerPolicyTest::EXPECT_EMPTY_REFERRER,
      .same_origin_to_cross_origin_subresource_redirect =
          ReferrerPolicyTest::EXPECT_EMPTY_REFERRER},
-    {
-        .feature_to_enable = net::features::kCapReferrerToOriginOnCrossOrigin,
-        .baseline_policy = network::mojom::ReferrerPolicy::kAlways,
-        // Applying the cap doesn't change the "referrer policy"
-        // attribute of a request
-        .expected_policy = network::mojom::ReferrerPolicy::kAlways,
-        .same_origin_nav = ReferrerPolicyTest::EXPECT_FULL_REFERRER,
-        .cross_origin_nav = ReferrerPolicyTest::EXPECT_ORIGIN_AS_REFERRER,
-        .cross_origin_downgrade_nav =
-            ReferrerPolicyTest::EXPECT_ORIGIN_AS_REFERRER,
-        .same_origin_to_cross_origin_redirect =
-            ReferrerPolicyTest::EXPECT_ORIGIN_AS_REFERRER,
-        // Referrer policies get applied to whatever the current referrer is:
-        // in the case of a cross-origin -> same-origin redirect, we already
-        // will have truncated the referrer to the initiating origin
-        .cross_origin_to_same_origin_redirect =
-            ReferrerPolicyTest::EXPECT_ORIGIN_AS_REFERRER,
-        .same_origin_subresource = ReferrerPolicyTest::EXPECT_FULL_REFERRER,
-        .same_origin_to_cross_origin_subresource_redirect =
-            ReferrerPolicyTest::EXPECT_ORIGIN_AS_REFERRER,
-    },
     {
         .baseline_policy = network::mojom::ReferrerPolicy::kDefault,
         // kDefault gets resolved into a concrete policy when making requests
@@ -944,30 +915,31 @@ INSTANTIATE_TEST_SUITE_P(
 
 IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest, SameOriginNavigation) {
   RunReferrerTest(GetParam().baseline_policy, START_ON_HTTP, REGULAR_LINK,
-                  NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
+                  NO_REDIRECT, ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kNoButton,
                   GetParam().same_origin_nav, GetParam().expected_policy);
 }
 
 IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest, CrossOriginNavigation) {
   RunReferrerTest(GetParam().baseline_policy, START_ON_HTTP, REGULAR_LINK,
-                  HTTPS_NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
+                  HTTPS_NO_REDIRECT,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kNoButton,
                   GetParam().cross_origin_nav, GetParam().expected_policy);
 }
 
 IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest,
                        CrossOriginNavigationBrowserInitiated) {
-  RunReferrerTest(GetParam().baseline_policy, START_ON_HTTP, REGULAR_LINK,
-                  HTTPS_NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
-                  blink::WebMouseEvent::Button::kLeft,
-                  GetParam().cross_origin_nav, GetParam().expected_policy,
-                  BROWSER_INITIATED);
+  RunReferrerTest(
+      GetParam().baseline_policy, START_ON_HTTP, REGULAR_LINK,
+      HTTPS_NO_REDIRECT, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      blink::WebMouseEvent::Button::kLeft, GetParam().cross_origin_nav,
+      GetParam().expected_policy, BROWSER_INITIATED);
 }
 
 IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest, CrossOriginDowngradeNavigation) {
   RunReferrerTest(GetParam().baseline_policy, START_ON_HTTPS, REGULAR_LINK,
-                  NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
+                  NO_REDIRECT, ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kNoButton,
                   GetParam().cross_origin_downgrade_nav,
                   GetParam().expected_policy);
@@ -976,7 +948,7 @@ IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest, CrossOriginDowngradeNavigation) {
 IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest, CrossOriginRedirect) {
   RunReferrerTest(GetParam().baseline_policy, START_ON_HTTP, REGULAR_LINK,
                   SERVER_REDIRECT_FROM_HTTP_TO_HTTPS,
-                  WindowOpenDisposition::CURRENT_TAB,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kNoButton,
                   GetParam().same_origin_to_cross_origin_redirect,
                   GetParam().expected_policy);
@@ -985,7 +957,7 @@ IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest, CrossOriginRedirect) {
 IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest, CrossOriginToSameOriginRedirect) {
   RunReferrerTest(GetParam().baseline_policy, START_ON_HTTP, REGULAR_LINK,
                   SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::CURRENT_TAB,
+                  ui::mojom::WindowOpenDisposition::kCurrentTab,
                   blink::WebMouseEvent::Button::kNoButton,
                   GetParam().cross_origin_to_same_origin_redirect,
                   GetParam().expected_policy);
@@ -1004,58 +976,3 @@ IN_PROC_BROWSER_TEST_P(ReferrerOverrideTest,
       GetParam().same_origin_to_cross_origin_subresource_redirect);
 }
 
-// Most of the functionality of the referrer-cap flag is covered by
-// ReferrerOverrideTest; these couple additional tests test the flag's
-// interaction with other referrer policies
-class ReferrerPolicyCapReferrerToOriginOnCrossOriginTest
-    : public ReferrerPolicyTest {
- public:
-  ReferrerPolicyCapReferrerToOriginOnCrossOriginTest() {
-    scoped_feature_list_.InitAndEnableFeature(
-        net::features::kCapReferrerToOriginOnCrossOrigin);
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
-
-// Test that capping referrer granularity at origin on cross-origin requests
-// correctly defers to a more restrictive referrer policy on a
-// cross-origin navigation.
-IN_PROC_BROWSER_TEST_F(ReferrerPolicyCapReferrerToOriginOnCrossOriginTest,
-                       HonorsMoreRestrictivePolicyOnNavigation) {
-  RunReferrerTest(network::mojom::ReferrerPolicy::kSameOrigin, START_ON_HTTPS,
-                  REGULAR_LINK, NO_REDIRECT /*direct navigation x-origin*/,
-                  WindowOpenDisposition::CURRENT_TAB,
-                  blink::WebMouseEvent::Button::kLeft, EXPECT_EMPTY_REFERRER);
-}
-
-// Test that capping referrer granularity at origin on cross-origin requests
-// correctly defers to a more restrictive referrer policy on a
-// cross-origin redirect.
-IN_PROC_BROWSER_TEST_F(ReferrerPolicyCapReferrerToOriginOnCrossOriginTest,
-                       HonorsMoreRestrictivePolicyOnRedirect) {
-  RunReferrerTest(network::mojom::ReferrerPolicy::kStrictOrigin, START_ON_HTTPS,
-                  REGULAR_LINK, SERVER_REDIRECT_FROM_HTTPS_TO_HTTP,
-                  WindowOpenDisposition::CURRENT_TAB,
-                  blink::WebMouseEvent::Button::kLeft, EXPECT_EMPTY_REFERRER);
-}
-
-// Test that, when the cross-origin referrer cap is on but we also have the
-// "no referrers at all" pref set, we send no referrer at all on cross-origin
-// requests.
-IN_PROC_BROWSER_TEST_F(ReferrerPolicyCapReferrerToOriginOnCrossOriginTest,
-                       RespectsNoReferrerPref) {
-  browser()->profile()->GetPrefs()->SetBoolean(prefs::kEnableReferrers, false);
-  browser()
-      ->profile()
-      ->GetDefaultStoragePartition()
-      ->FlushNetworkInterfaceForTesting();
-  RunReferrerTest(network::mojom::ReferrerPolicy::kAlways, START_ON_HTTPS,
-                  REGULAR_LINK, NO_REDIRECT, WindowOpenDisposition::CURRENT_TAB,
-                  blink::WebMouseEvent::Button::kLeft, EXPECT_EMPTY_REFERRER,
-                  // when the pref is set, the renderer sets the referrer policy
-                  // to the kNever on outgoing requests at the same time
-                  // it removes referrers
-                  network::mojom::ReferrerPolicy::kNever);
-}

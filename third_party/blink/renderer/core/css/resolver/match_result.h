@@ -24,14 +24,18 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CSS_RESOLVER_MATCH_RESULT_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_RESOLVER_MATCH_RESULT_H_
 
-#include "base/memory/scoped_refptr.h"
+#include <type_traits>
+
+#include "base/compiler_specific.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/css/cascade_layer_map.h"
 #include "third_party/blink/renderer/core/css/css_selector.h"
+#include "third_party/blink/renderer/core/css/mixin_parameter_bindings.h"
 #include "third_party/blink/renderer/core/css/resolver/cascade_origin.h"
 #include "third_party/blink/renderer/core/css/resolver/match_flags.h"
-#include "third_party/blink/renderer/core/css/rule_set.h"
+#include "third_party/blink/renderer/core/css/valid_property_filter.h"
 #include "third_party/blink/renderer/core/dom/tree_scope.h"
+#include "third_party/blink/renderer/core/style/computed_style_constants.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/wtf/size_assertions.h"
@@ -53,7 +57,7 @@ struct CORE_EXPORT MatchedProperties {
     // not used at all for the UA origin. Hence, it is not possible to compare
     // tree_orders from two different origins.
     //
-    // https://drafts.csswg.org/css-scoping/#shadow-cascading
+    // https://drafts.csswg.org/css-shadow/#shadow-cascading
     uint16_t tree_order = 0;
     uint8_t link_match_type : 2 = CSSSelector::kMatchAll;
     uint8_t valid_property_filter : 4 =
@@ -68,30 +72,42 @@ struct CORE_EXPORT MatchedProperties {
     uint16_t layer_order = CascadeLayerMap::kImplicitOuterLayerOrder;
     // Try-tactics style come from <try-tactic>.
     // https://drafts.csswg.org/css-anchor-position-1/#typedef-position-try-fallbacks-try-tactic
-    bool is_try_tactics_style = false;
-    // 15 free bits after this, but since the MPC hashes and compares
+    uint16_t is_try_tactics_style : 1 = false;
+    // With SVG reuse enabled, distinguishes SVG hints from HTML hints in the
+    // MPC key to isolate cached cascade-loss flags.
+    uint16_t is_svg_presentation_hint : 1 = false;
+    // Set to true if these MatchedProperties is included for precomputing
+    // :hover styles.
+    uint16_t precompute_hover : 1 = false;
+    // 14 free bits after this, but since the MPC hashes and compares
     // this as raw bytes, we cannot have undefined padding.
-    uint8_t padding = 0;
+    uint16_t padding : 13 = 0;
 
     bool operator==(const Data& other) const {
-      return memcmp(this, &other, sizeof(*this)) == 0;
-    }
-    bool operator!=(const Data& other) const {
-      return memcmp(this, &other, sizeof(*this)) != 0;
+      return UNSAFE_BUFFERS(memcmp(this, &other, sizeof(*this))) == 0;
     }
   };
 
-  MatchedProperties(CSSPropertyValueSet* properties_arg, const Data& data_arg)
-      : properties(properties_arg), data_(data_arg) {}
+  MatchedProperties(CSSPropertyValueSet* properties_arg,
+                    const MixinParameterBindings* mixin_parameter_bindings_arg,
+                    const Data& data_arg)
+      : properties(properties_arg),
+        mixin_parameter_bindings(mixin_parameter_bindings_arg),
+        data_(data_arg) {}
 
   void Trace(Visitor*) const;
 
   Member<CSSPropertyValueSet> properties;
+  Member<const MixinParameterBindings> mixin_parameter_bindings;
   Data data_;
 };
 
+static_assert(std::has_unique_object_representations_v<MatchedProperties::Data>,
+              "MPC requires Data to have a unique object representation");
+
 struct SameSizeAsMatchedProperties {
   Member<void*> properties;
+  Member<void*> mixin_parameter_bindings;
   uint8_t data_[8];
 };
 
@@ -115,7 +131,7 @@ WTF_ALLOW_MOVE_AND_INIT_WITH_MEM_FUNCTIONS(blink::MatchedProperties)
 namespace blink {
 
 using MatchedPropertiesVector = HeapVector<MatchedProperties, 64>;
-using MatchedPropertiesHashVector = HeapVector<MatchedPropertiesHash, 64>;
+using MatchedPropertiesHashVector = Vector<MatchedPropertiesHash, 64>;
 
 class CORE_EXPORT MatchResult {
   STACK_ALLOCATED();
@@ -125,8 +141,10 @@ class CORE_EXPORT MatchResult {
   MatchResult(const MatchResult&) = delete;
   MatchResult& operator=(const MatchResult&) = delete;
 
-  void AddMatchedProperties(const CSSPropertyValueSet* properties,
-                            const MatchedProperties::Data& types);
+  void AddMatchedProperties(
+      const CSSPropertyValueSet* properties,
+      const MixinParameterBindings* mixin_parameter_bindings,
+      MatchedProperties::Data types);
   bool HasMatchedProperties() const { return matched_properties_.size(); }
 
   void BeginAddingAuthorRulesForTreeScope(const TreeScope&);
@@ -158,6 +176,12 @@ class CORE_EXPORT MatchResult {
   bool DependsOnScrollStateContainerQueries() const {
     return depends_on_scroll_state_container_queries_;
   }
+  void SetDependsOnAnchoredContainerQueries() {
+    depends_on_anchored_container_queries_ = true;
+  }
+  bool DependsOnAnchoredContainerQueries() const {
+    return depends_on_anchored_container_queries_;
+  }
   void SetFirstLineDependsOnSizeContainerQueries() {
     first_line_depends_on_size_container_queries_ = true;
   }
@@ -176,11 +200,11 @@ class CORE_EXPORT MatchResult {
   bool DependsOnDynamicViewportUnits() const {
     return depends_on_dynamic_viewport_units_;
   }
-  void SetDependsOnRootFontContainerQueries() {
-    depends_on_root_font_container_queries_ = true;
+  void SetDependsOnRootUnitContainerQueries() {
+    depends_on_root_unit_container_queries_ = true;
   }
-  bool DependsOnRootFontContainerQueries() const {
-    return depends_on_root_font_container_queries_;
+  bool DependsOnRootUnitContainerQueries() const {
+    return depends_on_root_unit_container_queries_;
   }
   void SetConditionallyAffectsAnimations() {
     conditionally_affects_animations_ = true;
@@ -193,6 +217,12 @@ class CORE_EXPORT MatchResult {
   }
   bool HasNonUniversalHighlightPseudoStyles() const {
     return has_non_universal_highlight_pseudo_styles_;
+  }
+  void SetHasCustomHighlightUniversalSelector() {
+    has_custom_highlight_universal_selector_ = true;
+  }
+  bool HasCustomHighlightUniversalSelector() const {
+    return has_custom_highlight_universal_selector_;
   }
   void SetHasNonUaHighlightPseudoStyles() {
     has_non_ua_highlight_pseudo_styles_ = true;
@@ -212,12 +242,17 @@ class CORE_EXPORT MatchResult {
   }
   void AddFlags(MatchFlags flags) { flags_ |= flags; }
 
+  bool MayPrecomputeHover() const {
+    return (flags_ & kPrecomputedHoverMask) ==
+           static_cast<MatchFlags>(MatchFlag::kPrecomputedHoverMatch);
+  }
+
   void SetHasPseudoElementStyle(PseudoId pseudo) {
     DCHECK(pseudo >= kFirstPublicPseudoId);
     DCHECK(pseudo <= kLastTrackedPublicPseudoId);
-    pseudo_element_styles_ |= 1 << (pseudo - kFirstPublicPseudoId);
+    pseudo_element_styles_.Set(pseudo);
   }
-  unsigned PseudoElementStyles() const { return pseudo_element_styles_; }
+  PseudoIdFlags PseudoElementStyles() const { return pseudo_element_styles_; }
 
   const MatchedPropertiesVector& GetMatchedProperties() const {
     return matched_properties_;
@@ -253,29 +288,27 @@ class CORE_EXPORT MatchResult {
   bool depends_on_size_container_queries_{false};
   bool depends_on_style_container_queries_{false};
   bool depends_on_scroll_state_container_queries_{false};
+  bool depends_on_anchored_container_queries_{false};
   bool first_line_depends_on_size_container_queries_{false};
   bool depends_on_static_viewport_units_{false};
   bool depends_on_dynamic_viewport_units_{false};
-  bool depends_on_root_font_container_queries_{false};
+  bool depends_on_root_unit_container_queries_{false};
   bool conditionally_affects_animations_{false};
   bool has_non_universal_highlight_pseudo_styles_{false};
   bool has_non_ua_highlight_pseudo_styles_{false};
+  bool has_custom_highlight_universal_selector_{false};
   bool highlights_depend_on_size_container_queries_{false};
   MatchFlags flags_{0};
 #if DCHECK_IS_ON()
   CascadeOrigin last_origin_{CascadeOrigin::kNone};
 #endif
   uint16_t current_tree_order_{0};
-  uint32_t pseudo_element_styles_{kPseudoIdNone};
+  PseudoIdFlags pseudo_element_styles_;
 };
 
 inline bool operator==(const MatchedProperties& a, const MatchedProperties& b) {
   return a.properties == b.properties &&
          a.data_.link_match_type == b.data_.link_match_type;
-}
-
-inline bool operator!=(const MatchedProperties& a, const MatchedProperties& b) {
-  return !(a == b);
 }
 
 }  // namespace blink

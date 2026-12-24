@@ -122,8 +122,10 @@ SimplifiedLayoutAlgorithm::SimplifiedLayoutAlgorithm(
         physical_fragment.HasCollapsedBorders());
 
     if (const auto* table_column_geometries =
-            physical_fragment.TableColumnGeometries())
-      container_builder_.SetTableColumnGeometries(*table_column_geometries);
+            physical_fragment.TableColumnGeometries()) {
+      container_builder_.SetTableColumnGeometries(
+          TableColumnGeometries(*table_column_geometries));
+    }
 
     if (const auto* table_collapsed_borders =
             physical_fragment.TableCollapsedBorders())
@@ -132,7 +134,7 @@ SimplifiedLayoutAlgorithm::SimplifiedLayoutAlgorithm(
     if (const auto* table_collapsed_borders_geometry =
             physical_fragment.TableCollapsedBordersGeometry()) {
       container_builder_.SetTableCollapsedBordersGeometry(
-          std::make_unique<TableFragmentData::CollapsedBordersGeometry>(
+          std::make_unique<CollapsedTableBordersGeometry>(
               *table_collapsed_borders_geometry));
     }
   } else if (physical_fragment.IsTableSection()) {
@@ -145,17 +147,23 @@ SimplifiedLayoutAlgorithm::SimplifiedLayoutAlgorithm(
     }
   }
 
-  if (physical_fragment.IsGrid()) {
-    container_builder_.TransferGridLayoutData(
-        std::make_unique<GridLayoutData>(*result.GetGridLayoutData()));
+  if (physical_fragment.IsGrid() || physical_fragment.IsGridLanes()) {
+    container_builder_.SetGridLayoutData(result.GetGridLayoutData());
   } else if (physical_fragment.IsFrameSet()) {
     container_builder_.TransferFrameSetLayoutData(
         std::make_unique<FrameSetLayoutData>(
             *physical_fragment.GetFrameSetLayoutData()));
   }
 
-  if (physical_fragment.IsHiddenForPaint())
-    container_builder_.SetIsHiddenForPaint(true);
+  if (physical_fragment.IsHiddenDueToLayout()) {
+    container_builder_.SetIsHiddenDueToLayout(true);
+  }
+
+  if (auto* gap_geometry = physical_fragment.GetGapGeometry()) {
+    container_builder_.SetGapGeometry(gap_geometry);
+  }
+
+  container_builder_.SetReadingFlowNodes(physical_fragment.ReadingFlowNodes());
 
   if (auto first_baseline = physical_fragment.FirstBaseline())
     container_builder_.SetFirstBaseline(*first_baseline);
@@ -202,12 +210,6 @@ SimplifiedLayoutAlgorithm::SimplifiedLayoutAlgorithm(
   // We need the previous physical container size to calculate the position of
   // any child fragments.
   previous_physical_container_size_ = physical_fragment.Size();
-}
-
-void SimplifiedLayoutAlgorithm::AppendNewChildFragment(
-    const PhysicalFragment& fragment,
-    LogicalOffset offset) {
-  container_builder_.AddChild(fragment, offset);
 }
 
 const LayoutResult* SimplifiedLayoutAlgorithm::Layout() {
@@ -263,21 +265,13 @@ const LayoutResult* SimplifiedLayoutAlgorithm::Layout() {
     // calculated it.
     const auto* layer = child.GetLayoutBox()->Layer();
     LogicalStaticPosition position = layer->GetStaticPosition();
-    container_builder_.AddOutOfFlowChildCandidate(
-        To<BlockNode>(child), position.offset, position.inline_edge,
-        position.block_edge);
+    container_builder_.AddOutOfFlowChildCandidate(To<BlockNode>(child),
+                                                  position);
   }
 
-  // We add both items and line-box fragments for existing mechanisms to work.
-  // We may revisit this in future. See also |BoxFragmentBuilder::AddResult|.
-  if (const FragmentItems* previous_items = previous_fragment.Items()) {
-    auto* items_builder = container_builder_.ItemsBuilder();
-    DCHECK(items_builder);
-    DCHECK_EQ(items_builder->GetWritingDirection(), writing_direction_);
-    const auto result =
-        items_builder->AddPreviousItems(previous_fragment, *previous_items);
-    if (!result.succeeded)
-      return nullptr;
+  if (previous_fragment.Items()) {
+    // Simplified layout of fragments with items isn't supported. Give up.
+    return nullptr;
   }
 
   // Some layout types (grid) manually calculate their inflow-bounds rather
@@ -300,7 +294,9 @@ const LayoutResult* SimplifiedLayoutAlgorithm::Layout() {
       previous_result_.InitialBreakBefore());
   container_builder_.SetPreviousBreakAfter(previous_result_.FinalBreakAfter());
 
-  container_builder_.HandleOofsAndSpecialDescendants();
+  LayoutResult::EStatus oof_status =
+      container_builder_.HandleOofsAndSpecialDescendants();
+  DCHECK_EQ(oof_status, LayoutResult::kSuccess);
 
   return container_builder_.ToBoxFragment();
 }
@@ -329,12 +325,19 @@ void SimplifiedLayoutAlgorithm::AddChildFragment(
       WritingModeConverter(writing_direction_,
                            previous_physical_container_size_)
           .ToLogical(old_fragment.Offset(), new_fragment.Size());
-  // Any relative offset will have already been applied, avoid re-adding one.
-  std::optional<LogicalOffset> relative_offset = LogicalOffset();
+
+  // Unapply the relative offset as `AddChild` will reapply it.
+  PhysicalBoxStrut relative_insets;
+  if (const auto* box = DynamicTo<PhysicalBoxFragment>(old_fragment.get());
+      box && box->Style().GetPosition() == EPosition::kRelative) {
+    relative_insets = box->UsedPositionInsets();
+    child_offset -=
+        relative_insets.ConvertToLogical(writing_direction_).StartOffset();
+  }
 
   // Add the new fragment to the builder.
   container_builder_.AddChild(new_fragment, child_offset, margin_strut,
-                              is_self_collapsing, relative_offset);
+                              is_self_collapsing, relative_insets);
 }
 
 }  // namespace blink

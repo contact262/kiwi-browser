@@ -6,7 +6,10 @@
 
 #include <string>
 
+#include "base/functional/bind.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_base.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
@@ -29,7 +32,6 @@
 #include "ui/events/keycodes/dom/keycode_converter.h"
 #include "ui/events/keycodes/keyboard_code_conversion.h"
 #include "ui/events/keycodes/keyboard_codes.h"
-#include "ui/gfx/native_widget_types.h"
 
 #ifdef USE_AURA
 #include "content/browser/renderer_host/render_widget_host_view_aura.h"
@@ -195,6 +197,43 @@ void FakeKeyboardLockWebContentsDelegate::CancelKeyboardLockRequest(
     WebContents* web_contents) {
   keyboard_lock_requested_ = false;
 }
+
+// A delegate that opts in to allowing keyboard lock for inner WebContents
+// (e.g. as Browser does for WebUIBrowserWindow tabs).
+class AllowInnerContentsKeyboardLockDelegate
+    : public FakeKeyboardLockWebContentsDelegate {
+ public:
+  bool AllowKeyboardLockForInnerContents(WebContents* web_contents) override {
+    return true;
+  }
+};
+
+// A delegate that rejects every keyboard lock request asynchronously, as
+// Chrome does when the user denies or dismisses the permission prompt.
+class RejectingKeyboardLockDelegate
+    : public FakeKeyboardLockWebContentsDelegate {
+ public:
+  void RequestKeyboardLock(WebContents* web_contents,
+                           bool esc_key_locked) override {
+    ++request_count_;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(
+                       [](base::WeakPtr<WebContents> web_contents) {
+                         if (!web_contents) {
+                           return;
+                         }
+                         web_contents->GotResponseToKeyboardLockRequest(
+                             /*allowed=*/false);
+                         web_contents->DiscardKeyboardLockRequest();
+                       },
+                       web_contents->GetWeakPtr()));
+  }
+
+  int request_count() const { return request_count_; }
+
+ private:
+  int request_count_ = 0;
+};
 
 }  // namespace
 
@@ -518,6 +557,27 @@ IN_PROC_BROWSER_TEST_F(KeyboardLockBrowserTest, CancelInFullscreen) {
   EnterFullscreen(FROM_HERE);
   CancelKeyboardLock(FROM_HERE);
   ExitFullscreen(FROM_HERE);
+}
+
+// A rejected request is discarded, so entering fullscreen doesn't send it to
+// the delegate again. See crbug.com/379954091.
+IN_PROC_BROWSER_TEST_F(KeyboardLockBrowserTest,
+                       RejectedRequestIsNotResentOnFullscreen) {
+  GURL url_for_test = https_fullscreen_frame();
+  NavigateToTestURL(url_for_test);
+
+  RejectingKeyboardLockDelegate rejecting_delegate;
+  web_contents()->SetDelegate(&rejecting_delegate);
+
+  ASSERT_EQ(false, EvalJs(web_contents(), kKeyboardLockMethodCallWithAllKeys));
+  EXPECT_EQ(1, rejecting_delegate.request_count());
+  EXPECT_EQ(nullptr, web_contents()->GetKeyboardLockWidget());
+
+  EnterFullscreen(FROM_HERE);
+  EXPECT_EQ(1, rejecting_delegate.request_count());
+  ExitFullscreen(FROM_HERE);
+
+  web_contents()->SetDelegate(web_contents_delegate());
 }
 
 IN_PROC_BROWSER_TEST_F(KeyboardLockBrowserTest, EnterAndExitFullscreenCycling) {
@@ -868,6 +928,36 @@ IN_PROC_BROWSER_TEST_F(KeyboardLockBrowserTest,
       inner_contents_impl->GetRenderWidgetHostView()->IsKeyboardLocked());
   ASSERT_FALSE(web_contents()->GetKeyboardLockWidget());
   ASSERT_FALSE(web_contents()->GetRenderWidgetHostView()->IsKeyboardLocked());
+}
+
+IN_PROC_BROWSER_TEST_F(
+    KeyboardLockBrowserTest,
+    LockRequestSucceedsFromInnerWebContentsWhenAllowedByDelegate) {
+  NavigateToTestURL(https_cross_site_frame());
+
+  // The first child is a same-origin iframe.
+  RenderFrameHost* main_frame = web_contents()->GetPrimaryMainFrame();
+  RenderFrameHost* child = ChildFrameAt(main_frame, 0);
+  ASSERT_TRUE(child);
+
+  WebContents* inner_contents = CreateAndAttachInnerContents(child);
+
+  // Use a delegate that opts in via AllowKeyboardLockForInnerContents().
+  AllowInnerContentsKeyboardLockDelegate allow_delegate;
+  inner_contents->SetDelegate(&allow_delegate);
+
+  ASSERT_TRUE(
+      NavigateToURLFromRenderer(inner_contents, https_fullscreen_frame()));
+
+  ASSERT_EQ(true, EvalJs(inner_contents, kKeyboardLockMethodExistanceCheck));
+
+  // The lock request should succeed because the delegate allows it.
+  ASSERT_EQ(true, EvalJs(inner_contents, kKeyboardLockMethodCallWithAllKeys));
+
+  // Verify the inner WebContents has an active keyboard lock request.
+  WebContentsImpl* inner_contents_impl =
+      static_cast<WebContentsImpl*>(inner_contents);
+  ASSERT_TRUE(inner_contents_impl->GetKeyboardLockWidget());
 }
 
 IN_PROC_BROWSER_TEST_F(KeyboardLockBrowserTest,

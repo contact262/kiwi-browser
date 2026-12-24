@@ -27,6 +27,7 @@
 #include "third_party/blink/renderer/core/paint/filter_effect_builder.h"
 
 #include <algorithm>
+
 #include "third_party/blink/renderer/core/layout/svg/layout_svg_resource_container.h"
 #include "third_party/blink/renderer/core/style/filter_operations.h"
 #include "third_party/blink/renderer/core/svg/graphics/filters/svg_filter_builder.h"
@@ -46,6 +47,7 @@
 #include "third_party/blink/renderer/platform/graphics/filters/source_graphic.h"
 #include "third_party/blink/renderer/platform/graphics/interpolation_space.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/wtf/math_extras.h"
 #include "ui/gfx/geometry/point_conversions.h"
 #include "ui/gfx/geometry/vector2d_conversions.h"
@@ -128,17 +130,16 @@ FilterEffectBuilder::FilterEffectBuilder(const gfx::RectF& reference_box,
                                          float zoom,
                                          Color current_color,
                                          mojom::blink::ColorScheme color_scheme,
+                                         bool is_in_canvas_subtree,
                                          const cc::PaintFlags* fill_flags,
                                          const cc::PaintFlags* stroke_flags)
     : reference_box_(reference_box),
-      viewport_(
-          RuntimeEnabledFeatures::SvgFilterUserSpaceViewportForNonSvgEnabled()
-              ? viewport
-              : std::nullopt),
+      viewport_(viewport),
       zoom_(zoom),
       shorthand_scale_(1),
       current_color_(current_color),
       color_scheme_(color_scheme),
+      is_in_canvas_subtree_(is_in_canvas_subtree),
       fill_flags_(fill_flags),
       stroke_flags_(stroke_flags) {}
 
@@ -296,12 +297,14 @@ FilterEffect* FilterEffectBuilder::BuildFilterEffect(
             To<DropShadowFilterOperation>(*filter_operation).Shadow();
         const gfx::Vector2dF offset =
             gfx::ScaleVector2d(shadow.Offset(), shorthand_scale_);
-        gfx::PointF blur = gfx::ScalePoint(shadow.BlurXY(), shorthand_scale_);
+        // The blur values are stored in sigma form.
+        gfx::SizeF blur =
+            gfx::ScaleSize(shadow.BlurValueXY(), shorthand_scale_);
         effect = MakeGarbageCollected<FEDropShadow>(
-            parent_filter, blur.x(), blur.y(), offset.x(), offset.y(),
+            parent_filter, blur.width(), blur.height(), offset.x(), offset.y(),
             shadow.GetColor().Resolve(current_color_, color_scheme_),
             shadow.Opacity());
-        if (shadow.GetColor().IsCurrentColor()) {
+        if (filter_operation->UsesCurrentColor()) {
           effect->SetOriginTainted();
         }
         break;
@@ -311,6 +314,9 @@ FilterEffect* FilterEffectBuilder::BuildFilterEffect(
             To<BoxReflectFilterOperation>(filter_operation);
         effect = MakeGarbageCollected<FEBoxReflect>(
             parent_filter, box_reflect_operation->Reflection());
+        if (box_reflect_operation->Reflection().OriginTainted()) {
+          effect->SetOriginTainted();
+        }
         break;
       }
       case FilterOperation::OperationType::kConvolveMatrix: {
@@ -363,6 +369,9 @@ FilterEffect* FilterEffectBuilder::BuildFilterEffect(
       }
       if (previous_effect->OriginTainted())
         effect->SetOriginTainted();
+      if (previous_effect->ContainsBackdrop()) {
+        effect->SetContainsBackdrop();
+      }
       previous_effect = effect;
     }
   }
@@ -370,16 +379,21 @@ FilterEffect* FilterEffectBuilder::BuildFilterEffect(
 }
 
 CompositorFilterOperations FilterEffectBuilder::BuildFilterOperations(
-    const FilterOperations& operations) const {
+    const FilterOperations& operations,
+    bool contains_backdrop) const {
   InterpolationSpace current_interpolation_space = kInterpolationSpaceSRGB;
 
   CompositorFilterOperations filters;
+  if (contains_backdrop) {
+    filters.SetContainsBackdrop();
+  }
   for (FilterOperation* op : operations.Operations()) {
     switch (op->GetType()) {
       case FilterOperation::OperationType::kReference: {
         auto& reference_operation = To<ReferenceFilterOperation>(*op);
-        Filter* reference_filter =
-            BuildReferenceFilter(reference_operation, nullptr);
+        Filter* reference_filter = BuildReferenceFilter(
+            reference_operation, nullptr, nullptr, filters.OriginTainted(),
+            filters.ContainsBackdrop());
         if (reference_filter && reference_filter->LastEffect()) {
           // Set the interpolation space for the source of the (sub)filter to
           // match that of the previous primitive (or input).
@@ -396,6 +410,9 @@ CompositorFilterOperations FilterEffectBuilder::BuildFilterOperations(
           if (!paint_filter)
             continue;
           filters.AppendReferenceFilter(std::move(paint_filter));
+          if (filter_effect->OriginTainted()) {
+            filters.SetOriginTainted();
+          }
         }
         reference_operation.SetFilter(reference_filter);
         break;
@@ -460,7 +477,7 @@ CompositorFilterOperations FilterEffectBuilder::BuildFilterOperations(
       }
       case FilterOperation::OperationType::kBlur: {
         float pixel_radius =
-            To<BlurFilterOperation>(*op).StdDeviation().GetFloatValue();
+            To<BlurFilterOperation>(*op).StdDeviation().Pixels();
         pixel_radius *= shorthand_scale_;
         filters.AppendBlurFilter(pixel_radius);
         break;
@@ -469,10 +486,14 @@ CompositorFilterOperations FilterEffectBuilder::BuildFilterOperations(
         const ShadowData& shadow = To<DropShadowFilterOperation>(*op).Shadow();
         const gfx::Vector2d floored_offset = gfx::ToFlooredVector2d(
             gfx::ScaleVector2d(shadow.Offset(), shorthand_scale_));
-        float radius = shadow.Blur() * shorthand_scale_;
+        // The blur value is stored in sigma form.
+        float radius = shadow.BlurValue() * shorthand_scale_;
         filters.AppendDropShadowFilter(
             floored_offset, radius,
             shadow.GetColor().Resolve(current_color_, color_scheme_));
+        if (op->UsesCurrentColor()) {
+          filters.SetOriginTainted();
+        }
         break;
       }
       case FilterOperation::OperationType::kBoxReflect: {
@@ -482,6 +503,9 @@ CompositorFilterOperations FilterEffectBuilder::BuildFilterOperations(
             To<BoxReflectFilterOperation>(*op).Reflection();
         filters.AppendReferenceFilter(
             paint_filter_builder::BuildBoxReflectFilter(reflection, nullptr));
+        if (reflection.OriginTainted()) {
+          filters.SetOriginTainted();
+        }
         break;
       }
     }
@@ -506,14 +530,22 @@ CompositorFilterOperations FilterEffectBuilder::BuildFilterOperations(
 Filter* FilterEffectBuilder::BuildReferenceFilter(
     const ReferenceFilterOperation& reference_operation,
     FilterEffect* previous_effect,
-    SVGFilterGraphNodeMap* node_map) const {
+    SVGFilterGraphNodeMap* node_map,
+    bool input_tainted,
+    bool input_contains_backdrop) const {
   SVGResource* resource = reference_operation.Resource();
-  auto* filter_element =
-      DynamicTo<SVGFilterElement>(resource ? resource->Target() : nullptr);
-  if (!filter_element)
+  auto* filter_element = DynamicTo<SVGFilterElement>(
+      resource ? resource->Target(SVGResource::Usage::kContent) : nullptr);
+  if (!filter_element) {
     return nullptr;
-  if (auto* resource_container = resource->ResourceContainerNoCycleCheck())
+  }
+  if (is_in_canvas_subtree_ && !filter_element->IsInCanvasSubtree()) {
+    return nullptr;
+  }
+  if (auto* resource_container = resource->ResourceContainerNoCycleCheck(
+          SVGResource::Usage::kElement)) {
     resource_container->ClearInvalidationMask();
+  }
 
   std::optional<gfx::SizeF> unzoomed_viewport;
   if (viewport_) {
@@ -537,19 +569,26 @@ Filter* FilterEffectBuilder::BuildReferenceFilter(
   // primitives since the behavior in these two cases (no primitives, empty
   // region) should match.
   if (filter_region.IsEmpty()) {
-    // TODO(fs): We rely on the presence of a node map here to opt-in to the
-    // check for an empty filter region. The reason for this is that we lack a
-    // viewport to resolve against for HTML content. This is crbug.com/512453.
-    if (viewport_ || node_map) {
-      return result;
-    }
+    return result;
+  }
+
+  if (input_tainted || (previous_effect && previous_effect->OriginTainted())) {
+    result->GetSourceGraphic()->SetOriginTainted();
+  }
+  if (input_contains_backdrop ||
+      (previous_effect && previous_effect->ContainsBackdrop())) {
+    result->GetSourceGraphic()->SetContainsBackdrop();
   }
 
   if (!previous_effect)
     previous_effect = result->GetSourceGraphic();
   SVGFilterBuilder builder(previous_effect, node_map, fill_flags_,
                            stroke_flags_);
-  builder.BuildGraph(result, *filter_element, reference_box_);
+  builder.BuildGraph(
+      result, *filter_element, reference_box_,
+      RuntimeEnabledFeatures::SvgFilterUserSpaceViewportForSvgEnabled()
+          ? unzoomed_viewport
+          : std::nullopt);
   result->SetLastEffect(builder.LastEffect());
   return result;
 }

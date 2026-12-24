@@ -6,6 +6,8 @@
 
 #import <Cocoa/Cocoa.h>
 
+#include <string>
+
 #include "base/apple/foundation_util.h"
 #include "base/apple/osstatus_logging.h"
 #include "base/command_line.h"
@@ -19,8 +21,6 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/common/content_switches.h"
 #include "net/base/apple/url_conversions.h"
-#include "ui/gfx/geometry/rect.h"
-#include "ui/gfx/mac/coordinate_conversion.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
@@ -39,7 +39,7 @@ bool WorkspacePathRevealDisabledForTest() {
 }
 
 void ShowItemInFolder(Profile* profile, const base::FilePath& full_path) {
-  DCHECK([NSThread isMainThread]);
+  CHECK([NSThread isMainThread], base::NotFatalUntil::M163);
 
   // The Finder creates a new window on each `full_path` reveal. Skip
   // revealing the path during testing to avoid an avalanche of new
@@ -54,7 +54,7 @@ void ShowItemInFolder(Profile* profile, const base::FilePath& full_path) {
 }
 
 void OpenFileOnMainThread(const base::FilePath& full_path) {
-  DCHECK([NSThread isMainThread]);
+  CHECK([NSThread isMainThread], base::NotFatalUntil::M163);
   NSURL* url = base::apple::FilePathToNSURL(full_path);
   if (!url)
     return;
@@ -81,7 +81,10 @@ void PlatformOpenVerifiedItem(const base::FilePath& path, OpenItemType type) {
       // Note that there exists a TOCTOU race between the time that |path| was
       // verified as being a directory and when NSWorkspace invokes Finder (or
       // alternative) to open |path_string|.
-      [[NSWorkspace sharedWorkspace] openURL:url];
+      [[NSWorkspace sharedWorkspace]
+                    openURL:url
+              configuration:[NSWorkspaceOpenConfiguration configuration]
+          completionHandler:nil];
       return;
   }
 }
@@ -89,12 +92,26 @@ void PlatformOpenVerifiedItem(const base::FilePath& path, OpenItemType type) {
 }  // namespace internal
 
 void OpenExternal(const GURL& url) {
-  DCHECK([NSThread isMainThread]);
+  CHECK([NSThread isMainThread], base::NotFatalUntil::M163);
+  if (!internal::AreShellOperationsAllowed()) {
+    return;
+  }
   NSURL* ns_url = net::NSURLWithGURL(url);
 
-  if (!ns_url || ![[NSWorkspace sharedWorkspace] openURL:ns_url]) {
+  if (!ns_url) {
     LOG(WARNING) << "NSWorkspace failed to open URL " << url;
+    return;
   }
+
+  std::string url_string = url.possibly_invalid_spec();
+  [[NSWorkspace sharedWorkspace]
+                openURL:ns_url
+          configuration:[NSWorkspaceOpenConfiguration configuration]
+      completionHandler:^(NSRunningApplication* app, NSError* error) {
+        if (error) {
+          LOG(WARNING) << "NSWorkspace failed to open URL " << url_string;
+        }
+      }];
 }
 
 gfx::NativeWindow GetTopLevel(gfx::NativeView view) {
@@ -103,8 +120,8 @@ gfx::NativeWindow GetTopLevel(gfx::NativeView view) {
 
 gfx::NativeView GetViewForWindow(gfx::NativeWindow native_window) {
   NSWindow* window = native_window.GetNativeNSWindow();
-  DCHECK(window);
-  DCHECK([window contentView]);
+  CHECK(window, base::NotFatalUntil::M163);
+  CHECK([window contentView], base::NotFatalUntil::M163);
   return gfx::NativeView([window contentView]);
 }
 
@@ -152,12 +169,8 @@ bool IsSwipeTrackingFromScrollEventsEnabled() {
   return NSEvent.swipeTrackingFromScrollEventsEnabled;
 }
 
-NSWindow* GetActiveWindow() {
-  return [NSApp keyWindow];
-}
-
-gfx::Rect GetWindowScreenBounds(gfx::NativeWindow window) {
-  return gfx::ScreenRectFromNSRect([window.GetNativeNSWindow() frame]);
+gfx::NativeWindow GetActiveWindow() {
+  return gfx::NativeWindow(NSApp.keyWindow);
 }
 
 }  // namespace platform_util

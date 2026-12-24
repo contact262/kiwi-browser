@@ -28,31 +28,53 @@
 
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/events/window_event_context.h"
+#include "third_party/blink/renderer/core/dom/pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/events/pointer_event.h"
+#include "third_party/blink/renderer/core/events/pointer_event_context.h"
 #include "third_party/blink/renderer/core/events/touch_event.h"
 #include "third_party/blink/renderer/core/events/touch_event_context.h"
+#include "third_party/blink/renderer/core/execution_context/execution_context.h"
 #include "third_party/blink/renderer/core/html/html_slot_element.h"
 #include "third_party/blink/renderer/core/input/touch.h"
 #include "third_party/blink/renderer/core/input/touch_list.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace blink {
 
 EventTarget& EventPath::EventTargetRespectingTargetRules(Node& reference_node) {
-  if (reference_node.IsPseudoElement() &&
-      !reference_node.IsScrollControlPseudoElement()) {
-    DCHECK(reference_node.parentNode());
-    return *reference_node.parentNode();
+  if (auto* pseudo = DynamicTo<PseudoElement>(reference_node)) {
+    // Pseudos with activation behavior (::scroll-marker, ::scroll-button,
+    // ::interest-button) are kept as event.RawTarget() so their
+    // DefaultEventHandler fires correctly (the handler checks
+    // |event.RawTarget() == this|).
+    // Other pseudos resolve to their originating element.
+    if (!pseudo->HasActivationBehavior()) {
+      if (pseudo->isConnected()) {
+        return pseudo->UltimateOriginatingElement();
+      }
+      // Disconnected pseudo — fall back to the pseudo itself.
+    }
   }
 
   return reference_node;
 }
 
-static inline bool ShouldStopAtShadowRoot(Event& event,
-                                          ShadowRoot& shadow_root,
-                                          EventTarget& target) {
-  // An event is scoped by default unless event.composed flag is set.
-  return !event.composed() && target.ToNode() &&
-         target.ToNode()->OwnerShadowHost() == shadow_root.host();
+// https://dom.spec.whatwg.org/#ref-for-get-the-parent%E2%91%A6
+// A shadow root’s get the parent algorithm, given an event, returns null if
+// event’s composed flag is unset and shadow root is the root of event’s
+// path’s first struct’s invocation target; otherwise shadow root’s host.
+static inline Node* GetShadowRootParent(const ShadowRoot& shadow_root,
+                                        Event* event,
+                                        const Node& target) {
+  if (!event || event->composed()) {
+    return &shadow_root.host();
+  }
+
+  if (&shadow_root != target.ContainingShadowRoot()) {
+    return &shadow_root.host();
+  }
+  return nullptr;
 }
 
 EventPath::EventPath(Node& node, Event* event) : node_(node), event_(event) {
@@ -69,13 +91,9 @@ void EventPath::InitializeWith(Node& node, Event* event) {
 }
 
 static inline bool EventPathShouldBeEmptyFor(Node& node) {
-  // Event path should be empty for orphaned pseudo elements, and nodes
+  // Event path should be empty for orphaned pseudo-elements, and nodes
   // whose document is stopped. In corner cases (crbug.com/1210480), the node
   // document can get detached before we can remove event listeners.
-  if (RuntimeEnabledFeatures::PseudoElementsFocusableEnabled() &&
-      node.IsScrollControlPseudoElement()) {
-    return false;
-  }
   return (node.IsPseudoElement() && !node.parentElement()) ||
          node.GetDocument().IsStopped();
 }
@@ -99,6 +117,13 @@ void EventPath::CalculatePath() {
   // storing it in a perfectly sized node_event_contexts_ Vector.
   HeapVector<Member<Node>, 64> nodes_in_path;
   Node* current = node_;
+  // Don't expose pseudo-element in the event path.
+  if (auto* pseudo = DynamicTo<PseudoElement>(node_.Get())) {
+    if (event_) {
+      event_->SetPseudoElementTarget(pseudo);
+    }
+    current = &pseudo->UltimateOriginatingElement();
+  }
 
   nodes_in_path.push_back(current);
   while (current) {
@@ -112,14 +137,12 @@ void EventPath::CalculatePath() {
       }
     }
     if (auto* shadow_root = DynamicTo<ShadowRoot>(current)) {
-      if (event_ && ShouldStopAtShadowRoot(*event_, *shadow_root, *node_))
-        break;
-      current = current->OwnerShadowHost();
-      nodes_in_path.push_back(current);
+      current = GetShadowRootParent(*shadow_root, event_, *node_);
     } else {
       current = current->parentNode();
-      if (current)
-        nodes_in_path.push_back(current);
+    }
+    if (current) {
+      nodes_in_path.push_back(current);
     }
   }
   node_event_contexts_ = HeapVector<NodeEventContext>(
@@ -251,10 +274,36 @@ void EventPath::AdjustForRelatedTarget(Node& target,
   Node* related_target_node = related_target->ToNode();
   if (!related_target_node)
     return;
+  // If the related target is a pseudo-element without a parent element,
+  // we don't need to adjust the related target.
+  // This is because pseudo-elements shouldn't be exposed to the web
+  // and when they don't have a parent element in the DOM tree, we can't
+  // retarget them.
+  if (related_target_node->IsPseudoElement() &&
+      !related_target_node->parentNode()) {
+    return;
+  }
   if (target.GetDocument() != related_target_node->GetDocument())
     return;
   RetargetRelatedTarget(*related_target_node);
   ShrinkForRelatedTarget(target, *related_target_node);
+}
+
+void EventPath::AdjustForReferenceTarget(Node& target, EventTarget* source) {
+  if (!RuntimeEnabledFeatures::ShadowRootReferenceTargetEnabled(
+          target.GetExecutionContext())) {
+    return;
+  }
+  EventTarget* path_related_target = source;
+  if (Node* source_node = source ? source->ToNode() : nullptr;
+      source_node && target.GetTreeScope().Retarget(*source_node) == target) {
+    // If the source retargeted against target is equal to target (for example,
+    // when a shadow-internal button targets its own host),
+    // AdjustForRelatedTarget would remove the entire event path. Use target as
+    // the related target so the event is still dispatched at target.
+    path_related_target = &target;
+  }
+  AdjustForRelatedTarget(target, path_related_target);
 }
 
 void EventPath::RetargetRelatedTarget(const Node& related_target_node) {
@@ -375,6 +424,51 @@ void EventPath::AdjustTouchList(
   }
 }
 
+void EventPath::AdjustForPointerEvent(const PointerEvent& pointer_event) {
+  CHECK(RuntimeEnabledFeatures::RetargetEventsInPointerEventListsEnabled());
+  const HeapVector<Member<PointerEvent>>& coalesced_events =
+      pointer_event.CoalescedEvents();
+  const HeapVector<Member<PointerEvent>>& predicted_events =
+      pointer_event.PredictedEvents();
+  if (coalesced_events.empty() && predicted_events.empty()) {
+    return;
+  }
+
+  // Unlike TouchEvent (where each Touch can have a distinct target node that
+  // must be retargeted independently via RelatedTargetMap), coalesced and
+  // predicted events always share the parent PointerEvent's target. Therefore
+  // `tree_scope_event_context->Target()` already holds the retargeted target,
+  // and cloning is needed only across shadow boundaries (`i > 0`).
+  for (wtf_size_t i = 0; i < tree_scope_event_contexts_.size(); ++i) {
+    TreeScopeEventContext* tree_scope_event_context =
+        tree_scope_event_contexts_[i].Get();
+    PointerEventContext& pointer_event_context =
+        tree_scope_event_context->EnsurePointerEventContext();
+    EventTarget* adjusted_target = tree_scope_event_context->Target();
+    bool clone = i > 0;
+    AdjustPointerEventList(coalesced_events, clone, adjusted_target,
+                           pointer_event_context.CoalescedEvents());
+    AdjustPointerEventList(predicted_events, clone, adjusted_target,
+                           pointer_event_context.PredictedEvents());
+  }
+}
+
+void EventPath::AdjustPointerEventList(
+    const HeapVector<Member<PointerEvent>>& pointer_event_list,
+    bool clone,
+    EventTarget* adjusted_target,
+    HeapVector<Member<PointerEvent>>& adjusted_pointer_event_list) {
+  CHECK(RuntimeEnabledFeatures::RetargetEventsInPointerEventListsEnabled());
+  adjusted_pointer_event_list.reserve(pointer_event_list.size());
+  for (PointerEvent* pointer_event : pointer_event_list) {
+    if (clone) {
+      pointer_event = pointer_event->CloneCoalescedOrPredictedEvent();
+    }
+    pointer_event->SetTarget(adjusted_target);
+    adjusted_pointer_event_list.push_back(pointer_event);
+  }
+}
+
 void EventPath::AdjustForDisabledFormControl() {
   for (unsigned i = 0; i < node_event_contexts_.size(); i++) {
     if (IsDisabledFormControl(&node_event_contexts_[i].GetNode())) {
@@ -421,7 +515,7 @@ void EventPath::CheckReachability(TreeScope& tree_scope,
                ->target()
                ->ToNode()
                ->GetTreeScope()
-               .IsInclusiveAncestorTreeScopeOf(tree_scope));
+               .IsInclusiveAncestorOf(tree_scope));
   }
 }
 #endif

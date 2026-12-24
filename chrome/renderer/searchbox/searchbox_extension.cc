@@ -15,7 +15,6 @@
 #include "base/i18n/rtl.h"
 #include "base/json/json_writer.h"
 #include "base/json/string_escape.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/metrics/user_metrics.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
@@ -32,7 +31,6 @@
 #include "components/ntp_tiles/tile_source.h"
 #include "components/ntp_tiles/tile_visual_type.h"
 #include "content/public/common/url_constants.h"
-#include "content/public/renderer/chrome_object_extensions_utils.h"
 #include "content/public/renderer/render_frame.h"
 #include "content/public/renderer/render_thread.h"
 #include "gin/data_object_builder.h"
@@ -50,13 +48,14 @@
 #include "third_party/blink/public/web/web_view.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/resource/resource_bundle.h"
-#include "ui/base/window_open_disposition.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/text_constants.h"
 #include "ui/gfx/text_elider.h"
 #include "url/gurl.h"
 #include "url/url_constants.h"
+#include "v8/include/cppgc/allocation.h"
+#include "v8/include/v8-cppgc.h"
 #include "v8/include/v8.h"
 
 namespace {
@@ -86,8 +85,9 @@ const char kLTRHtmlTextDirection[] = "ltr";
 const char kRTLHtmlTextDirection[] = "rtl";
 
 void Dispatch(blink::WebLocalFrame* frame, const blink::WebString& script) {
-  if (!frame)
+  if (!frame) {
     return;
+  }
   frame->ExecuteScript(blink::WebScriptSource(script));
 }
 
@@ -137,8 +137,9 @@ v8::Local<v8::Object> GenerateMostVisitedItemData(
   }
 
   std::string title = base::UTF16ToUTF8(mv_item.title);
-  if (title.empty())
+  if (title.empty()) {
     title = mv_item.url.spec();
+  }
 
   gin::DataObjectBuilder builder(isolate);
   builder.Set("title", title)
@@ -146,8 +147,9 @@ v8::Local<v8::Object> GenerateMostVisitedItemData(
       .Set("url", mv_item.url.spec());
 
   // If the suggestion already has a favicon, we populate the element with it.
-  if (!mv_item.favicon.spec().empty())
+  if (!mv_item.favicon.spec().empty()) {
     builder.Set("faviconUrl", mv_item.favicon.spec());
+  }
 
   return builder.Build();
 }
@@ -156,8 +158,9 @@ std::optional<int> CoerceToInt(v8::Isolate* isolate, v8::Value* value) {
   DCHECK(value);
   v8::MaybeLocal<v8::Int32> maybe_int =
       value->ToInt32(isolate->GetCurrentContext());
-  if (maybe_int.IsEmpty())
+  if (maybe_int.IsEmpty()) {
     return std::nullopt;
+  }
   return maybe_int.ToLocalChecked()->Value();
 }
 
@@ -283,19 +286,22 @@ v8::Local<v8::Object> GenerateNtpTheme(v8::Isolate* isolate,
 
 content::RenderFrame* GetMainRenderFrameForCurrentContext() {
   blink::WebLocalFrame* frame = blink::WebLocalFrame::FrameForCurrentContext();
-  if (!frame)
+  if (!frame) {
     return nullptr;
+  }
   content::RenderFrame* main_frame =
       content::RenderFrame::FromWebFrame(frame->LocalRoot());
-  if (!main_frame || !main_frame->IsMainFrame())
+  if (!main_frame || !main_frame->IsMainFrame()) {
     return nullptr;
+  }
   return main_frame;
 }
 
 SearchBox* GetSearchBoxForCurrentContext() {
   content::RenderFrame* main_frame = GetMainRenderFrameForCurrentContext();
-  if (!main_frame)
+  if (!main_frame) {
     return nullptr;
+  }
   return SearchBox::Get(main_frame);
 }
 
@@ -369,7 +375,8 @@ static const char kDispatchThemeChangeEventScript[] =
 
 class SearchBoxBindings : public gin::Wrappable<SearchBoxBindings> {
  public:
-  static gin::WrapperInfo kWrapperInfo;
+  static constexpr gin::WrapperInfo kWrapperInfo = {{gin::kEmbedderNativeGin},
+                                                    gin::kSearchBoxBindings};
 
   SearchBoxBindings();
 
@@ -383,6 +390,8 @@ class SearchBoxBindings : public gin::Wrappable<SearchBoxBindings> {
   gin::ObjectTemplateBuilder GetObjectTemplateBuilder(
       v8::Isolate* isolate) final;
 
+  const gin::WrapperInfo* wrapper_info() const override;
+
   // Handlers for JS properties.
   static bool IsFocused();
   static bool IsKeyCaptureEnabled();
@@ -392,8 +401,6 @@ class SearchBoxBindings : public gin::Wrappable<SearchBoxBindings> {
   static void StopCapturingKeyStrokes();
 };
 
-gin::WrapperInfo SearchBoxBindings::kWrapperInfo = {gin::kEmbedderNativeGin};
-
 SearchBoxBindings::SearchBoxBindings() = default;
 
 SearchBoxBindings::~SearchBoxBindings() = default;
@@ -401,51 +408,60 @@ SearchBoxBindings::~SearchBoxBindings() = default;
 gin::ObjectTemplateBuilder SearchBoxBindings::GetObjectTemplateBuilder(
     v8::Isolate* isolate) {
   return gin::Wrappable<SearchBoxBindings>::GetObjectTemplateBuilder(isolate)
-      .SetProperty("rtl", &base::i18n::IsRTL)
-      .SetProperty("isFocused", &SearchBoxBindings::IsFocused)
-      .SetProperty("isKeyCaptureEnabled",
-                   &SearchBoxBindings::IsKeyCaptureEnabled)
-      .SetMethod("startCapturingKeyStrokes",
-                 &SearchBoxBindings::StartCapturingKeyStrokes)
-      .SetMethod("stopCapturingKeyStrokes",
-                 &SearchBoxBindings::StopCapturingKeyStrokes);
+      .SetProperty<&base::i18n::IsRTL>("rtl")
+      .SetProperty<&SearchBoxBindings::IsFocused>("isFocused")
+      .SetProperty<&SearchBoxBindings::IsKeyCaptureEnabled>(
+          "isKeyCaptureEnabled")
+      .SetMethod<&SearchBoxBindings::StartCapturingKeyStrokes>(
+          "startCapturingKeyStrokes")
+      .SetMethod<&SearchBoxBindings::StopCapturingKeyStrokes>(
+          "stopCapturingKeyStrokes");
+}
+
+const gin::WrapperInfo* SearchBoxBindings::wrapper_info() const {
+  return &kWrapperInfo;
 }
 
 // static
 bool SearchBoxBindings::IsFocused() {
   const SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return false;
+  }
   return search_box->is_focused();
 }
 
 // static
 bool SearchBoxBindings::IsKeyCaptureEnabled() {
   const SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return false;
+  }
   return search_box->is_key_capture_enabled();
 }
 
 // static
 void SearchBoxBindings::StartCapturingKeyStrokes() {
   SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return;
+  }
   search_box->StartCapturingKeyStrokes();
 }
 
 // static
 void SearchBoxBindings::StopCapturingKeyStrokes() {
   SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return;
+  }
   search_box->StopCapturingKeyStrokes();
 }
 
 class NewTabPageBindings : public gin::Wrappable<NewTabPageBindings> {
  public:
-  static gin::WrapperInfo kWrapperInfo;
+  static constexpr gin::WrapperInfo kWrapperInfo = {{gin::kEmbedderNativeGin},
+                                                    gin::kNewTabPageBindings};
 
   NewTabPageBindings();
 
@@ -458,6 +474,8 @@ class NewTabPageBindings : public gin::Wrappable<NewTabPageBindings> {
   // gin::Wrappable.
   gin::ObjectTemplateBuilder GetObjectTemplateBuilder(
       v8::Isolate* isolate) final;
+
+  const gin::WrapperInfo* wrapper_info() const override;
 
   static bool HasOrigin(const GURL& origin);
 
@@ -480,8 +498,6 @@ class NewTabPageBindings : public gin::Wrappable<NewTabPageBindings> {
                                                      int rid);
 };
 
-gin::WrapperInfo NewTabPageBindings::kWrapperInfo = {gin::kEmbedderNativeGin};
-
 NewTabPageBindings::NewTabPageBindings() = default;
 
 NewTabPageBindings::~NewTabPageBindings() = default;
@@ -489,29 +505,34 @@ NewTabPageBindings::~NewTabPageBindings() = default;
 gin::ObjectTemplateBuilder NewTabPageBindings::GetObjectTemplateBuilder(
     v8::Isolate* isolate) {
   return gin::Wrappable<NewTabPageBindings>::GetObjectTemplateBuilder(isolate)
-      .SetProperty("isInputInProgress", &NewTabPageBindings::IsInputInProgress)
-      .SetProperty("mostVisited", &NewTabPageBindings::GetMostVisited)
-      .SetProperty("mostVisitedAvailable",
-                   &NewTabPageBindings::GetMostVisitedAvailable)
-      .SetProperty("ntpTheme", &NewTabPageBindings::GetNtpTheme)
+      .SetProperty<&NewTabPageBindings::IsInputInProgress>("isInputInProgress")
+      .SetProperty<&NewTabPageBindings::GetMostVisited>("mostVisited")
+      .SetProperty<&NewTabPageBindings::GetMostVisitedAvailable>(
+          "mostVisitedAvailable")
+      .SetProperty<&NewTabPageBindings::GetNtpTheme>("ntpTheme")
       // TODO(crbug.com/40656475): remove "themeBackgroundInfo" legacy
       // name when we're sure no third-party NTP needs it.
-      .SetProperty("themeBackgroundInfo", &NewTabPageBindings::GetNtpTheme)
-      .SetMethod("deleteMostVisitedItem",
-                 &NewTabPageBindings::DeleteMostVisitedItem)
-      .SetMethod("undoAllMostVisitedDeletions",
-                 &NewTabPageBindings::UndoAllMostVisitedDeletions)
-      .SetMethod("undoMostVisitedDeletion",
-                 &NewTabPageBindings::UndoMostVisitedDeletion)
-      .SetMethod("getMostVisitedItemData",
-                 &NewTabPageBindings::GetMostVisitedItemData);
+      .SetProperty<&NewTabPageBindings::GetNtpTheme>("themeBackgroundInfo")
+      .SetMethod<&NewTabPageBindings::DeleteMostVisitedItem>(
+          "deleteMostVisitedItem")
+      .SetMethod<&NewTabPageBindings::UndoAllMostVisitedDeletions>(
+          "undoAllMostVisitedDeletions")
+      .SetMethod<&NewTabPageBindings::UndoMostVisitedDeletion>(
+          "undoMostVisitedDeletion")
+      .SetMethod<&NewTabPageBindings::GetMostVisitedItemData>(
+          "getMostVisitedItemData");
+}
+
+const gin::WrapperInfo* NewTabPageBindings::wrapper_info() const {
+  return &kWrapperInfo;
 }
 
 // static
 bool NewTabPageBindings::HasOrigin(const GURL& origin) {
   blink::WebLocalFrame* frame = blink::WebLocalFrame::FrameForCurrentContext();
-  if (!frame)
+  if (!frame) {
     return false;
+  }
   GURL url(frame->GetDocument().Url());
   return url.DeprecatedGetOriginAsURL() == origin.DeprecatedGetOriginAsURL();
 }
@@ -519,16 +540,18 @@ bool NewTabPageBindings::HasOrigin(const GURL& origin) {
 // static
 bool NewTabPageBindings::IsInputInProgress() {
   SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return false;
+  }
   return search_box->is_input_in_progress();
 }
 
 // static
 v8::Local<v8::Value> NewTabPageBindings::GetMostVisited(v8::Isolate* isolate) {
   const SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return v8::Null(isolate);
+  }
 
   content::RenderFrame* render_frame = GetMainRenderFrameForCurrentContext();
 
@@ -558,8 +581,9 @@ v8::Local<v8::Value> NewTabPageBindings::GetMostVisited(v8::Isolate* isolate) {
 // static
 bool NewTabPageBindings::GetMostVisitedAvailable(v8::Isolate* isolate) {
   const SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return false;
+  }
 
   return search_box->AreMostVisitedItemsAvailable();
 }
@@ -567,11 +591,13 @@ bool NewTabPageBindings::GetMostVisitedAvailable(v8::Isolate* isolate) {
 // static
 v8::Local<v8::Value> NewTabPageBindings::GetNtpTheme(v8::Isolate* isolate) {
   const SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return v8::Null(isolate);
+  }
   const NtpTheme* theme = search_box->GetNtpTheme();
-  if (!theme)
+  if (!theme) {
     return v8::Null(isolate);
+  }
   return GenerateNtpTheme(isolate, *theme);
 }
 
@@ -580,11 +606,13 @@ void NewTabPageBindings::DeleteMostVisitedItem(v8::Isolate* isolate,
                                                v8::Local<v8::Value> rid_value) {
   // Manually convert to integer, so that the string "\"1\"" is also accepted.
   std::optional<int> rid = CoerceToInt(isolate, *rid_value);
-  if (!rid.has_value())
+  if (!rid.has_value()) {
     return;
+  }
   SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return;
+  }
 
   search_box->DeleteMostVisitedItem(*rid);
 }
@@ -592,8 +620,9 @@ void NewTabPageBindings::DeleteMostVisitedItem(v8::Isolate* isolate,
 // static
 void NewTabPageBindings::UndoAllMostVisitedDeletions() {
   SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return;
+  }
   search_box->UndoAllMostVisitedDeletions();
 }
 
@@ -603,11 +632,13 @@ void NewTabPageBindings::UndoMostVisitedDeletion(
     v8::Local<v8::Value> rid_value) {
   // Manually convert to integer, so that the string "\"1\"" is also accepted.
   std::optional<int> rid = CoerceToInt(isolate, *rid_value);
-  if (!rid.has_value())
+  if (!rid.has_value()) {
     return;
+  }
   SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box)
+  if (!search_box) {
     return;
+  }
 
   search_box->UndoMostVisitedDeletion(*rid);
 }
@@ -617,12 +648,14 @@ v8::Local<v8::Value> NewTabPageBindings::GetMostVisitedItemData(
     v8::Isolate* isolate,
     int rid) {
   const SearchBox* search_box = GetSearchBoxForCurrentContext();
-  if (!search_box || !HasOrigin(GURL(chrome::kChromeSearchMostVisitedUrl)))
+  if (!search_box || !HasOrigin(GURL(chrome::kChromeSearchMostVisitedUrl))) {
     return v8::Null(isolate);
+  }
 
   InstantMostVisitedItem item;
-  if (!search_box->GetMostVisitedItemWithID(rid, &item))
+  if (!search_box->GetMostVisitedItemWithID(rid, &item)) {
     return v8::Null(isolate);
+  }
 
   return GenerateMostVisitedItemData(isolate, rid, item);
 }
@@ -634,36 +667,81 @@ void SearchBoxExtension::Install(blink::WebLocalFrame* frame) {
   v8::Isolate* isolate = frame->GetAgentGroupScheduler()->Isolate();
   v8::HandleScope handle_scope(isolate);
   v8::Local<v8::Context> context = frame->MainWorldScriptContext();
-  if (context.IsEmpty())
+  if (context.IsEmpty()) {
     return;
+  }
 
   v8::Context::Scope context_scope(context);
 
-  gin::Handle<SearchBoxBindings> searchbox_controller =
-      gin::CreateHandle(isolate, new SearchBoxBindings());
-  if (searchbox_controller.IsEmpty())
-    return;
+  // This runs from RenderFrameObserver::DidClearWindowObject(), in the middle
+  // of a navigation commit. Author script must not run here: a page can
+  // install accessors on the frame's Object.prototype or window.chrome (they
+  // survive the initial-empty-document -> same-origin commit because the
+  // v8::Context is reused), and property operations below could otherwise
+  // invoke them synchronously. Such script can detach the frame, destroying
+  // the RenderFrameImpl and its observers while they are still on the stack
+  // (use-after-free). Make V8 throw instead of running script, and give up
+  // installing the bindings if any property operation fails.
+  v8::Isolate::DisallowJavascriptExecutionScope no_script(
+      isolate, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
+  v8::TryCatch try_catch(isolate);
 
-  gin::Handle<NewTabPageBindings> newtabpage_controller =
-      gin::CreateHandle(isolate, new NewTabPageBindings());
-  if (newtabpage_controller.IsEmpty())
+  auto* searchbox_controller = cppgc::MakeGarbageCollected<SearchBoxBindings>(
+      isolate->GetCppHeap()->GetAllocationHandle());
+  v8::Local<v8::Object> searchbox_wrapper;
+  if (!searchbox_controller->GetWrapper(isolate).ToLocal(&searchbox_wrapper)) {
     return;
+  }
 
-  v8::Local<v8::Object> chrome =
-      content::GetOrCreateChromeObject(isolate, context);
+  auto* newtabpage_controller = cppgc::MakeGarbageCollected<NewTabPageBindings>(
+      isolate->GetCppHeap()->GetAllocationHandle());
+  v8::Local<v8::Object> newtabpage_wrapper;
+  if (!newtabpage_controller->GetWrapper(isolate).ToLocal(
+          &newtabpage_wrapper)) {
+    return;
+  }
+
+  // Same as content::GetOrCreateChromeObject(), but uses CreateDataProperty()
+  // and tolerates property operations failing (see above) instead of
+  // CHECK-crashing on them.
+  v8::Local<v8::Object> global = context->Global();
+  v8::Local<v8::Value> chrome_value;
+  v8::Local<v8::Object> chrome;
+  if (global->Get(context, gin::StringToSymbol(isolate, "chrome"))
+          .ToLocal(&chrome_value) &&
+      chrome_value->IsObject()) {
+    chrome = chrome_value.As<v8::Object>();
+  } else {
+    if (try_catch.HasCaught()) {
+      return;
+    }
+    chrome = v8::Object::New(isolate);
+    if (!global
+             ->CreateDataProperty(
+                 context, gin::StringToSymbol(isolate, "chrome"), chrome)
+             .FromMaybe(false)) {
+      return;
+    }
+  }
+
   v8::Local<v8::Object> embedded_search = v8::Object::New(isolate);
-  embedded_search
-      ->Set(context, gin::StringToV8(isolate, "searchBox"),
-            searchbox_controller.ToV8())
-      .ToChecked();
-  embedded_search
-      ->Set(context, gin::StringToV8(isolate, "newTabPage"),
-            newtabpage_controller.ToV8())
-      .ToChecked();
-  chrome
-      ->Set(context, gin::StringToSymbol(isolate, "embeddedSearch"),
-            embedded_search)
-      .ToChecked();
+  if (!embedded_search
+           ->CreateDataProperty(context,
+                                gin::StringToSymbol(isolate, "searchBox"),
+                                searchbox_wrapper)
+           .FromMaybe(false) ||
+      !embedded_search
+           ->CreateDataProperty(context,
+                                gin::StringToSymbol(isolate, "newTabPage"),
+                                newtabpage_wrapper)
+           .FromMaybe(false) ||
+      !chrome
+           ->CreateDataProperty(context,
+                                gin::StringToSymbol(isolate, "embeddedSearch"),
+                                embedded_search)
+           .FromMaybe(false)) {
+    return;
+  }
 }
 
 // static

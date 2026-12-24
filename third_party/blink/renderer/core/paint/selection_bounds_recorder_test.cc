@@ -2,12 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "base/test/scoped_feature_list.h"
+#include "cc/base/features.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/renderer/core/editing/selection_template.h"
 #include "third_party/blink/renderer/core/editing/testing/selection_sample.h"
 #include "third_party/blink/renderer/core/page/focus_controller.h"
 #include "third_party/blink/renderer/core/paint/paint_controller_paint_test.h"
+#include "third_party/blink/renderer/core/paint/paint_info.h"
 
 using testing::ElementsAre;
 
@@ -263,7 +266,7 @@ TEST_F(SelectionBoundsRecorderTest, InvalidationForEmptyBounds) {
 
   // Move the selection around the start and end of the second div.
   local_frame->Selection().SetSelection(
-      SelectionInDOMTree::Builder()
+      SelectionInDomTree::Builder()
           .Collapse(Position(GetElementById("target")->firstChild(), 0))
           .Extend(Position(GetElementById("target")->firstChild(), 3))
           .Build(),
@@ -297,6 +300,157 @@ TEST_F(SelectionBoundsRecorderTest, InvalidationForEmptyBounds) {
 
   // Third div's chunk should no longer have an end value.
   EXPECT_FALSE(chunks[3].layer_selection_data);
+}
+
+TEST_F(SelectionBoundsRecorderTest, BoundsHidden) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(
+      ::features::kSelectionEdgeVisibilityUsesFullEdge);
+
+  LocalFrame* local_frame = GetDocument().GetFrame();
+  LoadAhem(*local_frame);
+  SetBodyInnerHTML(R"HTML(
+    <style>body { margin: 0; font: 80px Ahem; }</style>
+    <div id="container" style="width: 100px; height: 100px; overflow: hidden">
+      X<br>X
+    </div>
+  )HTML");
+
+  local_frame->Selection().SetHandleVisibleForTesting();
+  local_frame->GetPage()->GetFocusController().SetFocusedFrame(local_frame);
+  local_frame->Selection().SelectAll();
+  UpdateAllLifecyclePhasesForTest();
+
+  auto* host = local_frame->View()->RootCcLayer()->layer_tree_host();
+  EXPECT_FALSE(host->selection().start.hidden);
+  EXPECT_EQ(gfx::SelectionBound::LEFT, host->selection().start.type);
+  EXPECT_EQ(gfx::Point(), host->selection().start.edge_start);
+  EXPECT_EQ(gfx::Point(0, 80), host->selection().start.edge_end);
+  // End bound's edge_start is at y=80 (inside the 100px clip), so the handle
+  // is visible even though edge_end at y=160 is outside the clip.
+  EXPECT_FALSE(host->selection().end.hidden);
+  EXPECT_EQ(gfx::SelectionBound::RIGHT, host->selection().end.type);
+  EXPECT_EQ(gfx::Point(80, 80), host->selection().end.edge_start);
+  EXPECT_EQ(gfx::Point(80, 160), host->selection().end.edge_end);
+
+  auto* container = GetElementById("container");
+  container->scrollToForTesting(0, 59);
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_FALSE(host->selection().start.hidden);
+  EXPECT_EQ(gfx::SelectionBound::LEFT, host->selection().start.type);
+  EXPECT_EQ(gfx::Point(0, -59), host->selection().start.edge_start);
+  EXPECT_EQ(gfx::Point(0, 21), host->selection().start.edge_end);
+  // The end bound's edge_end is at y=101 (1px below the 100px clip), but
+  // edge_start is at y=21 (inside the clip). The full edge is used for
+  // visibility testing, so the handle should be visible.
+  EXPECT_FALSE(host->selection().end.hidden);
+  EXPECT_EQ(gfx::SelectionBound::RIGHT, host->selection().end.type);
+  EXPECT_EQ(gfx::Point(80, 21), host->selection().end.edge_start);
+  EXPECT_EQ(gfx::Point(80, 101), host->selection().end.edge_end);
+
+  container->scrollToForTesting(0, 60);
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_FALSE(host->selection().start.hidden);
+  EXPECT_EQ(gfx::SelectionBound::LEFT, host->selection().start.type);
+  EXPECT_EQ(gfx::Point(0, -60), host->selection().start.edge_start);
+  EXPECT_EQ(gfx::Point(0, 20), host->selection().start.edge_end);
+  EXPECT_FALSE(host->selection().end.hidden);
+  EXPECT_EQ(gfx::SelectionBound::RIGHT, host->selection().end.type);
+  EXPECT_EQ(gfx::Point(80, 20), host->selection().end.edge_start);
+  EXPECT_EQ(gfx::Point(80, 100), host->selection().end.edge_end);
+}
+
+// Regression test for crbug.com/451833352. When line-height > height on an
+// input, the selection edge_end overflows the clip by several pixels. The
+// selection handles should still be visible because part of the edge is within
+// the clip.
+TEST_F(SelectionBoundsRecorderTest, BoundsVisibleWithLineHeightOverflow) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(
+      ::features::kSelectionEdgeVisibilityUsesFullEdge);
+
+  LocalFrame* local_frame = GetDocument().GetFrame();
+  LoadAhem(*local_frame);
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      body { margin: 0; }
+      input {
+        font: 10px/50px Ahem;
+        height: 40px;
+        padding: 0;
+        border: 0;
+        box-sizing: border-box;
+      }
+    </style>
+    <input id="input" type="text" value="XXXX">
+  )HTML");
+
+  auto* input = GetElementById("input");
+  input->Focus();
+  local_frame->Selection().SetHandleVisibleForTesting();
+  local_frame->GetPage()->GetFocusController().SetFocusedFrame(local_frame);
+  local_frame->Selection().SelectAll();
+  UpdateAllLifecyclePhasesForTest();
+
+  auto* host = local_frame->View()->RootCcLayer()->layer_tree_host();
+  // Both start and end handles should be visible even though the edge_end
+  // extends below the input's clip due to line-height > height.
+  EXPECT_FALSE(host->selection().start.hidden);
+  EXPECT_FALSE(host->selection().end.hidden);
+}
+
+TEST_F(SelectionBoundsRecorderTest, ReplacedElementInResourceSubtree) {
+  SetBodyInnerHTML(R"HTML(
+    <svg width="200" height="200">
+      <filter id="f"><feImage href="#g"/></filter>
+      <g id="g">
+        <foreignObject width="100" height="100">
+          <img id="target_img" width="50" height="50">
+        </foreignObject>
+      </g>
+    </svg>
+    <div style="width: 100px; height: 100px; filter: url(#f)"></div>
+  )HTML");
+
+  LocalFrame* local_frame = GetDocument().GetFrame();
+  local_frame->Selection().SetHandleVisibleForTesting();
+  local_frame->GetPage()->GetFocusController().SetFocusedFrame(local_frame);
+  local_frame->Selection().SelectAll();
+  UpdateAllLifecyclePhasesForTest();
+
+  LayoutObject* target_img = GetLayoutObjectByElementId("target_img");
+  ASSERT_TRUE(target_img);
+  EXPECT_TRUE(target_img->IsSelected());
+  EXPECT_THAT(ContentDisplayItems(),
+              testing::Contains(
+                  IsSameId(target_img->Id(), DisplayItem::kSelectionTint)));
+  auto* host = local_frame->View()->RootCcLayer()->layer_tree_host();
+  EXPECT_NE(gfx::SelectionBound::EMPTY, host->selection().start.type);
+  EXPECT_NE(gfx::SelectionBound::EMPTY, host->selection().end.type);
+
+  LayoutObject* resource_g = GetLayoutObjectByElementId("g");
+  ASSERT_TRUE(resource_g);
+
+  PaintController paint_controller;
+  {
+    GraphicsContext context(paint_controller);
+    paint_controller.UpdateCurrentPaintChunkProperties(
+        PaintChunk::Id(resource_g->Id(), DisplayItem::kDrawingFirst),
+        *resource_g, PropertyTreeState::Root());
+    PaintInfo info(
+        context, CullRect::Infinite(), PaintPhase::kForeground,
+        /*descendant_painting_blocked=*/false,
+        PaintFlag::kOmitCompositingInfo | PaintFlag::kPaintingResourceSubtree);
+    resource_g->Paint(info);
+  }
+  const PaintArtifact& artifact = paint_controller.CommitNewDisplayItems();
+  EXPECT_FALSE(artifact.GetDisplayItemList().IsEmpty());
+  EXPECT_THAT(artifact.GetDisplayItemList(),
+              testing::Not(testing::Contains(
+                  IsSameId(target_img->Id(), DisplayItem::kSelectionTint))));
+  for (const auto& chunk : artifact.GetPaintChunks()) {
+    EXPECT_FALSE(chunk.layer_selection_data);
+  }
 }
 
 }  // namespace blink

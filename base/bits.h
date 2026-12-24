@@ -12,8 +12,10 @@
 
 #include <bit>
 #include <concepts>
+#include <type_traits>
 
 #include "base/check.h"
+#include "base/numerics/checked_math.h"
 
 namespace base::bits {
 
@@ -38,46 +40,30 @@ template <typename T>
 concept SignedIntegerDeprecatedDoNotUse =
     std::integral<T> && !UnsignedInteger<T>;
 
-// Returns true iff |value| is a power of 2. DEPRECATED; use
-// std::has_single_bit() instead.
-//
-// TODO(crbug.com/40256225): Switch uses and remove.
-template <typename T>
-  requires SignedIntegerDeprecatedDoNotUse<T>
-constexpr bool IsPowerOfTwoDeprecatedDoNotUse(T value) {
-  // From "Hacker's Delight": Section 2.1 Manipulating Rightmost Bits.
-  //
-  // Only positive integers with a single bit set are powers of two. If only one
-  // bit is set in x (e.g. 0b00000100000000) then |x-1| will have that bit set
-  // to zero and all bits to its right set to 1 (e.g. 0b00000011111111). Hence
-  // |x & (x-1)| is 0 iff x is a power of two.
-  return value > 0 && (value & (value - 1)) == 0;
-}
-
 // Round down |size| to a multiple of alignment, which must be a power of two.
 template <typename T>
   requires UnsignedInteger<T>
-inline constexpr T AlignDown(T size, T alignment) {
+[[nodiscard]] inline constexpr T AlignDown(T size, T alignment) {
   DCHECK(std::has_single_bit(alignment));
   return size & ~(alignment - 1);
 }
 
-// Round down |size| to a multiple of alignment, which must be a power of two.
-// DEPRECATED; use the UnsignedInteger version.
-//
-// TODO(crbug.com/40256225): Switch uses and remove.
+// We prevent deduction of the type for |alignment| to catch errors where its
+// type is incompatible with that of |size|.
 template <typename T>
-  requires SignedIntegerDeprecatedDoNotUse<T>
-inline constexpr T AlignDownDeprecatedDoNotUse(T size, T alignment) {
-  DCHECK(IsPowerOfTwoDeprecatedDoNotUse(alignment));
-  return size & ~(alignment - 1);
+  requires(IsCheckedNumeric<T> && UnsignedInteger<typename T::type>)
+[[nodiscard]] inline constexpr T AlignDown(T size,
+                                           std::type_identity_t<T> alignment) {
+  DCHECK(alignment.IsValidAnd(
+      [](typename T::type a) { return std::has_single_bit(a); }));
+  return size & ~(alignment - typename T::type{1});
 }
 
 // Move |ptr| back to the previous multiple of alignment, which must be a power
 // of two. Defined for types where sizeof(T) is one byte.
 template <typename T>
   requires(sizeof(T) == 1)
-inline T* AlignDown(T* ptr, uintptr_t alignment) {
+[[nodiscard]] inline T* AlignDown(T* ptr, uintptr_t alignment) {
   return reinterpret_cast<T*>(
       AlignDown(reinterpret_cast<uintptr_t>(ptr), alignment));
 }
@@ -85,9 +71,19 @@ inline T* AlignDown(T* ptr, uintptr_t alignment) {
 // Round up |size| to a multiple of alignment, which must be a power of two.
 template <typename T>
   requires UnsignedInteger<T>
-inline constexpr T AlignUp(T size, T alignment) {
+[[nodiscard]] inline constexpr T AlignUp(T size, T alignment) {
   DCHECK(std::has_single_bit(alignment));
   return (size + alignment - 1) & ~(alignment - 1);
+}
+
+template <typename T>
+  requires(IsCheckedNumeric<T> && UnsignedInteger<typename T::type>)
+[[nodiscard]] inline constexpr T AlignUp(T size,
+                                         std::type_identity_t<T> alignment) {
+  DCHECK(alignment.IsValidAnd(
+      [](typename T::type a) { return std::has_single_bit(a); }));
+  return (size + (alignment - typename T::type{1})) &
+         ~(alignment - typename T::type{1});
 }
 
 // Round up |size| to a multiple of alignment, which must be a power of two.
@@ -96,16 +92,18 @@ inline constexpr T AlignUp(T size, T alignment) {
 // TODO(crbug.com/40256225): Switch uses and remove.
 template <typename T>
   requires SignedIntegerDeprecatedDoNotUse<T>
-inline constexpr T AlignUpDeprecatedDoNotUse(T size, T alignment) {
-  DCHECK(IsPowerOfTwoDeprecatedDoNotUse(alignment));
-  return (size + alignment - 1) & ~(alignment - 1);
+[[nodiscard]] inline constexpr T AlignUpDeprecatedDoNotUse(T size,
+                                                           T alignment) {
+  using U = std::make_unsigned_t<T>;
+  DCHECK(std::has_single_bit(static_cast<U>(alignment)));
+  return static_cast<U>(size + alignment - 1) & ~static_cast<U>(alignment - 1);
 }
 
 // Advance |ptr| to the next multiple of alignment, which must be a power of
 // two. Defined for types where sizeof(T) is one byte.
 template <typename T>
   requires(sizeof(T) == 1)
-inline T* AlignUp(T* ptr, uintptr_t alignment) {
+[[nodiscard]] inline T* AlignUp(T* ptr, uintptr_t alignment) {
   return reinterpret_cast<T*>(
       AlignUp(reinterpret_cast<uintptr_t>(ptr), alignment));
 }
@@ -117,7 +115,7 @@ inline T* AlignUp(T* ptr, uintptr_t alignment) {
 //
 // A common use for this function is to take its result and use it to left-shift
 // a bit; instead of doing so, use std::bit_floor().
-constexpr int Log2Floor(uint32_t n) {
+[[nodiscard]] constexpr int Log2Floor(uint32_t n) {
   return 31 - std::countl_zero(n);
 }
 
@@ -128,7 +126,7 @@ constexpr int Log2Floor(uint32_t n) {
 //
 // A common use for this function is to take its result and use it to left-shift
 // a bit; instead of doing so, use std::bit_ceil().
-constexpr int Log2Ceiling(uint32_t n) {
+[[nodiscard]] constexpr int Log2Ceiling(uint32_t n) {
   // When n == 0, we want the function to return -1.
   // When n == 0, (n - 1) will underflow to 0xFFFFFFFF, which is
   // why the statement below starts with (n ? 32 : -1).

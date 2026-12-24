@@ -16,22 +16,31 @@
 #include "base/json/values_util.h"
 #include "base/lazy_instance.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/singleton.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
+#include "base/strings/string_util.h"
 #include "base/synchronization/lock.h"
+#include "base/task/single_thread_task_runner.h"
 #include "chrome/browser/android/android_theme_resources.h"
 #include "chrome/browser/android/profile_key_startup_accessor.h"
 #include "chrome/browser/android/profile_key_util.h"
 #include "chrome/browser/android/tab_android.h"
-#include "chrome/browser/download/android/dangerous_download_infobar_delegate.h"
 #include "chrome/browser/download/android/download_manager_service.h"
 #include "chrome/browser/download/android/download_utils.h"
 #include "chrome/browser/download/android/new_navigation_observer.h"
+#include "chrome/browser/download/chrome_download_manager_delegate.h"
+#include "chrome/browser/download/download_core_service.h"
+#include "chrome/browser/download/download_core_service_factory.h"
+#include "chrome/browser/download/download_item_model.h"
 #include "chrome/browser/download/download_offline_content_provider.h"
 #include "chrome/browser/download/download_offline_content_provider_factory.h"
 #include "chrome/browser/download/download_stats.h"
+#include "chrome/browser/download/download_ui_model.h"
+#include "chrome/browser/download/download_ui_safe_browsing_util.h"
 #include "chrome/browser/download/insecure_download_blocking.h"
+#include "chrome/browser/download/simple_download_manager_coordinator_factory.h"
 #include "chrome/browser/flags/android/chrome_feature_list.h"
 #include "chrome/browser/offline_pages/android/offline_page_bridge.h"
 #include "chrome/browser/permissions/permission_update_message_controller_android.h"
@@ -39,14 +48,17 @@
 #include "chrome/browser/ui/android/tab_model/tab_model.h"
 #include "chrome/browser/ui/android/tab_model/tab_model_list.h"
 #include "chrome/common/pref_names.h"
-#include "chrome/grit/branded_strings.h"
 #include "components/download/content/public/context_menu_download.h"
 #include "components/download/public/common/android/auto_resumption_handler.h"
+#include "components/download/public/common/download_danger_type.h"
 #include "components/download/public/common/download_item.h"
+#include "components/download/public/common/download_source.h"
+#include "components/download/public/common/simple_download_manager_coordinator.h"
 #include "components/infobars/content/content_infobar_manager.h"
 #include "components/pdf/common/constants.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/safe_browsing/core/common/features.h"
 #include "components/strings/grit/components_strings.h"
 #include "content/public/browser/browser_context.h"
@@ -56,6 +68,7 @@
 #include "content/public/browser/download_manager.h"
 #include "content/public/browser/download_manager_delegate.h"
 #include "content/public/browser/download_request_utils.h"
+#include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_view_host.h"
 #include "content/public/common/content_features.h"
@@ -65,12 +78,16 @@
 #include "ui/base/device_form_factor.h"
 #include "ui/base/page_transition_types.h"
 #include "url/android/gurl_android.h"
+#include "url/origin.h"
+#include "url/url_constants.h"
+
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies.h"
+#endif
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
 #include "chrome/android/chrome_jni_headers/DownloadController_jni.h"
 
-using base::android::ConvertUTF8ToJavaString;
-using base::android::JavaParamRef;
 using base::android::ScopedJavaLocalRef;
 using content::BrowserContext;
 using content::BrowserThread;
@@ -83,106 +100,59 @@ namespace {
 // Guards download_controller_
 base::LazyInstance<base::Lock>::DestructorAtExit g_download_controller_lock_;
 
-void CreateContextMenuDownloadInternal(
-    const content::WebContents::Getter& wc_getter,
-    const content::ContextMenuParams& params,
-    bool is_link,
-    bool granted) {
-  content::WebContents* web_contents = wc_getter.Run();
-  if (!granted)
-    return;
-
-  if (!web_contents) {
-    return;
-  }
-
-  RecordDownloadSource(DOWNLOAD_INITIATED_BY_CONTEXT_MENU);
-  auto origin = offline_pages::android::OfflinePageBridge::GetEncodedOriginApp(
-      web_contents);
-  download::CreateContextMenuDownload(web_contents, params, origin, is_link);
-}
-
-// Helper class for retrieving a DownloadManager.
-class DownloadManagerGetter : public DownloadManager::Observer {
+// Helper class for retrieving a SimpleDownloadManagerCoordinator.
+class DownloadCoordinatorGetter
+    : public download::SimpleDownloadManagerCoordinator::Observer {
  public:
-  explicit DownloadManagerGetter(DownloadManager* manager) : manager_(manager) {
-    manager_->AddObserver(this);
+  explicit DownloadCoordinatorGetter(
+      download::SimpleDownloadManagerCoordinator* coordinator)
+      : coordinator_(coordinator) {
+    if (coordinator_) {
+      coordinator_->AddObserver(this);
+    }
   }
 
-  DownloadManagerGetter(const DownloadManagerGetter&) = delete;
-  DownloadManagerGetter& operator=(const DownloadManagerGetter&) = delete;
+  DownloadCoordinatorGetter(const DownloadCoordinatorGetter&) = delete;
+  DownloadCoordinatorGetter& operator=(const DownloadCoordinatorGetter&) =
+      delete;
 
-  ~DownloadManagerGetter() override {
-    if (manager_)
-      manager_->RemoveObserver(this);
+  ~DownloadCoordinatorGetter() override {
+    if (coordinator_) {
+      coordinator_->RemoveObserver(this);
+    }
   }
 
-  void ManagerGoingDown(DownloadManager* manager) override {
-    manager_ = nullptr;
+  void OnManagerGoingDown(
+      download::SimpleDownloadManagerCoordinator* coordinator) override {
+    CHECK(coordinator_ == coordinator);
+    coordinator_->RemoveObserver(this);
+    coordinator_ = nullptr;
   }
 
-  DownloadManager* manager() { return manager_; }
+  download::SimpleDownloadManagerCoordinator* coordinator() {
+    return coordinator_;
+  }
 
  private:
-  raw_ptr<DownloadManager> manager_;
+  raw_ptr<download::SimpleDownloadManagerCoordinator> coordinator_;
 };
 
-void RemoveDownloadItem(std::unique_ptr<DownloadManagerGetter> getter,
+void RemoveDownloadItem(std::unique_ptr<DownloadCoordinatorGetter> getter,
                         const std::string& guid) {
-  if (!getter->manager())
-    return;
-  DownloadItem* item = getter->manager()->GetDownloadByGuid(guid);
-  if (item)
-    item->Remove();
-}
-
-void ScheduleRemoveDownloadItem(download::DownloadItem* download) {
-  auto download_manager_getter = std::make_unique<DownloadManagerGetter>(
-      content::DownloadItemUtils::GetBrowserContext(download)
-          ->GetDownloadManager());
-  content::GetUIThreadTaskRunner({})->PostTask(
-      FROM_HERE,
-      base::BindOnce(&RemoveDownloadItem, std::move(download_manager_getter),
-                     download->GetGuid()));
-}
-
-void OnRequestFileAccessResult(
-    const content::WebContents::Getter& web_contents_getter,
-    DownloadControllerBase::AcquireFileAccessPermissionCallback cb,
-    bool granted,
-    const std::string& permission_to_update) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-
-  if (!granted && !permission_to_update.empty() && web_contents_getter.Run()) {
-    WebContents* web_contents = web_contents_getter.Run();
-    std::vector<std::string> permissions;
-    permissions.push_back(permission_to_update);
-
-    PermissionUpdateMessageController::CreateForWebContents(web_contents);
-    PermissionUpdateMessageController::FromWebContents(web_contents)
-        ->ShowMessage(permissions, IDR_ANDORID_MESSAGE_PERMISSION_STORAGE,
-                      IDS_MESSAGE_MISSING_STORAGE_ACCESS_PERMISSION_TITLE,
-                      IDS_MESSAGE_STORAGE_ACCESS_PERMISSION_TEXT,
-                      std::move(cb));
+  if (!getter->coordinator()) {
     return;
   }
-
-  std::move(cb).Run(granted);
-}
-
-void OnStoragePermissionDecided(
-    DownloadControllerBase::AcquireFileAccessPermissionCallback cb,
-    bool granted) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-
-  std::move(cb).Run(granted);
+  DownloadItem* item = getter->coordinator()->GetDownloadByGuid(guid);
+  if (item) {
+    item->Remove();
+  }
 }
 
 bool ShouldOpenPdfInline(DownloadItem* item) {
   BrowserContext* context = content::DownloadItemUtils::GetBrowserContext(item);
   return context && context->GetDownloadManagerDelegate() &&
          context->GetDownloadManagerDelegate()->ShouldOpenPdfInline() &&
-         !item->IsMustDownload() && item->IsTransient();
+         item->AllowAutoOpenAfterCompletion() && item->IsTransient();
 }
 
 void CleanupAppVerificationTimestamps(download::DownloadItem* item) {
@@ -228,33 +198,55 @@ void LogAppVerificationPromptToPrefs(download::DownloadItem* item) {
   update->Append(base::TimeToValue(base::Time::Now()));
 }
 
-}  // namespace
+// LINT.IfChange(isEnterpriseBlockDownloadDangerType)
+bool isEnterpriseBlockDownloadDangerType(
+    download::DownloadDangerType danger_type) {
+  return danger_type == download::DOWNLOAD_DANGER_TYPE_BLOCKED_TOO_LARGE ||
+         danger_type ==
+             download::DOWNLOAD_DANGER_TYPE_BLOCKED_PASSWORD_PROTECTED ||
+         danger_type ==
+             download::DOWNLOAD_DANGER_TYPE_SENSITIVE_CONTENT_BLOCK ||
+         danger_type == download::DOWNLOAD_DANGER_TYPE_BLOCKED_SCAN_FAILED ||
+         danger_type == download::DOWNLOAD_DANGER_TYPE_FORCE_SAVE_TO_GDRIVE ||
+         danger_type == download::DOWNLOAD_DANGER_TYPE_FORCE_SAVE_TO_ONEDRIVE;
+}
+// LINT.ThenChange(//components/browser_ui/util/android/java/src/org/chromium/components/browser_ui/util/DownloadUtils.java:isBlockedSensitiveDownload)
 
-static void JNI_DownloadController_OnAcquirePermissionResult(
-    JNIEnv* env,
-    jlong callback_id,
-    jboolean granted,
-    std::string& permission_to_update) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  DCHECK(callback_id);
-
-  if (!DownloadController::GetInstance()
-           ->validator()
-           ->ValidateAndClearJavaCallback(callback_id)) {
-    return;
+ui::WindowAndroid* GetCurrentWindow() {
+  // Iterate through all tab models to find the active one.
+  for (const TabModel* model : TabModelList::models()) {
+    if (!model->IsActiveModel()) {
+      continue;
+    }
+    content::WebContents* active_web_contents = model->GetActiveWebContents();
+    if (active_web_contents) {
+      return active_web_contents->GetTopLevelNativeWindow();
+    }
   }
-
-  // Convert java long long int to c++ pointer, take ownership.
-  std::unique_ptr<DownloadController::AcquirePermissionCallback> cb(
-      reinterpret_cast<DownloadController::AcquirePermissionCallback*>(
-          callback_id));
-  std::move(*cb).Run(granted, permission_to_update);
+  return nullptr;
 }
 
-static void JNI_DownloadController_CancelDownload(JNIEnv* env,
-                                                  Profile* profile,
-                                                  std::string& download_guid) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+}  // namespace
+
+// static
+void DownloadController::ScheduleRemoveDownloadItem(
+    download::DownloadItem* item) {
+  ProfileKey* profile_key = GetProfileKey(item);
+  if (!profile_key) {
+    return;
+  }
+  auto coordinator_getter = std::make_unique<DownloadCoordinatorGetter>(
+      SimpleDownloadManagerCoordinatorFactory::GetForKey(profile_key));
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&RemoveDownloadItem, std::move(coordinator_getter),
+                     item->GetGuid()));
+}
+
+static void JNI_DownloadController_CancelDownload(
+    Profile* profile,
+    const std::string& download_guid) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
 
   DownloadManager* download_manager = profile->GetDownloadManager();
   if (download_manager) {
@@ -266,13 +258,10 @@ static void JNI_DownloadController_CancelDownload(JNIEnv* env,
 }
 
 static void JNI_DownloadController_DownloadUrl(
-    JNIEnv* env,
-    std::string& url,
-    const base::android::JavaParamRef<jobject>& jweb_contents) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+    const std::string& url,
+    content::WebContents* web_contents) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
 
-  content::WebContents* web_contents =
-      content::WebContents::FromJavaWebContents(jweb_contents);
   if (!web_contents) {
     return;
   }
@@ -290,11 +279,54 @@ static void JNI_DownloadController_DownloadUrl(
   }
 }
 
+static void JNI_DownloadController_DownloadLocalFile(
+    const std::string& url,
+    const std::u16string& suggested_name,
+    content::WebContents* web_contents) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
+  if (!web_contents) {
+    return;
+  }
+
+  const GURL gurl(url);
+  if (!gurl.SchemeIs(url::kContentScheme) && !gurl.SchemeIsFile()) {
+    // Only local files are supported; use DownloadUrl() for everything else.
+    return;
+  }
+
+  DownloadManager* download_manager =
+      web_contents->GetBrowserContext()->GetDownloadManager();
+  if (!download_manager) {
+    return;
+  }
+
+  std::unique_ptr<download::DownloadUrlParameters> dl_params =
+      content::DownloadRequestUtils::CreateDownloadForWebContentsMainFrame(
+          web_contents, gurl,
+          TRAFFIC_ANNOTATION_WITHOUT_PROTO("Download via toolbar menu"));
+  // The local file/URI was chosen by the browser, not by the frame's document,
+  // and `CreateDownloadForWebContentsMainFrame` is only used to associate the
+  // DownloadItem with `web_contents` (via `DownloadItemUtils::GetWebContents`).
+  // Clear `initiator` so:
+  // 1) `DownloadManagerImpl` treats this as a browser-vetted download and does
+  //    not require file-request permissions on the renderer process, and
+  // 2) `DownloadResponseHandler::OnReceiveResponse` does not wipe out
+  //    `suggested_name` due to an origin mismatch between the main frame (e.g.
+  //    `chrome-native://pdf/link?url=...`) and the `file://` or `content://`
+  //    download URL.
+  dl_params->set_initiator(std::nullopt);
+  dl_params->set_suggested_name(suggested_name);
+  dl_params->set_content_initiated(false);
+  dl_params->set_download_source(download::DownloadSource::TOOLBAR_MENU);
+  download_manager->DownloadUrl(std::move(dl_params));
+}
+
 // static
 DownloadControllerBase* DownloadControllerBase::Get() {
   base::AutoLock lock(g_download_controller_lock_.Get());
-  if (!DownloadControllerBase::download_controller_)
+  if (!DownloadControllerBase::download_controller_) {
     download_controller_ = DownloadController::GetInstance();
+  }
   return DownloadControllerBase::download_controller_;
 }
 
@@ -308,8 +340,9 @@ void DownloadControllerBase::SetDownloadControllerBase(
 // static
 void DownloadController::CloseTabIfEmpty(content::WebContents* web_contents,
                                          download::DownloadItem* download) {
-  if (!web_contents || !web_contents->GetController().IsInitialNavigation())
+  if (!web_contents || !web_contents->GetController().IsInitialNavigation()) {
     return;
+  }
 
   // If the download is dangerous, don't close the tab now. The dangerous
   // infobar needs to be shown.
@@ -319,8 +352,9 @@ void DownloadController::CloseTabIfEmpty(content::WebContents* web_contents,
   }
 
   TabModel* tab_model = TabModelList::GetTabModelForWebContents(web_contents);
-  if (!tab_model || tab_model->GetTabCount() == 1)
+  if (!tab_model || tab_model->GetTabCount() == 1) {
     return;
+  }
 
   if (!download) {
     web_contents->Close();
@@ -356,39 +390,6 @@ DownloadController::DownloadController() = default;
 
 DownloadController::~DownloadController() = default;
 
-void DownloadController::AcquireFileAccessPermission(
-    const content::WebContents::Getter& web_contents_getter,
-    DownloadControllerBase::AcquireFileAccessPermissionCallback cb) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-
-  WebContents* web_contents = web_contents_getter.Run();
-  ui::ViewAndroid* view_android =
-      web_contents ? web_contents->GetNativeView() : nullptr;
-  ui::WindowAndroid* window_android =
-      view_android ? view_android->GetWindowAndroid() : nullptr;
-  ScopedJavaLocalRef<jobject> jwindow_android =
-      window_android ? window_android->GetJavaObject()
-                     : ScopedJavaLocalRef<jobject>();
-  JNIEnv* env = base::android::AttachCurrentThread();
-
-  bool has_file_access_permission =
-      Java_DownloadController_hasFileAccess(env, jwindow_android);
-  if (has_file_access_permission) {
-    content::GetUIThreadTaskRunner({})->PostTask(
-        FROM_HERE, base::BindOnce(std::move(cb), true));
-    return;
-  }
-
-  AcquirePermissionCallback callback(base::BindOnce(
-      &OnRequestFileAccessResult, web_contents_getter,
-      base::BindOnce(&OnStoragePermissionDecided, std::move(cb))));
-  // Make copy on the heap so we can pass the pointer through JNI.
-  intptr_t callback_id = reinterpret_cast<intptr_t>(
-      new AcquirePermissionCallback(std::move(callback)));
-  validator_.AddJavaCallback(callback_id);
-  Java_DownloadController_requestFileAccess(env, callback_id, jwindow_android);
-}
-
 void DownloadController::CreateAndroidDownload(
     const content::WebContents::Getter& wc_getter,
     const DownloadInfo& info) {
@@ -400,21 +401,7 @@ void DownloadController::CreateAndroidDownload(
 void DownloadController::StartAndroidDownload(
     const content::WebContents::Getter& wc_getter,
     const DownloadInfo& info) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-
-  AcquireFileAccessPermission(
-      wc_getter,
-      base::BindOnce(&DownloadController::StartAndroidDownloadInternal,
-                     base::Unretained(this), wc_getter, info));
-}
-
-void DownloadController::StartAndroidDownloadInternal(
-    const content::WebContents::Getter& wc_getter,
-    const DownloadInfo& info,
-    bool allowed) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  if (!allowed)
-    return;
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
 
   JNIEnv* env = base::android::AttachCurrentThread();
   std::u16string file_name =
@@ -422,20 +409,10 @@ void DownloadController::StartAndroidDownloadInternal(
                                 std::string(),  // referrer_charset
                                 std::string(),  // suggested_name
                                 info.original_mime_type, default_file_name_);
-  ScopedJavaLocalRef<jobject> jurl =
-      url::GURLAndroid::FromNativeGURL(env, info.url);
-  ScopedJavaLocalRef<jstring> juser_agent =
-      ConvertUTF8ToJavaString(env, info.user_agent);
-  ScopedJavaLocalRef<jstring> jmime_type =
-      ConvertUTF8ToJavaString(env, info.original_mime_type);
-  ScopedJavaLocalRef<jstring> jcookie =
-      ConvertUTF8ToJavaString(env, info.cookie);
-  ScopedJavaLocalRef<jobject> jreferer =
-      url::GURLAndroid::FromNativeGURL(env, info.referer);
-  ScopedJavaLocalRef<jstring> jfile_name =
-      base::android::ConvertUTF16ToJavaString(env, file_name);
+
   Java_DownloadController_enqueueAndroidDownloadManagerRequest(
-      env, jurl, juser_agent, jfile_name, jmime_type, jcookie, jreferer);
+      env, info.url, info.user_agent, file_name, info.original_mime_type,
+      info.cookie, info.referer);
 
   WebContents* web_contents = wc_getter.Run();
   CloseTabIfEmpty(web_contents, nullptr);
@@ -457,8 +434,9 @@ void DownloadController::OnDownloadStarted(DownloadItem* download_item) {
         JNIEnv* env = base::android::AttachCurrentThread();
         ScopedJavaLocalRef<jobject> j_item =
             DownloadManagerService::CreateJavaDownloadInfo(env, download_item);
-        Java_DownloadController_onPdfDownloadStarted(env, tab->GetJavaObject(),
-                                                     j_item);
+        Java_DownloadController_onPdfDownloadStarted(
+            env, tab->GetJavaObject(), j_item,
+            download_item->GetRequestInitiator());
         should_cancel_download = false;
       }
     }
@@ -474,12 +452,14 @@ void DownloadController::OnDownloadStarted(DownloadItem* download_item) {
   download_item->RemoveObserver(this);
   download_item->AddObserver(this);
 
-  if (download::AutoResumptionHandler::Get())
+  if (download::AutoResumptionHandler::Get()) {
     download::AutoResumptionHandler::Get()->OnDownloadStarted(download_item);
+  }
 
   ProfileKey* profile_key = GetProfileKey(download_item);
-  if (!profile_key)
+  if (!profile_key) {
     return;
+  }
 
   DownloadOfflineContentProviderFactory::GetForKey(profile_key)
       ->OnDownloadStarted(download_item);
@@ -497,9 +477,26 @@ void DownloadController::OnDownloadUpdated(DownloadItem* item) {
   }
 
   if (item->IsDangerous() && (item->GetState() != DownloadItem::CANCELLED)) {
-    // Dont't show notification for a dangerous download, as user can resume
-    // the download after browser crash through notification.
-    OnDangerousDownload(item);
+    DownloadItemModel model{item};
+    bool warning_shown = false;
+    if (item->GetDangerType() ==
+        download::DOWNLOAD_DANGER_TYPE_SENSITIVE_CONTENT_WARNING) {
+      warning_shown = OnSensitiveDownload(item);
+    } else if (isEnterpriseBlockDownloadDangerType(item->GetDangerType())) {
+      // The download is deemed blocked by enterprise policy, do
+      // nothing here so the download will fail the completion check.
+    } else if (ShouldShowSafeBrowsingAndroidDownloadWarnings(
+                   /*enable_for_telemetry=*/true)) {
+      warning_shown = ShowDangerousDownloadWarning(model);
+    } else {
+      // Don't show notification for a dangerous download, as user can resume
+      // the download after browser crash through notification.
+      warning_shown = OnDangerousDownload(item);
+    }
+
+    if (warning_shown) {
+      MaybeRecordDangerousDownloadWarningShown(model);
+    }
     return;
   }
 
@@ -511,10 +508,17 @@ void DownloadController::OnDownloadUpdated(DownloadItem* item) {
           .StartEnableVerifyApps(base::BindOnce(
               &DownloadController::EnableVerifyAppsDone,
               // base::Unretained is safe because `this` is a singleton.
-              base::Unretained(this), item));
+              base::Unretained(this)));
     } else if (app_verification_prompt_download_ != item) {
       OnDownloadComplete(item);
     }
+  }
+
+  // Transient inline PDF downloads have no download notification, so tell
+  // the PDF page directly when the download fails. The early return above
+  // already guarantees that any transient item here is an inline PDF.
+  if (item->GetState() == DownloadItem::INTERRUPTED && item->IsTransient()) {
+    OnDownloadFailed(item);
   }
 }
 
@@ -525,32 +529,95 @@ void DownloadController::OnDownloadDestroyed(download::DownloadItem* item) {
   }
 }
 
-void DownloadController::OnDangerousDownload(download::DownloadItem* item) {
-  WebContents* web_contents = content::DownloadItemUtils::GetWebContents(item);
-  if (!web_contents) {
-    ScheduleRemoveDownloadItem(item);
-    item->RemoveObserver(this);
-    return;
+bool DownloadController::ShowDangerousDownloadWarning(DownloadUIModel& model) {
+  download::DownloadItem* item = model.GetDownloadItem();
+  CHECK(item);
+  // Schedule the dangerous download to be canceled after a time delay.
+  if (!safe_browsing::kMaliciousApkDownloadCheckTelemetryOnly.Get() &&
+      model.IsEphemeralWarning()) {
+    if (DownloadCoreService* download_core_service =
+            DownloadCoreServiceFactory::GetForBrowserContext(
+                content::DownloadItemUtils::GetBrowserContext(item))) {
+      if (ChromeDownloadManagerDelegate* delegate =
+              download_core_service->GetDownloadManagerDelegate()) {
+        delegate->ScheduleCancelForEphemeralWarning(item->GetGuid());
+      }
+    }
+    // This ephemeral warning will be shown as a download message rather than a
+    // dialog.
+    return true;
   }
 
-  ui::ViewAndroid* view_android =
-      web_contents ? web_contents->GetNativeView() : nullptr;
+  // For generic filetype warnings, fall back to the DangerousDownloadDialog.
+  // TODO(crbug.com/397407934): Consider implementing matching UX for
+  // DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE to replace DangerousDownloadDialog.
+  if (item->GetDangerType() == download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE ||
+      item->GetDangerType() ==
+          download::DOWNLOAD_DANGER_TYPE_POTENTIALLY_UNWANTED) {
+    return ShowDangerousDownloadDialog(item);
+  }
+  return false;
+}
+
+bool DownloadController::OnDangerousDownload(download::DownloadItem* item) {
+  // The chrome.downloads extension API uses the dangerous download prompt
+  // shared by all extensions platforms (see download_danger_dialog.cc).
+  if (item->GetDownloadSource() == download::DownloadSource::EXTENSION_API) {
+    return false;
+  }
+
   ui::WindowAndroid* window_android =
-      view_android ? view_android->GetWindowAndroid() : nullptr;
+      GetWindowHelper(item, /*should_schedule_removal=*/true);
+
   if (!dangerous_download_bridge_) {
     dangerous_download_bridge_ =
         std::make_unique<DangerousDownloadDialogBridge>();
   }
   dangerous_download_bridge_->Show(item, window_android);
+  return (window_android != nullptr);
+}
+
+bool DownloadController::OnSensitiveDownload(download::DownloadItem* item) {
+  ui::WindowAndroid* window_android =
+      GetWindowHelper(item, /*should_schedule_removal=*/true);
+
+  if (!policy_warning_download_bridge_) {
+    policy_warning_download_bridge_ =
+        std::make_unique<PolicyWarningDownloadDialogBridge>();
+  }
+  policy_warning_download_bridge_->Show(item, window_android);
+  return (window_android != nullptr);
+}
+
+bool DownloadController::ShowDangerousDownloadDialog(
+    download::DownloadItem* item) {
+  if (item->GetDownloadSource() == download::DownloadSource::EXTENSION_API) {
+    return false;
+  }
+
+  // Check the current active window first (or if the originating tab is
+  // inactive).
+  ui::WindowAndroid* window_android = GetCurrentWindow();
+  if (!window_android) {
+    window_android = GetWindowHelper(item, /*should_schedule_removal=*/false);
+  }
+  if (!window_android && !base::FeatureList::IsEnabled(
+                             safe_browsing::kMaliciousApkDownloadCheck)) {
+    return false;
+  }
+
+  if (!dangerous_download_bridge_) {
+    dangerous_download_bridge_ =
+        std::make_unique<DangerousDownloadDialogBridge>();
+  }
+  dangerous_download_bridge_->Show(item, window_android);
+  return true;
 }
 
 void DownloadController::EnableVerifyAppsDone(
-    download::DownloadItem* item,
     safe_browsing::VerifyAppsEnabledResult result) {
-  base::UmaHistogramEnumeration(
-      "SBClientDownload.AndroidAppVerificationPromptResult", result);
-
   if (app_verification_prompt_download_ != nullptr) {
+    DownloadItem* item = app_verification_prompt_download_;
     app_verification_prompt_download_ = nullptr;
     OnDownloadComplete(item);
   }
@@ -587,19 +654,42 @@ void DownloadController::OnDownloadComplete(download::DownloadItem* item) {
       env, tab ? tab->GetJavaObject() : nullptr, j_item, is_download_safe);
 }
 
+void DownloadController::OnDownloadFailed(download::DownloadItem* item) {
+  JNIEnv* env = base::android::AttachCurrentThread();
+  ScopedJavaLocalRef<jobject> j_item =
+      DownloadManagerService::CreateJavaDownloadInfo(env, item);
+  // Keep observing resumable downloads so a later auto-resumption still
+  // reaches OnDownloadComplete(); otherwise stop observing, as the
+  // COMPLETE path does.
+  if (!item->CanResume()) {
+    item->RemoveObserver(this);
+  }
+  TabAndroid* tab = nullptr;
+  // The primary page changed when the native page was shown, so use the
+  // original WebContents (see OnDownloadComplete()).
+  content::WebContents* web_contents =
+      content::DownloadItemUtils::GetOriginalWebContents(item);
+  if (web_contents) {
+    tab = TabAndroid::FromWebContents(web_contents);
+  }
+  Java_DownloadController_onDownloadFailed(
+      env, tab ? tab->GetJavaObject() : nullptr, j_item);
+}
+
 void DownloadController::StartContextMenuDownload(
+    const GURL& url,
     const ContextMenuParams& params,
     WebContents* web_contents,
-    bool is_link) {
-  int process_id = web_contents->GetRenderViewHost()->GetProcess()->GetID();
-  int routing_id = web_contents->GetRenderViewHost()->GetRoutingID();
+    bool is_media) {
+  if (!web_contents) {
+    return;
+  }
 
-  const content::WebContents::Getter& wc_getter(
-      base::BindRepeating(&GetWebContents, process_id, routing_id));
-
-  AcquireFileAccessPermission(
-      wc_getter, base::BindOnce(&CreateContextMenuDownloadInternal, wc_getter,
-                                params, is_link));
+  RecordDownloadSource(DOWNLOAD_INITIATED_BY_CONTEXT_MENU);
+  auto origin = offline_pages::android::OfflinePageBridge::GetEncodedOriginApp(
+      web_contents);
+  download::CreateContextMenuDownload(url, web_contents, params, origin,
+                                      is_media);
 }
 
 ProfileKey* DownloadController::GetProfileKey(DownloadItem* download_item) {
@@ -607,10 +697,11 @@ ProfileKey* DownloadController::GetProfileKey(DownloadItem* download_item) {
       content::DownloadItemUtils::GetBrowserContext(download_item));
 
   ProfileKey* profile_key;
-  if (profile)
+  if (profile) {
     profile_key = profile->GetProfileKey();
-  else
+  } else {
     profile_key = ProfileKeyStartupAccessor::GetInstance()->profile_key();
+  }
 
   return profile_key;
 }
@@ -632,3 +723,20 @@ bool DownloadController::ShouldShowAppVerificationPrompt(
 
   return true;
 }
+
+ui::WindowAndroid* DownloadController::GetWindowHelper(
+    download::DownloadItem* item,
+    bool should_schedule_removal) {
+  WebContents* web_contents = content::DownloadItemUtils::GetWebContents(item);
+  if (should_schedule_removal && !web_contents) {
+    ScheduleRemoveDownloadItem(item);
+    item->RemoveObserver(this);
+    return nullptr;
+  }
+
+  ui::ViewAndroid* view_android =
+      web_contents ? web_contents->GetNativeView() : nullptr;
+  return view_android ? view_android->GetWindowAndroid() : nullptr;
+}
+
+DEFINE_JNI(DownloadController)

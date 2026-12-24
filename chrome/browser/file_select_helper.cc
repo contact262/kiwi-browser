@@ -6,31 +6,35 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "base/feature_list.h"
+#include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/memory/ptr_util.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/thread_pool.h"
 #include "base/threading/hang_watcher.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
+#include "chrome/browser/actor/tools/file_picker_interceptor.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/enterprise/connectors/common.h"
 #include "chrome/browser/platform_util.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_manager.h"
-#include "chrome/browser/ui/browser_dialogs.h"
-#include "chrome/browser/ui/chrome_select_file_policy.h"
+#include "chrome/browser/ui/dialogs/browser_dialogs.h"
+#include "chrome/browser/ui/select_file_policy/chrome_select_file_policy.h"
 #include "chrome/grit/generated_resources.h"
 #include "components/enterprise/buildflags/buildflags.h"
 #include "components/enterprise/common/proto/connectors.pb.h"
-#include "components/safe_browsing/buildflags.h"
+#include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/file_select_listener.h"
@@ -39,28 +43,28 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/content_features.h"
+#include "content/public/common/url_constants.h"
 #include "net/base/filename_util.h"
 #include "net/base/mime_util.h"
+#include "third_party/blink/public/mojom/devtools/console_message.mojom.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/models/dialog_model.h"
 #include "ui/shell_dialogs/selected_file_info.h"
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/ash/file_manager/fileapi_util.h"
+#include "chrome/browser/ash/fusebox/fusebox_server.h"
 #include "content/public/browser/site_instance.h"
-#endif
-
-#if BUILDFLAG(FULL_SAFE_BROWSING)
-#include "chrome/browser/safe_browsing/download_protection/download_protection_service.h"
-#include "chrome/browser/safe_browsing/download_protection/download_protection_util.h"
-#include "chrome/browser/safe_browsing/safe_browsing_service.h"
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/content_uri_utils.h"
+#include "components/enterprise/connectors/core/features.h"
 #else
 #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/picture_in_picture/scoped_disallow_picture_in_picture.h"
+#include "chrome/browser/picture_in_picture/scoped_tuck_picture_in_picture.h"
 #endif  // BUILDFLAG(IS_ANDROID)
 
 using blink::mojom::FileChooserFileInfo;
@@ -74,70 +78,73 @@ DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kCancelButtonId);
 
 namespace {
 
+#if !BUILDFLAG(IS_ANDROID)
+// The minimum size of the top-level window to safely show a file chooser
+// dialog without occlusion risk (See crbug.com/479258455).
+constexpr gfx::Size kMinFileChooserWindowSize(400, 300);
+
+gfx::Size GetMinFileChooserWindowSize() {
+  if (!base::FeatureList::IsEnabled(features::kFileChooserMinWindowSize)) {
+    return gfx::Size();
+  }
+  return kMinFileChooserWindowSize;
+}
+
+void LogFileChooserWindowTooSmallDetails(content::WebContents* web_contents) {
+  if (!web_contents) {
+    return;
+  }
+  const gfx::Size size =
+      content::WebContentsBasedCanceller::GetTopLevelWindowSize(web_contents);
+  if (!size.IsEmpty()) {
+    base::UmaHistogramCounts10000("Content.FileChooser.SuppressedWindowWidth",
+                                  size.width());
+    base::UmaHistogramCounts10000("Content.FileChooser.SuppressedWindowHeight",
+                                  size.height());
+  }
+  if (content::RenderFrameHost* rfh = web_contents->GetPrimaryMainFrame()) {
+    rfh->AddMessageToConsole(
+        blink::mojom::ConsoleMessageLevel::kWarning,
+        "File chooser dialog was suppressed because the top-level window "
+        "size is smaller than the minimum required size (400x300).");
+  }
+}
+
+void LogFileChooserSuppressedByWindowSize(content::WebContents* web_contents,
+                                          bool suppressed) {
+  base::UmaHistogramBoolean("Content.FileChooser.SuppressedByWindowSize",
+                            suppressed);
+  if (suppressed) {
+    LogFileChooserWindowTooSmallDetails(web_contents);
+  }
+}
+
+void LogFileChooserCancelledByWindowResize(content::WebContents* web_contents,
+                                           bool cancelled) {
+  base::UmaHistogramBoolean("Content.FileChooser.CancelledByWindowResize",
+                            cancelled);
+  if (cancelled) {
+    LogFileChooserWindowTooSmallDetails(web_contents);
+  }
+}
+#endif  // !BUILDFLAG(IS_ANDROID)
+
 void DeleteFiles(std::vector<base::FilePath> paths) {
   for (auto& file_path : paths)
     base::DeleteFile(file_path);
 }
 
 bool IsValidProfile(Profile* profile) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
   if (!profile) {
     return false;
   }
   // No profile manager in unit tests.
-  if (!g_browser_process->profile_manager())
+  if (!g_browser_process->profile_manager()) {
     return true;
+  }
   return g_browser_process->profile_manager()->IsValidProfile(profile);
 }
-
-#if BUILDFLAG(FULL_SAFE_BROWSING)
-
-// Safe Browsing checks are only applied when `params->mode` is
-// `kSave`, which is only for PPAPI requests.
-bool IsDownloadAllowedBySafeBrowsing(
-    safe_browsing::DownloadCheckResult result) {
-  using Result = safe_browsing::DownloadCheckResult;
-  switch (result) {
-    // Only allow downloads that are marked as SAFE or UNKNOWN by SafeBrowsing.
-    // All other types are going to be blocked. UNKNOWN could be the result of a
-    // failed safe browsing ping.
-    case Result::UNKNOWN:
-    case Result::SAFE:
-    case Result::ALLOWLISTED_BY_POLICY:
-      return true;
-
-    case Result::DANGEROUS:
-    case Result::UNCOMMON:
-    case Result::DANGEROUS_HOST:
-    case Result::POTENTIALLY_UNWANTED:
-    case Result::DANGEROUS_ACCOUNT_COMPROMISE:
-      return false;
-
-    // Safe Browsing should only return these results for client downloads, not
-    // for PPAPI downloads.
-    case Result::ASYNC_SCANNING:
-    case Result::ASYNC_LOCAL_PASSWORD_SCANNING:
-    case Result::BLOCKED_PASSWORD_PROTECTED:
-    case Result::BLOCKED_TOO_LARGE:
-    case Result::SENSITIVE_CONTENT_BLOCK:
-    case Result::SENSITIVE_CONTENT_WARNING:
-    case Result::DEEP_SCANNED_SAFE:
-    case Result::PROMPT_FOR_SCANNING:
-    case Result::PROMPT_FOR_LOCAL_PASSWORD_SCANNING:
-    case Result::DEEP_SCANNED_FAILED:
-    case Result::BLOCKED_SCAN_FAILED:
-    case Result::IMMEDIATE_DEEP_SCAN:
-      NOTREACHED();
-  }
-  NOTREACHED();
-}
-
-void InterpretSafeBrowsingVerdict(base::OnceCallback<void(bool)> recipient,
-                                  safe_browsing::DownloadCheckResult result) {
-  std::move(recipient).Run(IsDownloadAllowedBySafeBrowsing(result));
-}
-
-#endif
 
 #if BUILDFLAG(IS_ANDROID)
 std::u16string GetDisplayName(const base::FilePath& content_uri) {
@@ -148,6 +155,21 @@ std::u16string GetDisplayName(const base::FilePath& content_uri) {
   return display_name;
 }
 #endif
+
+#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+// Returns whether files picked by the user can be scanned by enterprise
+// content analysis.
+bool IsFileAttachedScanningEnabled() {
+#if BUILDFLAG(IS_ANDROID)
+  // On Android, scanning stays behind a flag until the content analysis UI is
+  // implemented there.
+  return base::FeatureList::IsEnabled(
+      enterprise_connectors::kEnableFileAttachedEnterpriseScanOnClank);
+#else
+  return true;
+#endif  // BUILDFLAG(IS_ANDROID)
+}
+#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
 
 }  // namespace
 
@@ -285,7 +307,9 @@ std::unique_ptr<ui::DialogModel> FileSelectHelper::CreateConfirmationDialog(
       .SetCloseActionCallback(
           base::BindOnce(std::move(cancel_callbacks.second),
                          std::vector<FileChooserFileInfoPtr>()))
-      .SetInitiallyFocusedField(kCancelButtonId);
+      .SetInitiallyFocusedField(kCancelButtonId)
+      .OverrideDefaultButton(ui::mojom::DialogButton::kCancel)
+      .SetEnableInputProtection(true);
   return dialog_builder.Build();
 }
 
@@ -302,6 +326,7 @@ void FileSelectHelper::OnListDone(int error) {
   std::unique_ptr<ActiveDirectoryEnumeration> entry =
       std::move(directory_enumeration_);
   if (error) {
+    entry.reset();
     FileSelectionCanceled();
     return;
   }
@@ -319,6 +344,7 @@ void FileSelectHelper::OnListDone(int error) {
                        this));
     chrome::ShowTabModal(std::move(model), web_contents_);
   } else {
+    entry.reset();
     listener_->FileSelected(std::move(chooser_files), base_dir_,
                             FileChooserParams::Mode::kUploadFolder);
     listener_.reset();
@@ -331,7 +357,7 @@ void FileSelectHelper::ConvertToFileChooserFileInfoList(
   if (AbortIfWebContentsDestroyed())
     return;
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
   if (!files.empty()) {
     if (!IsValidProfile(profile_)) {
       RunFileChooserEnd();
@@ -350,7 +376,7 @@ void FileSelectHelper::ConvertToFileChooserFileInfoList(
                        this));
     return;
   }
-#endif  // BUILDFLAG(IS_CHROMEOS_ASH)
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
   std::vector<FileChooserFileInfoPtr> chooser_files;
   for (const auto& file : files) {
@@ -363,22 +389,74 @@ void FileSelectHelper::ConvertToFileChooserFileInfoList(
   PerformContentAnalysisIfNeeded(std::move(chooser_files));
 }
 
+base::FilePath FileSelectHelper::MaybeSubstituteFuseboxFilePath(
+    const blink::mojom::FileSystemFileInfo& file_system_info) {
+#if BUILDFLAG(IS_CHROMEOS)
+  content::SiteInstance* site_instance = render_frame_host_->GetSiteInstance();
+  storage::FileSystemContext* file_system_context =
+      profile_->GetStoragePartition(site_instance)->GetFileSystemContext();
+  if (!file_system_context) {
+    return base::FilePath();
+  }
+
+  const storage::FileSystemURL cracked_url =
+      file_system_context->CrackURLInFirstPartyContext(file_system_info.url);
+  if (!cracked_url.is_valid()) {
+    return base::FilePath();
+  }
+
+  GURL external_gurl;
+  if (!file_manager::util::ConvertAbsoluteFilePathToFileSystemUrl(
+          profile_, cracked_url.path(), file_manager::util::GetFileManagerURL(),
+          &external_gurl)) {
+    return base::FilePath();
+  }
+
+  const storage::FileSystemURL external_cracked_url =
+      file_system_context->CrackURLInFirstPartyContext(external_gurl);
+  if (!external_cracked_url.is_valid()) {
+    return base::FilePath();
+  }
+
+  return fusebox::Server::SubstituteFuseboxFilePath(external_cracked_url);
+#else
+  return base::FilePath();
+#endif
+}
+
 void FileSelectHelper::PerformContentAnalysisIfNeeded(
     std::vector<FileChooserFileInfoPtr> list) {
   if (AbortIfWebContentsDestroyed())
     return;
 
-#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
   enterprise_connectors::ContentAnalysisDelegate::Data data;
-  if (enterprise_connectors::ContentAnalysisDelegate::IsEnabled(
+  if (IsFileAttachedScanningEnabled() &&
+      enterprise_connectors::ContentAnalysisDelegate::IsEnabled(
           profile_, web_contents_->GetLastCommittedURL(), &data,
           enterprise_connectors::AnalysisConnector::FILE_ATTACHED)) {
+    if (render_frame_host_) {
+      data.initiating_frame_id = render_frame_host_->GetGlobalId();
+    }
     data.reason =
         enterprise_connectors::ContentAnalysisRequest::FILE_PICKER_DIALOG;
     data.paths.reserve(list.size());
     for (const auto& file : list) {
-      if (file && file->is_native_file())
+      if (!file) {
+        continue;
+      }
+      if (file->is_native_file()) {
         data.paths.push_back(file->get_native_file()->file_path);
+      }
+#if BUILDFLAG(IS_CHROMEOS)
+      else if (file->is_file_system()) {
+        base::FilePath path =
+            MaybeSubstituteFuseboxFilePath(*file->get_file_system());
+        if (!path.empty()) {
+          data.paths.push_back(std::move(path));
+        }
+      }
+#endif
     }
 
     if (data.paths.empty()) {
@@ -388,17 +466,17 @@ void FileSelectHelper::PerformContentAnalysisIfNeeded(
           web_contents_, std::move(data),
           base::BindOnce(&FileSelectHelper::ContentAnalysisCompletionCallback,
                          this, std::move(list)),
-          safe_browsing::DeepScanAccessPoint::UPLOAD);
+          enterprise_connectors::DeepScanAccessPoint::UPLOAD);
     }
   } else {
     NotifyListenerAndEnd(std::move(list));
   }
 #else
   NotifyListenerAndEnd(std::move(list));
-#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
 }
 
-#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
 void FileSelectHelper::ContentAnalysisCompletionCallback(
     std::vector<blink::mojom::FileChooserFileInfoPtr> list,
     const enterprise_connectors::ContentAnalysisDelegate::Data& data,
@@ -406,16 +484,17 @@ void FileSelectHelper::ContentAnalysisCompletionCallback(
   if (AbortIfWebContentsDestroyed())
     return;
 
-  DCHECK_EQ(data.text.size(), 0u);
-  DCHECK_EQ(result.text_results.size(), 0u);
-  DCHECK_EQ(data.paths.size(), result.paths_results.size());
-  DCHECK_GE(list.size(), result.paths_results.size());
+  CHECK_EQ(data.text.size(), 0u, base::NotFatalUntil::M162);
+  CHECK_EQ(result.text_results.size(), 0u, base::NotFatalUntil::M162);
+  CHECK_EQ(data.paths.size(), result.paths_results.size(),
+           base::NotFatalUntil::M162);
+  CHECK_GE(list.size(), result.paths_results.size(), base::NotFatalUntil::M162);
 
   // If the user chooses to upload a folder and the folder contains sensitive
   // files, block the entire folder and update `result` to reflect the block
   // verdict for all files scanned.
   if (dialog_type_ == ui::SelectFileDialog::SELECT_UPLOAD_FOLDER) {
-    if (base::Contains(result.paths_results, false)) {
+    if (std::ranges::contains(result.paths_results, false)) {
       list.clear();
       for (size_t index = 0; index < data.paths.size(); ++index) {
         result.paths_results[index] = false;
@@ -427,10 +506,21 @@ void FileSelectHelper::ContentAnalysisCompletionCallback(
   }
 
   // For single or multiple file uploads, remove any files that did not pass the
-  // deep scan. Non-native files are skipped.
+  // deep scan. Non-native files not backed by fusebox are skipped.
   size_t i = 0;
   for (auto it = list.begin(); it != list.end();) {
+    bool is_scanned = false;
     if ((*it)->is_native_file()) {
+      is_scanned = true;
+    }
+#if BUILDFLAG(IS_CHROMEOS)
+    else if ((*it)->is_file_system()) {
+      is_scanned =
+          !MaybeSubstituteFuseboxFilePath(*(*it)->get_file_system()).empty();
+    }
+#endif
+
+    if (is_scanned) {
       if (!result.paths_results[i]) {
         it = list.erase(it);
       } else {
@@ -438,15 +528,13 @@ void FileSelectHelper::ContentAnalysisCompletionCallback(
       }
       ++i;
     } else {
-      // Skip non-native files by incrementing the iterator without changing `i`
-      // so that no result is skipped.
       ++it;
     }
   }
 
   NotifyListenerAndEnd(std::move(list));
 }
-#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
 
 void FileSelectHelper::NotifyListenerAndEnd(
     std::vector<blink::mojom::FileChooserFileInfoPtr> list) {
@@ -471,7 +559,7 @@ void FileSelectHelper::CleanUp() {
 
     // Now that the temporary files have been scheduled for deletion, there
     // is no longer any reason to keep this instance around.
-    Release();
+    self_ptr_.reset();
   }
 }
 
@@ -487,8 +575,8 @@ bool FileSelectHelper::AbortIfWebContentsDestroyed() {
 
 void FileSelectHelper::SetFileSelectListenerForTesting(
     scoped_refptr<content::FileSelectListener> listener) {
-  DCHECK(listener);
-  DCHECK(!listener_);
+  CHECK(listener, base::NotFatalUntil::M162);
+  CHECK(!listener_, base::NotFatalUntil::M162);
   listener_ = std::move(listener);
 }
 
@@ -568,6 +656,13 @@ void FileSelectHelper::RunFileChooser(
     content::RenderFrameHost* render_frame_host,
     scoped_refptr<content::FileSelectListener> listener,
     const FileChooserParams& params) {
+  // An actor task acting on this tab may have staged files for upload, in
+  // which case the request is answered with those files and no file picker is
+  // shown.
+  if (actor::MaybeInterceptFileChooser(*render_frame_host, listener, params)) {
+    return;
+  }
+
   Profile* profile = Profile::FromBrowserContext(
       render_frame_host->GetProcess()->GetBrowserContext());
 
@@ -596,10 +691,10 @@ void FileSelectHelper::RunFileChooser(
     content::RenderFrameHost* render_frame_host,
     scoped_refptr<content::FileSelectListener> listener,
     FileChooserParamsPtr params) {
-  DCHECK(!render_frame_host_);
-  DCHECK(!web_contents_);
-  DCHECK(listener);
-  DCHECK(!listener_);
+  CHECK(!render_frame_host_, base::NotFatalUntil::M162);
+  CHECK(!web_contents_, base::NotFatalUntil::M162);
+  CHECK(listener, base::NotFatalUntil::M162);
+  CHECK(!listener_, base::NotFatalUntil::M162);
   DCHECK(params->default_file_name.empty() ||
          params->mode == FileChooserParams::Mode::kSave)
       << "The default_file_name parameter should only be specified for Save "
@@ -610,13 +705,17 @@ void FileSelectHelper::RunFileChooser(
   render_frame_host_ = render_frame_host;
   web_contents_ = WebContents::FromRenderFrameHost(render_frame_host);
   listener_ = std::move(listener);
-  content::WebContentsObserver::Observe(web_contents_);
+  InitLifecycleObserver(web_contents_);
 
 #if !BUILDFLAG(IS_ANDROID)
   if (PictureInPictureWindowManager::GetInstance()
           ->ShouldFileDialogBlockPictureInPicture(web_contents_)) {
     scoped_disallow_picture_in_picture_ =
         std::make_unique<ScopedDisallowPictureInPicture>();
+  } else if (PictureInPictureWindowManager::GetInstance()
+                 ->ShouldFileDialogTuckPictureInPicture(web_contents_)) {
+    scoped_tuck_picture_in_picture_ =
+        std::make_unique<ScopedTuckPictureInPicture>();
   }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -627,10 +726,10 @@ void FileSelectHelper::RunFileChooser(
 
   // Because this class returns notifications to the RenderViewHost, it is
   // difficult for callers to know how long to keep a reference to this
-  // instance. We AddRef() here to keep the instance alive after we return
-  // to the caller, until the last callback is received from the file dialog.
-  // At that point, we must call RunFileChooserEnd().
-  AddRef();
+  // instance. We keep a reference to ourself to keep the instance alive after
+  // we return to the caller, until the last callback is received from the
+  // file dialog. At that point, we must call RunFileChooserEnd().
+  self_ptr_ = this;
 }
 
 void FileSelectHelper::GetFileTypesInThreadPool(FileChooserParamsPtr params) {
@@ -652,73 +751,57 @@ void FileSelectHelper::GetSanitizedFilenameOnUIThread(
 
   base::FilePath default_file_path = profile_->last_selected_directory().Append(
       GetSanitizedFileName(params->default_file_name));
-#if BUILDFLAG(FULL_SAFE_BROWSING)
-  // Mode `kSave` is only for PPAPI writes, which are checked by Safe Browsing.
-  // See comments on
-  // //third_party/blink/public/mojom/choosers/file_chooser.mojom.
-  if (params->mode == FileChooserParams::Mode::kSave) {
-    CheckDownloadRequestWithSafeBrowsing(default_file_path, std::move(params));
-    return;
-  }
-#endif
   RunFileChooserOnUIThread(default_file_path, std::move(params));
 }
-
-#if BUILDFLAG(FULL_SAFE_BROWSING)
-void FileSelectHelper::CheckDownloadRequestWithSafeBrowsing(
-    const base::FilePath& default_file_path,
-    FileChooserParamsPtr params) {
-  // Download Protection is not supported on Android.
-  safe_browsing::SafeBrowsingService* sb_service =
-      g_browser_process->safe_browsing_service();
-
-  if (!sb_service || !sb_service->download_protection_service() ||
-      !sb_service->download_protection_service()->enabled()) {
-    RunFileChooserOnUIThread(default_file_path, std::move(params));
-    return;
-  }
-
-  std::vector<base::FilePath::StringType> alternate_extensions;
-  if (select_file_types_) {
-    for (const auto& extensions_list : select_file_types_->extensions) {
-      for (const auto& extension_in_list : extensions_list) {
-        base::FilePath::StringType extension =
-            default_file_path.ReplaceExtension(extension_in_list)
-                .FinalExtension();
-        alternate_extensions.push_back(extension);
-      }
-    }
-  }
-
-  GURL requestor_url = params->requestor;
-  sb_service->download_protection_service()->CheckPPAPIDownloadRequest(
-      requestor_url, render_frame_host_, default_file_path,
-      alternate_extensions, profile_,
-      base::BindOnce(
-          &InterpretSafeBrowsingVerdict,
-          base::BindOnce(&FileSelectHelper::ProceedWithSafeBrowsingVerdict,
-                         this, default_file_path, std::move(params))));
-}
-
-void FileSelectHelper::ProceedWithSafeBrowsingVerdict(
-    const base::FilePath& default_file_path,
-    FileChooserParamsPtr params,
-    bool allowed_by_safe_browsing) {
-  if (!allowed_by_safe_browsing) {
-    RunFileChooserEnd();
-    return;
-  }
-  RunFileChooserOnUIThread(default_file_path, std::move(params));
-}
-#endif
 
 void FileSelectHelper::RunFileChooserOnUIThread(
     const base::FilePath& default_file_path,
     FileChooserParamsPtr params) {
-  DCHECK(params);
-  DCHECK(!select_file_dialog_);
+  CHECK(params, base::NotFatalUntil::M162);
+  CHECK(!select_file_dialog_, base::NotFatalUntil::M162);
   if (AbortIfWebContentsDestroyed())
     return;
+
+  // RunFileChooser() hops to the thread pool and back before reaching this
+  // point, so the run may already have been ended in the meantime - for
+  // example by OnTabDeactivated() when the user switched tabs.
+  // RunFileChooserEnd() clears `web_contents_`.
+  if (!web_contents_) {
+    return;
+  }
+
+#if !BUILDFLAG(IS_ANDROID)
+  // The dialog is parented to the browser window rather than to the tab, so
+  // showing it for a tab that is not the active tab would put it on top of
+  // whichever page the user is actually looking at. That is reachable both
+  // when the request came from a background tab and when the user switched
+  // tabs during the asynchronous work above. Cancel the request instead; the
+  // page sees this as a `cancel` event on the input.
+  tabs::TabInterface* tab =
+      tabs::TabInterface::MaybeGetFromContents(web_contents_);
+  if (tab && !tab->IsActivated()) {
+    RunFileChooserEnd();
+    return;
+  }
+  if (web_contents_->GetVisibility() != content::Visibility::VISIBLE) {
+    RunFileChooserEnd();
+    return;
+  }
+  content::RenderFrameHost* rfh = render_frame_host_
+                                      ? render_frame_host_.get()
+                                      : web_contents_->GetPrimaryMainFrame();
+  web_contents_based_canceller_ = content::WebContentsBasedCanceller::Create(
+      rfh, content::WebContentsBasedCanceller::CancelCondition::kWindowSize,
+      GetMinFileChooserWindowSize());
+  LogFileChooserSuppressedByWindowSize(
+      web_contents_, /*suppressed=*/!web_contents_based_canceller_);
+  if (!web_contents_based_canceller_) {
+    RunFileChooserEnd();
+    return;
+  }
+  web_contents_based_canceller_->SetCancelCallback(base::BindOnce(
+      &FileSelectHelper::OnCancelledByWindowSize, base::Unretained(this)));
+#endif  // !BUILDFLAG(IS_ANDROID)
 
   select_file_dialog_ = ui::SelectFileDialog::Create(
       this, std::make_unique<ChromeSelectFilePolicy>(web_contents_));
@@ -777,14 +860,32 @@ void FileSelectHelper::RunFileChooserOnUIThread(
 // dialog or if the renderer was destroyed. Perform any cleanup and release the
 // reference we added in RunFileChooser().
 void FileSelectHelper::RunFileChooserEnd() {
+#if !BUILDFLAG(IS_ANDROID)
+  // Ensure picture-in-picture occlusion mitigation stops, even if we need to
+  // keep this instance alive for temporary files.
+  scoped_disallow_picture_in_picture_.reset();
+  scoped_tuck_picture_in_picture_.reset();
+
+  if (web_contents_based_canceller_) {
+    LogFileChooserCancelledByWindowResize(web_contents_, /*cancelled=*/false);
+  }
+#endif  // !BUILDFLAG(IS_ANDROID)
+
+  web_contents_based_canceller_.reset();
+  tab_deactivated_subscription_ = {};
+  directory_enumeration_.reset();
+
   // If there are temporary files, then this instance needs to stick around
   // until web_contents_ is destroyed, so that this instance can delete the
   // temporary files.
-  if (!temporary_files_.empty())
+  if (!temporary_files_.empty()) {
     return;
+  }
 
-  if (listener_)
+  if (listener_) {
     listener_->FileSelectionCanceled();
+    listener_.reset();
+  }
   render_frame_host_ = nullptr;
   web_contents_ = nullptr;
   // If the dialog was actually opened, dispose of our reference.
@@ -793,28 +894,39 @@ void FileSelectHelper::RunFileChooserEnd() {
     select_file_dialog_.reset();
   }
 
-#if !BUILDFLAG(IS_ANDROID)
-  scoped_disallow_picture_in_picture_.reset();
-#endif  // !BUILDFLAG(IS_ANDROID)
-
-  Release();
+  self_ptr_.reset();
 }
 
 void FileSelectHelper::EnumerateDirectoryImpl(
     content::WebContents* tab,
     scoped_refptr<content::FileSelectListener> listener,
     const base::FilePath& path) {
-  DCHECK(listener);
-  DCHECK(!listener_);
+  CHECK(listener, base::NotFatalUntil::M162);
+  CHECK(!listener_, base::NotFatalUntil::M162);
   dialog_type_ = ui::SelectFileDialog::SELECT_NONE;
   web_contents_ = tab;
   listener_ = std::move(listener);
+  InitLifecycleObserver(web_contents_);
   // Because this class returns notifications to the RenderViewHost, it is
   // difficult for callers to know how long to keep a reference to this
-  // instance. We AddRef() here to keep the instance alive after we return
-  // to the caller, until the last callback is received from the enumeration
-  // code. At that point, we must call EnumerateDirectoryEnd().
-  AddRef();
+  // instance. We keep a reference to ourself to keep the instance alive after
+  // we return to the caller, until the last callback is received from the
+  // enumeration code. At that point, we must call EnumerateDirectoryEnd().
+  self_ptr_ = this;
+#if !BUILDFLAG(IS_ANDROID)
+  web_contents_based_canceller_ = content::WebContentsBasedCanceller::Create(
+      web_contents_->GetPrimaryMainFrame(),
+      content::WebContentsBasedCanceller::CancelCondition::kWindowSize,
+      GetMinFileChooserWindowSize());
+  LogFileChooserSuppressedByWindowSize(
+      web_contents_, /*suppressed=*/!web_contents_based_canceller_);
+  if (!web_contents_based_canceller_) {
+    EnumerateDirectoryEnd();
+    return;
+  }
+  web_contents_based_canceller_->SetCancelCallback(base::BindOnce(
+      &FileSelectHelper::OnCancelledByWindowSize, base::Unretained(this)));
+#endif
 #if BUILDFLAG(IS_ANDROID)
   if (path.IsContentUri()) {
     base::ThreadPool::PostTaskAndReplyWithResult(
@@ -830,7 +942,7 @@ void FileSelectHelper::EnumerateDirectoryImpl(
 // code. Perform any cleanup and release the reference we added in
 // EnumerateDirectoryImpl().
 void FileSelectHelper::EnumerateDirectoryEnd() {
-  Release();
+  RunFileChooserEnd();
 }
 
 void FileSelectHelper::RenderFrameHostChanged(
@@ -858,6 +970,49 @@ void FileSelectHelper::WebContentsDestroyed() {
   web_contents_ = nullptr;
   profile_ = nullptr;
   CleanUp();
+}
+
+void FileSelectHelper::OnVisibilityChanged(content::Visibility visibility) {
+#if !BUILDFLAG(IS_ANDROID)
+  if (!web_contents_) {
+    return;
+  }
+  // `SELECT_NONE` indicates a non-chooser directory enumeration (started via
+  // `EnumerateDirectory()`). Cancel the enumeration if the WebContents becomes
+  // hidden or occluded. Active file chooser dialogs (`dialog_type_ !=
+  // SELECT_NONE`) are intentionally not dismissed here because opening the
+  // native OS file chooser window itself can occlude the browser window.
+  if (visibility != content::Visibility::VISIBLE &&
+      dialog_type_ == ui::SelectFileDialog::SELECT_NONE) {
+    EnumerateDirectoryEnd();
+  }
+#endif
+}
+
+void FileSelectHelper::InitLifecycleObserver(
+    content::WebContents* web_contents) {
+  CHECK(web_contents, base::NotFatalUntil::M162);
+  content::WebContentsObserver::Observe(web_contents);
+
+  tabs::TabInterface* tab_interface =
+      tabs::TabInterface::MaybeGetFromContents(web_contents);
+  if (tab_interface) {
+    tab_deactivated_subscription_ =
+        tab_interface->RegisterWillDeactivate(base::BindRepeating(
+            &FileSelectHelper::OnTabDeactivated, base::Unretained(this)));
+  }
+}
+
+void FileSelectHelper::OnTabDeactivated(tabs::TabInterface* tab) {
+  RunFileChooserEnd();
+}
+
+void FileSelectHelper::OnCancelledByWindowSize() {
+#if !BUILDFLAG(IS_ANDROID)
+  LogFileChooserCancelledByWindowResize(web_contents_, /*cancelled=*/true);
+  web_contents_based_canceller_.reset();
+#endif
+  RunFileChooserEnd();
 }
 
 // static

@@ -2,41 +2,45 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "extensions/common/file_util.h"
 
 #include <stddef.h>
 
+#include <array>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/json/json_reader.h"
-#include "base/json/json_string_value_serializer.h"
 #include "base/path_service.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
+#include "base/strings/utf_ostream_operators.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/values_test_util.h"
 #include "base/types/optional_ref.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "extensions/common/constants.h"
+#include "extensions/common/error_utils.h"
 #include "extensions/common/extension.h"
 #include "extensions/common/extension_paths.h"
 #include "extensions/common/manifest.h"
 #include "extensions/common/manifest_constants.h"
+#include "extensions/common/manifest_handlers/description_info.h"
 #include "extensions/strings/grit/extensions_strings.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "url/gurl.h"
+
+#if BUILDFLAG(IS_WIN)
+#include "base/test/file_path_reparse_point_win.h"
+#endif
 
 using extensions::mojom::ManifestLocation;
 
@@ -57,11 +61,11 @@ const base::FilePath::CharType kCustomManifestFilename[] =
     FILE_PATH_LITERAL("custom_manifest.json");
 
 scoped_refptr<Extension> LoadExtensionManifest(
-    const base::Value::Dict& manifest,
+    const base::DictValue& manifest,
     const base::FilePath& manifest_dir,
     ManifestLocation location,
     int extra_flags,
-    std::string* error) {
+    std::u16string* error) {
   scoped_refptr<Extension> extension =
       Extension::Create(manifest_dir, location, manifest, extra_flags, error);
   return extension;
@@ -72,16 +76,14 @@ scoped_refptr<Extension> LoadExtensionManifest(
     const base::FilePath& manifest_dir,
     ManifestLocation location,
     int extra_flags,
-    std::string* error) {
-  JSONStringValueDeserializer deserializer(manifest_value);
-  std::unique_ptr<base::Value> result =
-      deserializer.Deserialize(nullptr, error);
-  if (!result.get()) {
+    std::u16string* error) {
+  std::optional<base::DictValue> result = base::JSONReader::ReadDict(
+      manifest_value, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  if (!result) {
     return nullptr;
   }
-  CHECK_EQ(base::Value::Type::DICT, result->type());
-  return LoadExtensionManifest(std::move(*result).TakeDict(), manifest_dir,
-                               location, extra_flags, error);
+  return LoadExtensionManifest(std::move(*result), manifest_dir, location,
+                               extra_flags, error);
 }
 
 void RunUnderscoreDirectoriesTest(
@@ -99,7 +101,7 @@ void RunUnderscoreDirectoriesTest(
   ASSERT_TRUE(
       base::WriteFile(ext_path.AppendASCII("manifest.json"), kManifestContent));
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension = file_util::LoadExtension(
       ext_path, ManifestLocation::kUnpacked, Extension::NO_FLAGS, &error);
   ASSERT_TRUE(extension) << error;
@@ -286,6 +288,149 @@ TEST_F(FileUtilTest, UninstallRemovesAllPackedExtensionVersions) {
   EXPECT_TRUE(base::DirectoryExists(extensions_dir));
 }
 
+// Verifies that InstallExtension refuses to install an extension whose
+// destination directory is a symlink pointing to a sibling extension
+// directory (https://crbug.com/561892119).
+TEST_F(FileUtilTest, InstallExtensionRejectsSymlinkToSiblingExtension) {
+  base::ScopedTempDir temp;
+  ASSERT_TRUE(temp.CreateUniqueTempDir());
+
+  base::FilePath profile_dir = temp.GetPath().AppendASCII("Default");
+  base::FilePath extensions_dir = profile_dir.AppendASCII("TestExtensions");
+  ASSERT_TRUE(base::CreateDirectory(extensions_dir));
+
+  base::FilePath sibling_dir = extensions_dir.AppendASCII("sibling_dir");
+  ASSERT_TRUE(base::CreateDirectory(sibling_dir));
+
+  base::FilePath target_dir = extensions_dir.AppendASCII(kExtensionId);
+#if BUILDFLAG(IS_POSIX)
+  ASSERT_TRUE(base::CreateSymbolicLink(sibling_dir, target_dir));
+#elif BUILDFLAG(IS_WIN)
+  ASSERT_TRUE(base::CreateDirectory(target_dir));
+  auto reparse_point =
+      base::test::FilePathReparsePoint::Create(target_dir, sibling_dir);
+  ASSERT_TRUE(reparse_point.has_value());
+#endif
+
+  base::FilePath src = temp.GetPath().AppendASCII("src");
+  ASSERT_TRUE(base::CreateDirectory(src));
+  base::FilePath extension_content;
+  ASSERT_TRUE(base::CreateTemporaryFileInDir(src, &extension_content));
+
+  base::FilePath installed_path =
+      file_util::InstallExtension(src, kExtensionId, "1.0", extensions_dir);
+  EXPECT_TRUE(installed_path.empty());
+
+  EXPECT_TRUE(base::IsDirectoryEmpty(sibling_dir));
+  EXPECT_TRUE(base::DirectoryExists(src));
+}
+
+// Verifies that InstallExtension refuses to install an extension whose
+// destination directory is a symlink pointing outside the extensions
+// directory (https://crbug.com/561892119).
+TEST_F(FileUtilTest, InstallExtensionRejectsSymlinkOutsideExtensionsDir) {
+  base::ScopedTempDir temp;
+  ASSERT_TRUE(temp.CreateUniqueTempDir());
+
+  base::FilePath profile_dir = temp.GetPath().AppendASCII("Default");
+  base::FilePath extensions_dir = profile_dir.AppendASCII("TestExtensions");
+  ASSERT_TRUE(base::CreateDirectory(extensions_dir));
+
+  base::FilePath outside_dir = temp.GetPath().AppendASCII("outside");
+  ASSERT_TRUE(base::CreateDirectory(outside_dir));
+
+  base::FilePath target_dir = extensions_dir.AppendASCII(kExtensionId);
+#if BUILDFLAG(IS_POSIX)
+  ASSERT_TRUE(base::CreateSymbolicLink(outside_dir, target_dir));
+#elif BUILDFLAG(IS_WIN)
+  ASSERT_TRUE(base::CreateDirectory(target_dir));
+  auto reparse_point =
+      base::test::FilePathReparsePoint::Create(target_dir, outside_dir);
+  ASSERT_TRUE(reparse_point.has_value());
+#endif
+
+  base::FilePath src = temp.GetPath().AppendASCII("src");
+  ASSERT_TRUE(base::CreateDirectory(src));
+  base::FilePath extension_content;
+  ASSERT_TRUE(base::CreateTemporaryFileInDir(src, &extension_content));
+
+  base::FilePath installed_path =
+      file_util::InstallExtension(src, kExtensionId, "1.0", extensions_dir);
+  EXPECT_TRUE(installed_path.empty());
+
+  EXPECT_TRUE(base::IsDirectoryEmpty(outside_dir));
+  EXPECT_TRUE(base::DirectoryExists(src));
+}
+
+// Verifies that InstallExtension refuses to install an extension when
+// `extensions_dir/Temp` is a symlink pointing outside the expected temp
+// directory (https://crbug.com/561892119).
+TEST_F(FileUtilTest, InstallExtensionRejectsSymlinkTempDir) {
+  base::ScopedTempDir temp;
+  ASSERT_TRUE(temp.CreateUniqueTempDir());
+
+  base::FilePath profile_dir = temp.GetPath().AppendASCII("Default");
+  base::FilePath extensions_dir = profile_dir.AppendASCII("TestExtensions");
+  ASSERT_TRUE(base::CreateDirectory(extensions_dir));
+
+  base::FilePath outside_dir = temp.GetPath().AppendASCII("outside");
+  ASSERT_TRUE(base::CreateDirectory(outside_dir));
+
+  base::FilePath temp_dir =
+      extensions_dir.Append(file_util::kTempDirectoryName);
+#if BUILDFLAG(IS_POSIX)
+  ASSERT_TRUE(base::CreateSymbolicLink(outside_dir, temp_dir));
+#elif BUILDFLAG(IS_WIN)
+  ASSERT_TRUE(base::CreateDirectory(temp_dir));
+  auto reparse_point =
+      base::test::FilePathReparsePoint::Create(temp_dir, outside_dir);
+  ASSERT_TRUE(reparse_point.has_value());
+#endif
+
+  base::FilePath src = temp.GetPath().AppendASCII("src");
+  ASSERT_TRUE(base::CreateDirectory(src));
+  base::FilePath extension_content;
+  ASSERT_TRUE(base::CreateTemporaryFileInDir(src, &extension_content));
+
+  EXPECT_TRUE(file_util::GetInstallTempDir(extensions_dir).empty());
+
+  base::FilePath installed_path =
+      file_util::InstallExtension(src, kExtensionId, "1.0", extensions_dir);
+  EXPECT_TRUE(installed_path.empty());
+
+  EXPECT_TRUE(base::IsDirectoryEmpty(outside_dir));
+  EXPECT_TRUE(base::DirectoryExists(src));
+}
+
+#if BUILDFLAG(IS_POSIX)
+// Verifies that on POSIX, InstallExtension does not fall back to
+// base::CopyDirectory when the final rename() into `version_dir` fails.
+TEST_F(FileUtilTest, InstallExtensionDoesNotFallBackToCopyOnPosix) {
+  base::ScopedTempDir temp;
+  ASSERT_TRUE(temp.CreateUniqueTempDir());
+
+  base::FilePath profile_dir = temp.GetPath().AppendASCII("Default");
+  base::FilePath extensions_dir = profile_dir.AppendASCII("TestExtensions");
+  base::FilePath extension_dir = extensions_dir.AppendASCII(kExtensionId);
+  ASSERT_TRUE(base::CreateDirectory(extension_dir));
+
+  // A dangling symlink at `1.0_0` is picked as `version_dir` (base::PathExists
+  // follows symlinks) and makes the final rename() fail.
+  base::FilePath dangling_version_dir = extension_dir.AppendASCII("1.0_0");
+  ASSERT_TRUE(base::CreateSymbolicLink(temp.GetPath().AppendASCII("missing"),
+                                       dangling_version_dir));
+
+  base::FilePath src = temp.GetPath().AppendASCII("src");
+  ASSERT_TRUE(base::CreateDirectory(src));
+
+  base::FilePath installed_path =
+      file_util::InstallExtension(src, kExtensionId, "1.0", extensions_dir);
+  EXPECT_TRUE(installed_path.empty());
+  EXPECT_TRUE(base::IsLink(dangling_version_dir));
+  EXPECT_FALSE(base::DirectoryExists(dangling_version_dir));
+}
+#endif  // BUILDFLAG(IS_POSIX)
+
 TEST_F(FileUtilTest, LoadExtensionWithMetadataFolder) {
   RunUnderscoreDirectoriesTest({"_metadata"});
 }
@@ -303,11 +448,12 @@ TEST_F(FileUtilTest, LoadExtensionWithValidLocales) {
   ASSERT_TRUE(base::PathService::Get(DIR_TEST_DATA, &install_dir));
   install_dir = install_dir.AppendASCII("extension_with_locales");
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       install_dir, ManifestLocation::kUnpacked, Extension::NO_FLAGS, &error));
   ASSERT_TRUE(extension.get() != nullptr);
-  EXPECT_EQ("The first extension that I made.", extension->description());
+  EXPECT_EQ("The first extension that I made.",
+            DescriptionInfo::GetDescription(*extension));
 }
 
 TEST_F(FileUtilTest, LoadExtensionWithGzippedLocalesAllowed) {
@@ -315,11 +461,12 @@ TEST_F(FileUtilTest, LoadExtensionWithGzippedLocalesAllowed) {
   ASSERT_TRUE(base::PathService::Get(DIR_TEST_DATA, &install_dir));
   install_dir = install_dir.AppendASCII("extension_with_gzipped_locales");
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       install_dir, ManifestLocation::kComponent, Extension::NO_FLAGS, &error));
   ASSERT_TRUE(extension.get() != nullptr);
-  EXPECT_EQ("The first extension that I made.", extension->description());
+  EXPECT_EQ("The first extension that I made.",
+            DescriptionInfo::GetDescription(*extension));
   ASSERT_TRUE(error.empty());
 }
 
@@ -328,11 +475,11 @@ TEST_F(FileUtilTest, LoadExtensionWithGzippedLocalesNotAllowed) {
   ASSERT_TRUE(base::PathService::Get(DIR_TEST_DATA, &install_dir));
   install_dir = install_dir.AppendASCII("extension_with_gzipped_locales");
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       install_dir, ManifestLocation::kUnpacked, Extension::NO_FLAGS, &error));
   ASSERT_TRUE(extension.get() == nullptr);
-  EXPECT_EQ("Catalog file is missing for locale en.", error);
+  EXPECT_EQ(u"Catalog file is missing for locale en.", error);
 }
 
 TEST_F(FileUtilTest, LoadExtensionWithoutLocalesFolder) {
@@ -340,7 +487,7 @@ TEST_F(FileUtilTest, LoadExtensionWithoutLocalesFolder) {
   ASSERT_TRUE(base::PathService::Get(DIR_TEST_DATA, &install_dir));
   install_dir = install_dir.AppendASCII("extension_without_locales");
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       install_dir, ManifestLocation::kUnpacked, Extension::NO_FLAGS, &error));
   ASSERT_FALSE(extension.get() == nullptr);
@@ -356,7 +503,7 @@ TEST_F(FileUtilTest, CheckIllegalFilenamesNoUnderscores) {
 
   std::string data = "{ \"name\": { \"message\": \"foobar\" } }";
   ASSERT_TRUE(base::WriteFile(src_path.AppendASCII("some_file.txt"), data));
-  std::string error;
+  std::u16string error;
   EXPECT_TRUE(file_util::CheckForIllegalFilenames(temp.GetPath(), &error));
 }
 
@@ -364,15 +511,15 @@ TEST_F(FileUtilTest, CheckIllegalFilenamesOnlyReserved) {
   base::ScopedTempDir temp;
   ASSERT_TRUE(temp.CreateUniqueTempDir());
 
-  static const base::FilePath::CharType* const folders[] = {
-      kLocaleFolder, kPlatformSpecificFolder};
+  static const auto folders = std::to_array<const base::FilePath::CharType*>(
+      {kLocaleFolder, kPlatformSpecificFolder});
 
-  for (size_t i = 0; i < std::size(folders); i++) {
-    base::FilePath src_path = temp.GetPath().Append(folders[i]);
+  for (const auto* folder : folders) {
+    base::FilePath src_path = temp.GetPath().Append(folder);
     ASSERT_TRUE(base::CreateDirectory(src_path));
   }
 
-  std::string error;
+  std::u16string error;
   EXPECT_TRUE(file_util::CheckForIllegalFilenames(temp.GetPath(), &error));
 }
 
@@ -386,7 +533,7 @@ TEST_F(FileUtilTest, CheckIllegalFilenamesReservedAndIllegal) {
   src_path = temp.GetPath().AppendASCII("_some_dir");
   ASSERT_TRUE(base::CreateDirectory(src_path));
 
-  std::string error;
+  std::u16string error;
   EXPECT_FALSE(file_util::CheckForIllegalFilenames(temp.GetPath(), &error));
 }
 
@@ -401,7 +548,7 @@ TEST_F(FileUtilTest, CheckIllegalFilenamesDirectoryWindowsReserved) {
   base::FilePath src_path = temp.GetPath().AppendASCII("aux");
   ASSERT_TRUE(base::CreateDirectory(src_path));
 
-  std::string error;
+  std::u16string error;
   EXPECT_FALSE(
       file_util::CheckForWindowsReservedFilenames(temp.GetPath(), &error));
 }
@@ -417,7 +564,7 @@ TEST_F(FileUtilTest,
   std::string data = "{ \"name\": { \"message\": \"foobar\" } }";
   ASSERT_TRUE(base::WriteFile(src_path.AppendASCII("lpt1.txt"), data));
 
-  std::string error;
+  std::u16string error;
   EXPECT_FALSE(
       file_util::CheckForWindowsReservedFilenames(temp.GetPath(), &error));
 }
@@ -429,12 +576,12 @@ TEST_F(FileUtilTest, LoadExtensionGivesHelpfullErrorOnMissingManifest) {
   install_dir =
       install_dir.AppendASCII("file_util").AppendASCII("missing_manifest");
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       install_dir, ManifestLocation::kUnpacked, Extension::NO_FLAGS, &error));
   ASSERT_TRUE(extension.get() == nullptr);
   ASSERT_FALSE(error.empty());
-  ASSERT_EQ(manifest_errors::kManifestUnreadable, error);
+  ASSERT_EQ(manifest_errors::kManifestUnreadable, base::UTF16ToUTF8(error));
 }
 
 TEST_F(FileUtilTest, LoadExtensionGivesHelpfullErrorOnBadManifest) {
@@ -443,21 +590,15 @@ TEST_F(FileUtilTest, LoadExtensionGivesHelpfullErrorOnBadManifest) {
   install_dir =
       install_dir.AppendASCII("file_util").AppendASCII("bad_manifest");
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       install_dir, ManifestLocation::kUnpacked, Extension::NO_FLAGS, &error));
   ASSERT_TRUE(extension.get() == nullptr);
   ASSERT_FALSE(error.empty());
-  if (base::JSONReader::UsingRust()) {
-    ASSERT_NE(
-        std::string::npos,
-        error.find(manifest_errors::kManifestParseError +
-                   std::string("  expected `,` or `}` at line 2 column 16")));
-  } else {
-    ASSERT_NE(std::string::npos,
-              error.find(manifest_errors::kManifestParseError +
-                         std::string("  Line: 2, column: 16,")));
-  }
+  ASSERT_NE(std::string::npos,
+            base::UTF16ToUTF8(error).find(
+                manifest_errors::kManifestParseError +
+                std::string("  expected `,` or `}` at line 2 column 16")));
 }
 
 TEST_F(FileUtilTest, ValidateThemeUTF8) {
@@ -475,11 +616,12 @@ TEST_F(FileUtilTest, ValidateThemeUTF8) {
       "  \"theme\": { \"images\": { \"theme_frame\": \"%s\" } }"
       "}",
       non_ascii_file.c_str());
-  std::string error;
+  std::u16string utf16_error;
   scoped_refptr<Extension> extension = LoadExtensionManifest(
-      kManifest, temp.GetPath(), ManifestLocation::kUnpacked, 0, &error);
-  ASSERT_TRUE(extension.get()) << error;
+      kManifest, temp.GetPath(), ManifestLocation::kUnpacked, 0, &utf16_error);
+  ASSERT_TRUE(extension.get()) << utf16_error;
 
+  std::u16string error;
   std::vector<InstallWarning> warnings;
   EXPECT_TRUE(file_util::ValidateExtension(extension.get(), &error, &warnings))
       << error;
@@ -490,24 +632,24 @@ TEST_F(FileUtilTest, BackgroundScriptsMustExist) {
   base::ScopedTempDir temp;
   ASSERT_TRUE(temp.CreateUniqueTempDir());
 
-  base::Value::Dict value;
+  base::DictValue value;
   value.Set("name", "test");
   value.Set("version", "1");
   value.Set("manifest_version", 2);
 
-  base::Value::List* scripts =
+  base::ListValue* scripts =
       value.EnsureDict("background")->EnsureList("scripts");
   scripts->Append("foo.js");
 
-  std::string error;
-  std::vector<InstallWarning> warnings;
+  std::u16string error;
   scoped_refptr<Extension> extension = LoadExtensionManifest(
       value, temp.GetPath(), ManifestLocation::kUnpacked, 0, &error);
   ASSERT_TRUE(extension.get()) << error;
 
+  std::vector<InstallWarning> warnings;
   EXPECT_FALSE(
       file_util::ValidateExtension(extension.get(), &error, &warnings));
-  EXPECT_EQ(l10n_util::GetStringFUTF8(
+  EXPECT_EQ(l10n_util::GetStringFUTF16(
                 IDS_EXTENSION_LOAD_BACKGROUND_SCRIPT_FAILED, u"foo.js"),
             error);
   EXPECT_EQ(0U, warnings.size());
@@ -517,16 +659,12 @@ TEST_F(FileUtilTest, BackgroundScriptsMustExist) {
 
   extension = LoadExtensionManifest(value, temp.GetPath(),
                                     ManifestLocation::kUnpacked, 0, &error);
-  ASSERT_TRUE(extension.get()) << error;
-
-  warnings.clear();
-  EXPECT_FALSE(
-      file_util::ValidateExtension(extension.get(), &error, &warnings));
-  EXPECT_EQ(
-      l10n_util::GetStringFUTF8(IDS_EXTENSION_LOAD_BACKGROUND_SCRIPT_FAILED,
-                                u"http://google.com/foo.js"),
-      error);
-  EXPECT_EQ(0U, warnings.size());
+  ASSERT_FALSE(extension.get());
+  ASSERT_FALSE(error.empty());
+  ASSERT_EQ(
+      ErrorUtils::FormatErrorMessage(manifest_errors::kInvalidBackgroundScript,
+                                     base::NumberToString(0)),
+      base::UTF16ToUTF8(error));
 }
 
 // Private key, generated by Chrome specifically for this test, and
@@ -593,7 +731,7 @@ TEST_F(FileUtilTest, WarnOnPrivateKey) {
   ASSERT_TRUE(base::WriteFile(ext_path.AppendASCII("manifest.json"), manifest));
   ASSERT_TRUE(base::WriteFile(ext_path.AppendASCII("a_key.pem"), private_key));
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       ext_path, "the_id", ManifestLocation::kExternalPref, Extension::NO_FLAGS,
       &error));
@@ -610,7 +748,7 @@ TEST_F(FileUtilTest, WarnOnPrivateKey) {
                                        ManifestLocation::kExternalPref,
                                        Extension::ERROR_ON_PRIVATE_KEY, &error);
   EXPECT_FALSE(extension.get());
-  EXPECT_THAT(error,
+  EXPECT_THAT(base::UTF16ToUTF8(error),
               testing::ContainsRegex(
                   "extension includes the key file.*ext_root.a_key.pem"));
 }
@@ -632,7 +770,7 @@ TEST_F(FileUtilTest, SpecifyManifestFile) {
       "}\n";
   ASSERT_TRUE(base::WriteFile(ext_path.AppendASCII(kCustomManifest), manifest));
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       ext_path, kCustomManifestFilename, "the_id",
       ManifestLocation::kExternalPref, Extension::NO_FLAGS, &error));
@@ -648,7 +786,7 @@ TEST_F(FileUtilTest, CheckZeroLengthAndMissingIconFile) {
   base::FilePath ext_dir =
       install_dir.AppendASCII("file_util").AppendASCII("bad_icon");
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       ext_dir, ManifestLocation::kInternal, Extension::NO_FLAGS, &error));
   ASSERT_FALSE(extension);
@@ -662,11 +800,11 @@ TEST_F(FileUtilTest, CheckZeroLengthAndMissingIconFileUnpacked) {
   base::FilePath ext_dir =
       install_dir.AppendASCII("file_util").AppendASCII("bad_icon");
 
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       ext_dir, ManifestLocation::kUnpacked, Extension::NO_FLAGS, &error));
   EXPECT_FALSE(extension);
-  EXPECT_EQ("Could not load icon 'missing-icon.png' specified in 'icons'.",
+  EXPECT_EQ(u"Could not load icon 'missing-icon.png' specified in 'icons'.",
             error);
 }
 
@@ -681,14 +819,14 @@ TEST_F(FileUtilTest, CheckInvisibleIconFileUnpacked) {
 
   // Set the flag that enables the error.
   file_util::SetReportErrorForInvisibleIconForTesting(true);
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       ext_dir, ManifestLocation::kUnpacked, Extension::NO_FLAGS, &error));
   file_util::SetReportErrorForInvisibleIconForTesting(false);
   EXPECT_FALSE(extension);
   EXPECT_EQ(
-      "Icon 'invisible_icon.png' specified in 'icons' is not "
-      "sufficiently visible.",
+      u"Icon 'invisible_icon.png' specified in 'icons' is not "
+      u"sufficiently visible.",
       error);
 }
 
@@ -703,7 +841,7 @@ TEST_F(FileUtilTest, CheckInvisibleIconFilePacked) {
 
   // Set the flag that enables the error.
   file_util::SetReportErrorForInvisibleIconForTesting(true);
-  std::string error;
+  std::u16string error;
   scoped_refptr<Extension> extension(file_util::LoadExtension(
       ext_dir, ManifestLocation::kInternal, Extension::NO_FLAGS, &error));
   file_util::SetReportErrorForInvisibleIconForTesting(false);
@@ -713,38 +851,38 @@ TEST_F(FileUtilTest, CheckInvisibleIconFilePacked) {
 
 TEST_F(FileUtilTest, ExtensionURLToRelativeFilePath) {
 #define URL_PREFIX "chrome-extension://extension-id/"
-  struct TestCase {
+  static constexpr struct {
     const char* url;
     const char* expected_relative_path;
   } test_cases[] = {
-    {URL_PREFIX "simple.html", "simple.html"},
-    {URL_PREFIX "directory/to/file.html", "directory/to/file.html"},
-    {URL_PREFIX "escape%20spaces.html", "escape spaces.html"},
-    {URL_PREFIX "%C3%9Cber.html",
-     "\xC3\x9C"
-     "ber.html"},
+      {URL_PREFIX "simple.html", "simple.html"},
+      {URL_PREFIX "directory/to/file.html", "directory/to/file.html"},
+      {URL_PREFIX "escape%20spaces.html", "escape spaces.html"},
+      {URL_PREFIX "%C3%9Cber.html",
+       "\xC3\x9C"
+       "ber.html"},
 #if BUILDFLAG(IS_WIN)
-    {URL_PREFIX "C%3A/simple.html", ""},
+      {URL_PREFIX "C%3A/simple.html", ""},
 #endif
-    {URL_PREFIX "////simple.html", "simple.html"},
-    {URL_PREFIX "/simple.html", "simple.html"},
-    {URL_PREFIX "\\simple.html", "simple.html"},
-    {URL_PREFIX "\\\\foo\\simple.html", "foo/simple.html"},
-    // Escaped file paths result in failure.
-    {URL_PREFIX "..%2f..%2fsimple.html", ""},
-    // Escaped things that look like escaped file paths, on the other hand,
-    // should work.
-    {URL_PREFIX "..%252f..%252fsimple.html", "..%2f..%2fsimple.html"},
-    // This is a UTF-8 lock icon, which is unsafe to display in the omnibox, but
-    // is a valid, if unusual, file name.
-    {URL_PREFIX "%F0%9F%94%93.html", "\xF0\x9F\x94\x93.html"},
+      {URL_PREFIX "////simple.html", "simple.html"},
+      {URL_PREFIX "/simple.html", "simple.html"},
+      {URL_PREFIX "\\simple.html", "simple.html"},
+      {URL_PREFIX "\\\\foo\\simple.html", "foo/simple.html"},
+      // Escaped file paths result in failure.
+      {URL_PREFIX "..%2f..%2fsimple.html", ""},
+      // Escaped things that look like escaped file paths, on the other hand,
+      // should work.
+      {URL_PREFIX "..%252f..%252fsimple.html", "..%2f..%2fsimple.html"},
+      // This is a UTF-8 lock icon, which is unsafe to display in the omnibox,
+      // but is a valid, if unusual, file name.
+      {URL_PREFIX "%F0%9F%94%93.html", "\xF0\x9F\x94\x93.html"},
   };
 #undef URL_PREFIX
 
-  for (size_t i = 0; i < std::size(test_cases); ++i) {
-    GURL url(test_cases[i].url);
+  for (const auto& test_case : test_cases) {
+    GURL url(test_case.url);
     base::FilePath expected_path =
-        base::FilePath::FromUTF8Unsafe(test_cases[i].expected_relative_path);
+        base::FilePath::FromUTF8Unsafe(test_case.expected_relative_path);
     base::FilePath actual_path = file_util::ExtensionURLToRelativeFilePath(url);
     EXPECT_FALSE(actual_path.IsAbsolute()) <<
       " For the path " << actual_path.value();

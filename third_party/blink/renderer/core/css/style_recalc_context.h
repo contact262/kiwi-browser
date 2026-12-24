@@ -5,7 +5,9 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CSS_STYLE_RECALC_CONTEXT_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_STYLE_RECALC_CONTEXT_H_
 
+#include "base/gtest_prod_util.h"
 #include "third_party/blink/renderer/core/core_export.h"
+#include "third_party/blink/renderer/core/style/computed_style_constants.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 
 namespace blink {
@@ -14,7 +16,6 @@ class AnchorEvaluator;
 class ComputedStyle;
 class CSSPropertyValueSet;
 class Element;
-class HTMLSlotElement;
 class StyleScopeFrame;
 
 // StyleRecalcContext is an object that is passed on the stack during
@@ -34,35 +35,36 @@ class CORE_EXPORT StyleRecalcContext {
   // the shadow-including parent of Element has a ComputedStyle.
   static StyleRecalcContext FromAncestors(Element&);
 
-  // If the passed in StyleRecalcContext is nullptr, build a StyleRecalcContext
-  // suitable for resolving the style for child elements of the passed in
-  // element. Otherwise return the passed in context as a value.
+  // To be used instead of FromAncestors() when we are computing styles for an
+  // element which might not yet exist. For instance for getComputedStyle() for
+  // pseudo elements that do not exist or pseudo elements not backed by a
+  // PseudoElement.
+  //
+  // The passed in PseudoId must not be kPseudoIdNone.
+  static StyleRecalcContext FromPseudoElementAncestors(
+      Element& originating_element,
+      PseudoId);
+
+  static StyleRecalcContext FromParentContext(
+      const StyleRecalcContext& parent_context,
+      Element& element);
+
+ private:
+  // Build a StyleRecalcContext suitable for resolving the style for child
+  // elements of the passed in element.
   //
   // It is invalid to pass an Element without a ComputedStyle. This means that
   // if the Element is in display:none, the ComputedStyle must be ensured
   // before calling this function.
-  static StyleRecalcContext FromInclusiveAncestors(Element&);
+  static StyleRecalcContext FromInclusiveAncestors(Element&, PseudoId);
 
-  // When traversing into slotted children, the container is in the shadow-
-  // including inclusive ancestry of the slotted element's host. Return a
-  // context with the container adjusted as necessary.
-  StyleRecalcContext ForSlotChildren(const HTMLSlotElement& slot) const;
+  FRIEND_TEST_ALL_PREFIXES(StyleRecalcContextTest, FromAncestors);
+  FRIEND_TEST_ALL_PREFIXES(StyleRecalcContextTest, FromAncestors_FlatTree);
 
-  // Called to update the context when matching ::slotted rules for shadow host
-  // children. ::slotted rules may query containers inside the slot's shadow
-  // tree as well.
-  StyleRecalcContext ForSlottedRules(HTMLSlotElement& slot) const;
-
-  // Called to update the context when matching ::part rules for shadow hosts.
-  StyleRecalcContext ForPartRules(Element& host) const;
-
+ public:
   // Set to the nearest container (for size container queries), if any.
   // This is used to evaluate container queries in ElementRuleCollector.
-  Element* container = nullptr;
-
-  // Used to decide which is the the closest style() @container candidate for
-  // ::slotted() and ::part() rule matching. Otherwise nullptr.
-  Element* style_container = nullptr;
+  Element* size_container = nullptr;
 
   // Used to evaluate anchor() and anchor-size() queries.
   //
@@ -105,27 +107,30 @@ class CORE_EXPORT StyleRecalcContext {
   bool can_use_incremental_style = false;
 
   // True when we're ensuring the style of an element. This can only happen
-  // when regular style can't reach the element (i.e. inside display:none, or
-  // outside the flat tree).
+  // when regular style can't reach the element (i.e. inside display:none).
   bool is_ensuring_style = false;
 
-  // An element can be outside the flat tree if it's a non-slotted
-  // child of a shadow host, or a descendant of such a child.
-  // ComputedStyles produced under these circumstances need to be marked
-  // as such, primarily for the benefit of
-  // Element::MarkNonSlottedHostChildrenForStyleRecalc.
-  //
-  // TODO(crbug.com/831568): Elements outside the flat tree should
-  // not have a style.
-  bool is_outside_flat_tree = false;
+  // True if the ancestor of this element had a content-visibility: auto
+  // style and was locked, meaning that this is a forced update.
+  bool has_content_visibility_auto_locked_ancestor = false;
 
-  // True when we're computing style interleaved from OOF-layout. This can
-  // happen when e.g. position-try-fallbacks is used.
+  // Set to true if there is an ancestor element which has animations or
+  // transitions applied. Used to optimize after-change style computation.
+  bool has_animating_ancestor = false;
   //
-  // Note however that declarations from @position-try styles may still be
-  // included when this flag is false (see OutOfFlowData, "speculative
-  // @position-try styling").
-  bool is_interleaved_oof = false;
+  // True if any scroller ancestor of this element had a scroll-marker-group
+  // property set to "before" or "after".
+  bool has_scroller_ancestor_with_scroll_marker_group_property = false;
+
+  // True if this element has a container-type:anchored ancestor.
+  bool has_anchored_container = false;
+
+  // True if the flat tree parent is an overscroll container, or has been one
+  // and may still track overscroll areas. Only such children need
+  // OverscrollAreaTracker::UpdateOverscrollArea().
+  bool is_overscroll_container_child = false;
+  // Set to true if there is an ancestor element which is affected by :hover.
+  bool has_hover_affected_ancestor = false;
 };
 
 }  // namespace blink

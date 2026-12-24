@@ -23,7 +23,6 @@
 #include "third_party/blink/renderer/core/dom/character_data.h"
 
 #include "base/numerics/checked_math.h"
-#include "third_party/blink/renderer/core/dom/child_node_part.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/events/event.h"
 #include "third_party/blink/renderer/core/dom/mutation_observer_interest_group.h"
@@ -33,23 +32,24 @@
 #include "third_party/blink/renderer/core/dom/text.h"
 #include "third_party/blink/renderer/core/dom/text_diff_range.h"
 #include "third_party/blink/renderer/core/editing/frame_selection.h"
-#include "third_party/blink/renderer/core/events/mutation_event.h"
 #include "third_party/blink/renderer/core/probe/core_probes.h"
+#include "third_party/blink/renderer/core/timing/soft_navigation_heuristics.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/bindings/parkable_string_manager.h"
-#include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+#include "third_party/blink/renderer/platform/wtf/text/format.h"
+#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
 
 namespace blink {
 
 void CharacterData::MakeParkable() {
-  if (is_parkable_) {
+  if (IsParkableCharacterData()) {
     return;
   }
 
   auto released = data_.ReleaseImpl();
   data_.~String();
   new (&parkable_data_) ParkableString(std::move(released));
-  is_parkable_ = true;
+  SetParkableCharacterData(true);
 }
 
 void CharacterData::setData(const String& data) {
@@ -66,17 +66,16 @@ String CharacterData::substringData(unsigned offset,
   if (offset > length()) {
     exception_state.ThrowDOMException(
         DOMExceptionCode::kIndexSizeError,
-        "The offset " + String::Number(offset) +
-            " is greater than the node's length (" + String::Number(length()) +
-            ").");
+        Format("The offset {} is greater than the node's length ({}).", offset,
+               length()));
     return String();
   }
 
-  return data().Substring(offset, count);
+  return data().substr(offset, count);
 }
 
 void CharacterData::ParserAppendData(const String& data) {
-  String new_str = this->data() + data;
+  String new_str = StrCat({this->data(), data});
 
   SetDataAndUpdate(new_str,
                    TextDiffRange::Insert(this->data().length(), data.length()),
@@ -84,7 +83,7 @@ void CharacterData::ParserAppendData(const String& data) {
 }
 
 void CharacterData::appendData(const String& data) {
-  String new_str = this->data() + data;
+  String new_str = StrCat({this->data(), data});
 
   SetDataAndUpdate(new_str,
                    TextDiffRange::Insert(this->data().length(), data.length()),
@@ -99,21 +98,16 @@ void CharacterData::insertData(unsigned offset,
   if (offset > length()) {
     exception_state.ThrowDOMException(
         DOMExceptionCode::kIndexSizeError,
-        "The offset " + String::Number(offset) +
-            " is greater than the node's length (" + String::Number(length()) +
-            ").");
+        Format("The offset {} is greater than the node's length ({}).", offset,
+               length()));
     return;
   }
 
   String current_data = this->data();
-  StringBuilder new_str;
-  new_str.ReserveCapacity(data.length() + current_data.length());
-  new_str.Append(StringView(current_data, 0, offset));
-  new_str.Append(data);
-  new_str.Append(StringView(current_data, offset));
+  String new_str = StrCat({StringView(current_data, 0, offset), data,
+                           StringView(current_data, offset)});
 
-  SetDataAndUpdate(new_str.ReleaseString(),
-                   TextDiffRange::Insert(offset, data.length()),
+  SetDataAndUpdate(new_str, TextDiffRange::Insert(offset, data.length()),
                    kUpdateFromNonParser);
 
   GetDocument().DidInsertText(*this, offset, data.length());
@@ -127,9 +121,8 @@ static bool ValidateOffsetCount(unsigned offset,
   if (offset > length) {
     exception_state.ThrowDOMException(
         DOMExceptionCode::kIndexSizeError,
-        "The offset " + String::Number(offset) +
-            " is greater than the node's length (" + String::Number(length) +
-            ").");
+        Format("The offset {} is greater than the node's length ({}).", offset,
+               length));
     return false;
   }
 
@@ -153,12 +146,9 @@ void CharacterData::deleteData(unsigned offset,
     return;
 
   String current_data = this->data();
-  StringBuilder new_str;
-  new_str.ReserveCapacity(current_data.length() - real_count);
-  new_str.Append(StringView(current_data, 0, offset));
-  new_str.Append(StringView(current_data, offset + real_count));
-  SetDataAndUpdate(new_str.ReleaseString(),
-                   TextDiffRange::Delete(offset, real_count),
+  String new_str = StrCat({StringView(current_data, 0, offset),
+                           StringView(current_data, offset + real_count)});
+  SetDataAndUpdate(new_str, TextDiffRange::Delete(offset, real_count),
                    kUpdateFromNonParser);
 
   GetDocument().DidRemoveText(*this, offset, real_count);
@@ -174,13 +164,10 @@ void CharacterData::replaceData(unsigned offset,
     return;
 
   String current_data = this->data();
-  StringBuilder new_str;
-  new_str.ReserveCapacity(data.length() + current_data.length() - real_count);
-  new_str.Append(StringView(current_data, 0, offset));
-  new_str.Append(data);
-  new_str.Append(StringView(current_data, offset + real_count));
+  String new_str = StrCat({StringView(current_data, 0, offset), data,
+                           StringView(current_data, offset + real_count)});
 
-  SetDataAndUpdate(new_str.ReleaseString(),
+  SetDataAndUpdate(new_str,
                    TextDiffRange::Replace(offset, real_count, data.length()),
                    kUpdateFromNonParser);
 
@@ -215,13 +202,22 @@ void CharacterData::SetDataAndUpdate(const String& new_data,
   if (source != kUpdateFromParser) {
     if (auto* processing_instruction_node =
             DynamicTo<ProcessingInstruction>(this))
-      processing_instruction_node->DidAttributeChanged();
+      processing_instruction_node->DidChangeData();
 
     GetDocument().NotifyUpdateCharacterData(this, diff);
+    SoftNavigationHeuristics::ModifiedNode(this);
   }
 
   GetDocument().IncDOMTreeVersion();
   DidModifyData(old_data, source);
+}
+
+void CharacterData::SetDataFromAttributeChange(const String& data) {
+  CHECK(IsProcessingInstruction());
+  String old_data = data_;
+  SetDataWithoutUpdate(data);
+  GetDocument().IncDOMTreeVersion();
+  DidModifyData(old_data, kUpdateFromAttributeChange);
 }
 
 void CharacterData::DidModifyData(const String& old_data, UpdateSource source) {
@@ -243,35 +239,15 @@ void CharacterData::DidModifyData(const String& old_data, UpdateSource source) {
         .old_text = &old_data};
     parentNode()->ChildrenChanged(change);
   }
-
-  // Skip DOM mutation events if the modification is from parser.
-  // Note that mutation observer events will still fire.
-  // Spec: https://html.spec.whatwg.org/C/#insert-a-character
-  if (source != kUpdateFromParser && !IsInShadowTree() &&
-      !GetDocument().ShouldSuppressMutationEvents()) {
-    if (GetDocument().HasListenerType(
-            Document::kDOMCharacterDataModifiedListener)) {
-      DispatchScopedEvent(*MutationEvent::Create(
-          event_type_names::kDOMCharacterDataModified, Event::Bubbles::kYes,
-          nullptr, old_data, data()));
-    }
-    DispatchSubtreeModifiedEvent();
-  }
   probe::CharacterDataModified(this);
 }
 
 Node* CharacterData::Clone(Document& factory,
                            NodeCloningData& cloning_data,
                            ContainerNode* append_to,
+                           CustomElementRegistry*,
                            ExceptionState& append_exception_state) const {
   CharacterData* clone = CloneWithData(factory, data());
-  if (cloning_data.Has(CloneOption::kPreserveDOMPartsMinimalAPI) &&
-      HasNodePart()) {
-    DCHECK(RuntimeEnabledFeatures::DOMPartsAPIMinimalEnabled());
-    clone->SetHasNodePart();
-  } else if (cloning_data.Has(CloneOption::kPreserveDOMParts)) {
-    PartRoot::CloneParts(*this, *clone, cloning_data);
-  }
   if (append_to) {
     append_to->AppendChild(clone, append_exception_state);
   }

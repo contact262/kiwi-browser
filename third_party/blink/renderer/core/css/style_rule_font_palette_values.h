@@ -25,8 +25,10 @@ class CORE_EXPORT StyleRuleFontPaletteValues : public StyleRuleBase {
   const CSSValue* GetBasePalette() const;
   const CSSValue* GetOverrideColors() const;
 
-  FontPalette::BasePaletteValue GetBasePaletteIndex() const;
-  Vector<FontPalette::FontPaletteOverride> GetOverrideColorsAsVector() const;
+  FontPalette::BasePaletteValue GetBasePaletteIndex(
+      const Document& document) const;
+  Vector<FontPalette::FontPaletteOverride> GetOverrideColorsAsVector(
+      const Document& document) const;
 
   MutableCSSPropertyValueSet& MutableProperties();
   StyleRuleFontPaletteValues* Copy() const {
@@ -36,8 +38,6 @@ class CORE_EXPORT StyleRuleFontPaletteValues : public StyleRuleBase {
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
-  Member<const CSSValue>& GetDescriptorReference(AtRuleDescriptorID);
-
   AtomicString name_;
   Member<CSSPropertyValueSet> properties_;
 };

@@ -72,8 +72,8 @@ class DownloadStatusUpdaterTest : public testing::Test {
       EXPECT_CALL(*Manager(mgr_idx), RemoveObserver(_));
     }
 
-    delete updater_;
-    updater_ = nullptr;
+    manager_observers_.clear();
+    delete updater_.ExtractAsDangling();
     VerifyAndClearExpectations();
 
     managers_.clear();
@@ -128,7 +128,6 @@ class DownloadStatusUpdaterTest : public testing::Test {
     if (manager_items_.size() <= static_cast<size_t>(manager_index))
       manager_items_.resize(manager_index+1);
 
-    std::vector<download::DownloadItem*> item_list;
     for (int i = 0; i < item_count; ++i) {
       std::unique_ptr<download::MockDownloadItem> item =
           std::make_unique<StrictMock<download::MockDownloadItem>>();
@@ -207,7 +206,7 @@ class DownloadStatusUpdaterTest : public testing::Test {
 
   // Pointer so we can verify that destruction triggers appropriate
   // changes.
-  raw_ptr<TestDownloadStatusUpdater, DanglingUntriaged> updater_;
+  raw_ptr<TestDownloadStatusUpdater> updater_;
 
   // Thread so that the DownloadManager (which is a DeleteOnUIThread
   // object) can be deleted.

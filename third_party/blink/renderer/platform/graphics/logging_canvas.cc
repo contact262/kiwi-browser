@@ -28,20 +28,18 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "third_party/blink/renderer/platform/graphics/logging_canvas.h"
 
 #include <unicode/unistr.h>
 
+#include "base/compiler_specific.h"
+#include "base/containers/span.h"
 #include "base/logging.h"
 #include "build/build_config.h"
 #include "third_party/blink/renderer/platform/graphics/skia/skia_utils.h"
 #include "third_party/blink/renderer/platform/image-encoders/image_encoder.h"
 #include "third_party/blink/renderer/platform/wtf/text/base64.h"
+#include "third_party/blink/renderer/platform/wtf/text/format.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
 #include "third_party/skia/include/core/SkImage.h"
 #include "third_party/skia/include/core/SkImageInfo.h"
@@ -100,7 +98,7 @@ std::unique_ptr<JSONArray> ArrayForSkPoints(size_t count,
                                             const SkPoint points[]) {
   auto points_array_item = std::make_unique<JSONArray>();
   for (size_t i = 0; i < count; ++i)
-    points_array_item->PushObject(ObjectForSkPoint(points[i]));
+    points_array_item->PushObject(ObjectForSkPoint(UNSAFE_TODO(points[i])));
   return points_array_item;
 }
 
@@ -212,8 +210,9 @@ std::unique_ptr<JSONObject> ObjectForSkPath(const SkPath& path) {
     DCHECK_LE(verb_params.point_count + verb_params.point_offset,
               std::size(points));
     path_point_item->SetArray(
-        "points", ArrayForSkPoints(verb_params.point_count,
-                                   points + verb_params.point_offset));
+        "points",
+        ArrayForSkPoints(verb_params.point_count,
+                         UNSAFE_TODO(points + verb_params.point_offset)));
     if (SkPath::kConic_Verb == verb)
       path_point_item->SetDouble("conicWeight", iter.conicWeight());
     path_points_array->PushObject(std::move(path_point_item));
@@ -228,15 +227,16 @@ std::unique_ptr<JSONObject> ObjectForSkImage(const SkImage* image) {
   image_item->SetInteger("width", image->width());
   image_item->SetInteger("height", image->height());
   image_item->SetBoolean("opaque", image->isOpaque());
-  image_item->SetInteger("uniqueID", image->uniqueID());
+  image_item->SetDouble("uniqueID", static_cast<double>(image->uniqueID()));
   return image_item;
 }
 
-std::unique_ptr<JSONArray> ArrayForSkScalars(size_t count,
-                                             const SkScalar array[]) {
+std::unique_ptr<JSONArray> ArrayForSkScalars(
+    base::span<const SkScalar, 16> array) {
   auto points_array_item = std::make_unique<JSONArray>();
-  for (size_t i = 0; i < count; ++i)
-    points_array_item->PushDouble(array[i]);
+  for (SkScalar value : array) {
+    points_array_item->PushDouble(value);
+  }
   return points_array_item;
 }
 
@@ -246,7 +246,7 @@ std::unique_ptr<JSONObject> ObjectForSkShader(const SkShader& shader) {
 
 String StringForSkColor(SkColor color) {
   // #AARRGGBB.
-  return String::Format("#%08X", color);
+  return Format("#{:08X}", color);
 }
 
 void AppendFlagToString(StringBuilder* flags_string,
@@ -265,7 +265,7 @@ String StringForSkPaintFlags(const SkPaint& paint) {
   StringBuilder flags_string;
   AppendFlagToString(&flags_string, paint.isAntiAlias(), "AntiAlias");
   AppendFlagToString(&flags_string, paint.isDither(), "Dither");
-  return flags_string.ToString();
+  return flags_string.ReleaseString();
 }
 
 String StrokeCapName(SkPaint::Cap cap) {
@@ -576,7 +576,7 @@ void LoggingCanvas::didSetM44(const SkM44& matrix) {
   matrix.getColMajor(m);
   AutoLogger logger(this);
   JSONObject* params = logger.LogItemWithParams("setMatrix");
-  params->SetArray("matrix44", ArrayForSkScalars(16, m));
+  params->SetArray("matrix44", ArrayForSkScalars(m));
 }
 
 void LoggingCanvas::didConcat44(const SkM44& matrix) {
@@ -584,7 +584,7 @@ void LoggingCanvas::didConcat44(const SkM44& matrix) {
   matrix.getColMajor(m);
   AutoLogger logger(this);
   JSONObject* params = logger.LogItemWithParams("concat44");
-  params->SetArray("matrix44", ArrayForSkScalars(16, m));
+  params->SetArray("matrix44", ArrayForSkScalars(m));
 }
 
 void LoggingCanvas::didScale(SkScalar x, SkScalar y) {

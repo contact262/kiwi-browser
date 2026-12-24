@@ -6,7 +6,9 @@
 #define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_FRAME_OWNER_H_
 
 #include "third_party/blink/public/common/frame/frame_policy.h"
+#include "third_party/blink/public/mojom/css/preferred_color_scheme.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/color_scheme.mojom-blink.h"
+#include "third_party/blink/public/mojom/frame/frame_owner_properties.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/scroll/scrollbar_mode.mojom-blink.h"
 #include "third_party/blink/public/mojom/timing/resource_timing.mojom-blink-forward.h"
 #include "third_party/blink/renderer/core/core_export.h"
@@ -16,14 +18,11 @@
 namespace blink {
 
 class Frame;
-class FrameSwapScope;
 
 // Oilpan: all FrameOwner instances are GCed objects. FrameOwner additionally
 // derives from GarbageCollectedMixin so that Member<FrameOwner> references can
 // be kept (e.g., Frame::m_owner.)
 class CORE_EXPORT FrameOwner : public GarbageCollectedMixin {
-  friend class FrameSwapScope;
-
  public:
   virtual ~FrameOwner() = default;
 
@@ -43,9 +42,15 @@ class CORE_EXPORT FrameOwner : public GarbageCollectedMixin {
   virtual void AddResourceTiming(mojom::blink::ResourceTimingInfoPtr) = 0;
   virtual void DispatchLoad() = 0;
 
-  // The intrinsic dimensions of the embedded object changed. This is only
+  // The natural dimensions of the embedded object changed. This is only
   // relevant for SVG documents that are embedded via <object> or <embed>.
-  virtual void IntrinsicSizingInfoChanged() = 0;
+  virtual void NaturalSizingInfoChanged() = 0;
+
+  // Clear the last natural sizing info stored in the frame owner.
+  virtual void ClearLastNaturalSizingInfo() = 0;
+  // Clear both the last natural sizing info in this frame owner, and the
+  // current one in the embedded `FrameView`.
+  virtual void ClearAllNaturalSizingInfo() = 0;
 
   // Indicates that a child frame requires its parent frame to track whether the
   // child frame is occluded or has visual effects applied.
@@ -61,6 +66,7 @@ class CORE_EXPORT FrameOwner : public GarbageCollectedMixin {
   virtual bool AllowFullscreen() const = 0;
   virtual bool AllowPaymentRequest() const = 0;
   virtual bool IsDisplayNone() const = 0;
+  virtual mojom::blink::FrameResponsiveSizing GetResponsiveSizing() const = 0;
   virtual mojom::blink::ColorScheme GetColorScheme() const = 0;
   virtual mojom::blink::PreferredColorScheme GetPreferredColorScheme()
       const = 0;
@@ -72,44 +78,6 @@ class CORE_EXPORT FrameOwner : public GarbageCollectedMixin {
   // [spec]
   // https://wicg.github.io/anonymous-iframe/#dom-htmliframeelement-credentialless
   virtual bool Credentialless() const { return false; }
-
- protected:
-  virtual void FrameOwnerPropertiesChanged() {}
-  virtual void DidChangeAttributes() {}
-
- private:
-  virtual void SetIsSwappingFrames(bool) {}
-};
-
-// The purpose of this class is to suppress the propagation of frame owner
-// properties while a frame is being replaced. In particular, it prevents the
-// erroneous propagation of is_display_none=true, which would otherwise happen
-// when the old frame is detached prior to attaching the new frame. This class
-// will postpone the propagation until the properties are in their new stable
-// state.
-//
-// It is only intended to handle cases where one frame is detached and a new
-// frame immediately attached. For normal frame unload/teardown, we don't need
-// to suppress the propagation.
-class FrameSwapScope {
-  STACK_ALLOCATED();
-
- public:
-  FrameSwapScope(FrameOwner* frame_owner) : frame_owner_(frame_owner) {
-    if (frame_owner)
-      frame_owner->SetIsSwappingFrames(true);
-  }
-
-  ~FrameSwapScope() {
-    if (frame_owner_) {
-      frame_owner_->SetIsSwappingFrames(false);
-      frame_owner_->FrameOwnerPropertiesChanged();
-      frame_owner_->DidChangeAttributes();
-    }
-  }
-
- private:
-  FrameOwner* frame_owner_;
 };
 
 }  // namespace blink

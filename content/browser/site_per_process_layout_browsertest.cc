@@ -5,10 +5,11 @@
 #include <optional>
 
 #include "base/json/json_reader.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/strings/stringprintf.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/gmock_expected_support.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
 #include "cc/base/math_util.h"
 #include "content/browser/renderer_host/cross_process_frame_connector.h"
 #include "content/browser/renderer_host/render_process_host_impl.h"
@@ -18,11 +19,13 @@
 #include "content/common/input/synthetic_pointer_action.h"
 #include "content/common/input/synthetic_touchscreen_pinch_gesture.h"
 #include "content/public/browser/render_process_host_priority_client.h"
+#include "content/public/browser/site_isolation_policy.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/content_browser_test_utils.h"
 #include "content/public/test/hit_test_region_observer.h"
+#include "content/public/test/popup_test_utils.h"
 #include "content/public/test/synchronize_visual_properties_interceptor.h"
 #include "content/public/test/test_frame_navigation_observer.h"
 #include "content/test/render_document_feature.h"
@@ -39,7 +42,7 @@
 #include "ui/base/test/scoped_preferred_scroller_style_mac.h"
 #endif
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
 #include "ui/aura/test/test_screen.h"
 #endif
 
@@ -66,8 +69,8 @@ void LayoutNonRecursiveForTestingViewportIntersection(
         child.height = height;
       }
   )";
-  ASSERT_TRUE(EvalJsAfterLifecycleUpdate(execution_target, kRafScript, "")
-                  .error.empty());
+  ASSERT_TRUE(
+      EvalJsAfterLifecycleUpdate(execution_target, kRafScript, "").is_ok());
 }
 
 // Check |intersects_viewport| on widget and process.
@@ -122,8 +125,9 @@ class UpdateViewportIntersectionMessageFilter
       override {
     intersection_state_ = std::move(intersection_state);
     msg_received_ = true;
-    if (run_loop_)
+    if (run_loop_) {
       run_loop_->Quit();
+    }
   }
 
   bool MessageReceived() const { return msg_received_; }
@@ -153,132 +157,6 @@ class UpdateViewportIntersectionMessageFilter
   bool msg_received_;
   blink::mojom::ViewportIntersectionStatePtr intersection_state_;
   mojo::test::ScopedSwapImplForTesting<blink::mojom::RemoteFrameHost>
-      swapped_impl_;
-};
-
-// TODO(tonikitoo): Move to fake_remote_frame.h|cc in case it is useful
-// for other tests.
-class FakeRemoteMainFrame : public blink::mojom::RemoteMainFrame {
- public:
-  FakeRemoteMainFrame() = default;
-  ~FakeRemoteMainFrame() override = default;
-
-  void Init(
-      mojo::PendingAssociatedReceiver<blink::mojom::RemoteMainFrame> receiver) {
-    receiver_.Bind(std::move(receiver));
-  }
-
-  // blink::mojom::RemoteMainFrame overrides:
-  void UpdateTextAutosizerPageInfo(
-      blink::mojom::TextAutosizerPageInfoPtr page_info) override {}
-
- private:
-  mojo::AssociatedReceiver<blink::mojom::RemoteMainFrame> receiver_{this};
-};
-
-// This class intercepts RenderFrameProxyHost creations, and overrides their
-// respective blink::mojom::RemoteMainFrame instances, so that it can watch for
-// text autosizer page info updates.
-class UpdateTextAutosizerInfoProxyObserver
-    : public RenderFrameProxyHost::TestObserver {
- public:
-  UpdateTextAutosizerInfoProxyObserver() {
-    RenderFrameProxyHost::SetObserverForTesting(this);
-  }
-  ~UpdateTextAutosizerInfoProxyObserver() override {
-    RenderFrameProxyHost::SetObserverForTesting(nullptr);
-  }
-
-  const blink::mojom::TextAutosizerPageInfo& TextAutosizerPageInfo(
-      RenderFrameProxyHost* proxy) {
-    return remote_frames_[proxy]->page_info();
-  }
-
- private:
-  class Remote : public FakeRemoteMainFrame {
-   public:
-    explicit Remote(RenderFrameProxyHost* proxy) {
-      Init(proxy->BindRemoteMainFrameReceiverForTesting());
-    }
-    void UpdateTextAutosizerPageInfo(
-        blink::mojom::TextAutosizerPageInfoPtr page_info) override {
-      page_info_ = *page_info;
-    }
-    const blink::mojom::TextAutosizerPageInfo& page_info() {
-      return page_info_;
-    }
-
-   private:
-    blink::mojom::TextAutosizerPageInfo page_info_;
-  };
-
-  void OnRemoteMainFrameBound(RenderFrameProxyHost* proxy_host) override {
-    remote_frames_[proxy_host] = std::make_unique<Remote>(proxy_host);
-  }
-
-  std::map<RenderFrameProxyHost*, std::unique_ptr<Remote>> remote_frames_;
-};
-
-// Class to intercept incoming TextAutosizerPageInfoChanged messages. The caller
-// has to guarantee that `render_frame_host` lives at least as long as
-// TextAutosizerPageInfoInterceptor.
-class TextAutosizerPageInfoInterceptor
-    : public blink::mojom::LocalMainFrameHostInterceptorForTesting {
- public:
-  explicit TextAutosizerPageInfoInterceptor(
-      RenderFrameHostImpl* render_frame_host)
-      : swapped_impl_(
-            render_frame_host->local_main_frame_host_receiver_for_testing(),
-            this) {}
-
-  ~TextAutosizerPageInfoInterceptor() override = default;
-
-  LocalMainFrameHost* GetForwardingInterface() override {
-    return swapped_impl_.old_impl();
-  }
-
-  void WaitForPageInfo(std::optional<int> target_main_frame_width,
-                       std::optional<float> target_device_scale_adjustment) {
-    if (remote_page_info_seen_)
-      return;
-    target_main_frame_width_ = target_main_frame_width;
-    target_device_scale_adjustment_ = target_device_scale_adjustment;
-    run_loop_ = std::make_unique<base::RunLoop>();
-    run_loop_->Run();
-    run_loop_.reset();
-  }
-
-  const blink::mojom::TextAutosizerPageInfo& GetTextAutosizerPageInfo() {
-    return *remote_page_info_;
-  }
-
-  void TextAutosizerPageInfoChanged(
-      blink::mojom::TextAutosizerPageInfoPtr remote_page_info) override {
-    if ((!target_main_frame_width_ ||
-         remote_page_info->main_frame_width != target_main_frame_width_) &&
-        (!target_device_scale_adjustment_ ||
-         remote_page_info->device_scale_adjustment !=
-             target_device_scale_adjustment_)) {
-      return;
-    }
-    remote_page_info_ = remote_page_info.Clone();
-    remote_page_info_seen_ = true;
-    if (run_loop_)
-      run_loop_->Quit();
-    GetForwardingInterface()->TextAutosizerPageInfoChanged(
-        std::move(remote_page_info));
-  }
-
- private:
-  bool remote_page_info_seen_ = false;
-  blink::mojom::TextAutosizerPageInfoPtr remote_page_info_ =
-      blink::mojom::TextAutosizerPageInfo::New(/*main_frame_width=*/0,
-                                               /*main_frame_layout_width=*/0,
-                                               /*device_scale_adjustment=*/1.f);
-  std::unique_ptr<base::RunLoop> run_loop_;
-  std::optional<int> target_main_frame_width_;
-  std::optional<float> target_device_scale_adjustment_;
-  mojo::test::ScopedSwapImplForTesting<blink::mojom::LocalMainFrameHost>
       swapped_impl_;
 };
 
@@ -406,7 +284,7 @@ INSTANTIATE_TEST_SUITE_P(SitePerProcess,
                          testing::Values(1.0, 1.5, 2.0));
 #endif
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
 IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
                        SubframeUpdateToCorrectDeviceScaleFactor) {
   GURL main_url(embedded_test_server()->GetURL(
@@ -426,7 +304,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   // TODO(oshima): allow DeviceScaleFactor change on other platforms
   // (win, linux, mac, android and mus).
   aura::TestScreen* test_screen =
-      static_cast<aura::TestScreen*>(display::Screen::GetScreen());
+      static_cast<aura::TestScreen*>(display::Screen::Get());
   test_screen->CreateHostForPrimaryDisplay();
   test_screen->SetDeviceScaleFactor(expected_dip_scale);
 
@@ -491,7 +369,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
       root->current_frame_host(),
       "document.getElementsByTagName('div')[0].scrollTo(0, 5000);",
       "document.getElementsByTagName('div')[0].getBoundingClientRect().top;");
-  ASSERT_TRUE(eval_result.error.empty());
+  ASSERT_TRUE(eval_result.is_ok());
   int div_offset_top = eval_result.ExtractInt();
   gfx::Rect compositing_rect =
       filter->GetIntersectionState()->compositor_visible_rect;
@@ -581,7 +459,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   // means that in the coordinate system of the subframes, 50px are clipped.
   ASSERT_TRUE(EvalJsAfterLifecycleUpdate(root->current_frame_host(),
                                          "window.scrollBy(0, 10)", "")
-                  .error.empty());
+                  .is_ok());
 
   // This scrolls the div containing in the 'Site B' iframe that contains the
   // 'Site C' iframe, and then we verify that the 'Site C' frame receives the
@@ -594,7 +472,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
       child_b->current_frame_host(),
       "document.getElementsByTagName('div')[0].scrollTo(0, 5000);",
       "document.getElementsByTagName('div')[0].getBoundingClientRect().top;");
-  ASSERT_TRUE(child_eval_result.error.empty());
+  ASSERT_TRUE(child_eval_result.is_ok());
   int child_div_offset_top = child_eval_result.ExtractInt();
 
   gfx::Rect compositing_rect =
@@ -701,11 +579,11 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
 
   // Force lifecycle update in root and child2 to make sure child2 has sent
   // viewport intersection into to grand child before child2 becomes throttled.
-  ASSERT_TRUE(EvalJsAfterLifecycleUpdate(root->current_frame_host(), "", "")
-                  .error.empty());
+  ASSERT_TRUE(
+      EvalJsAfterLifecycleUpdate(root->current_frame_host(), "", "").is_ok());
   ASSERT_TRUE(EvalJsAfterLifecycleUpdate(
                   root->child_at(2)->current_frame_host(), "", "")
-                  .error.empty());
+                  .is_ok());
   child2_filter->Clear();
 
   LayoutNonRecursiveForTestingViewportIntersection(shell()->web_contents());
@@ -718,7 +596,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   // grand child.
   ASSERT_TRUE(EvalJsAfterLifecycleUpdate(
                   root->child_at(0)->current_frame_host(), "", "")
-                  .error.empty());
+                  .is_ok());
   // Grand child should match parent.
   EXPECT_TRUE(CheckIntersectsViewport(true, root->child_at(0)->child_at(0)));
   // Child 1 should be partially in viewport.
@@ -757,7 +635,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   )");
   EvalJsResult iframe_b_result =
       EvalJsAfterLifecycleUpdate(root->current_frame_host(), "", script);
-  base::Value::List iframe_b_offset = iframe_b_result.ExtractList();
+  const base::ListValue& iframe_b_offset = iframe_b_result.ExtractList();
   int iframe_b_offset_left = iframe_b_offset[0].GetInt();
   int iframe_b_offset_top = iframe_b_offset[1].GetInt();
 
@@ -773,7 +651,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   )");
   EvalJsResult iframe_c_result = EvalJsAfterLifecycleUpdate(
       root->child_at(0)->current_frame_host(), raf_script, script);
-  base::Value::List iframe_c_offset = iframe_c_result.ExtractList();
+  const base::ListValue& iframe_c_offset = iframe_c_result.ExtractList();
   int iframe_c_offset_left = iframe_c_offset[0].GetInt();
   int iframe_c_offset_top = iframe_c_offset[1].GetInt();
 
@@ -837,7 +715,7 @@ IN_PROC_BROWSER_TEST_P(
                   child_b->current_frame_host(),
                   "document.getElementsByTagName('div')[0].scrollTo(0, 5000);",
                   "")
-                  .error.empty());
+                  .is_ok());
   ASSERT_TRUE(filter->MessageReceived());
 
   // Check that we currently intersect with the viewport.
@@ -933,11 +811,11 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
 
   // Run requestAnimationFrame in A and B to make sure initial layout has
   // completed and initial IPCs sent.
-  ASSERT_TRUE(EvalJsAfterLifecycleUpdate(root->current_frame_host(), "", "")
-                  .error.empty());
+  ASSERT_TRUE(
+      EvalJsAfterLifecycleUpdate(root->current_frame_host(), "", "").is_ok());
   ASSERT_TRUE(
       EvalJsAfterLifecycleUpdate(child_node->current_frame_host(), "", "")
-          .error.empty());
+          .is_ok());
   filter->Clear();
 
   // Scroll the child frame out of view, causing it to become throttled.
@@ -983,11 +861,11 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
 
   // Run requestAnimationFrame in A and B to make sure initial layout has
   // completed and initial IPC's sent.
-  ASSERT_TRUE(EvalJsAfterLifecycleUpdate(root->current_frame_host(), "", "")
-                  .error.empty());
+  ASSERT_TRUE(
+      EvalJsAfterLifecycleUpdate(root->current_frame_host(), "", "").is_ok());
   ASSERT_TRUE(
       EvalJsAfterLifecycleUpdate(child_node_b->current_frame_host(), "", "")
-          .error.empty());
+          .is_ok());
   filter->Clear();
 
   // Scroll the child frame out of view, causing it to become throttled.
@@ -1052,8 +930,8 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   // Running requestAnimationFrame will ensure that any pending IPC's have been
   // sent by the renderer and received by the browser.
   auto flush_ipcs = [](FrameTreeNode* node) {
-    ASSERT_TRUE(EvalJsAfterLifecycleUpdate(node->current_frame_host(), "", "")
-                    .error.empty());
+    ASSERT_TRUE(
+        EvalJsAfterLifecycleUpdate(node->current_frame_host(), "", "").is_ok());
   };
 
   flush_ipcs(a_node);
@@ -1071,7 +949,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   auto b1_intersection_state = b1_node->render_manager()
                                    ->GetProxyToParent()
                                    ->cross_process_frame_connector()
-                                   ->intersection_state();
+                                   ->GetIntersectionState();
 
   b1_intersection_state.outermost_main_frame_scroll_position.Offset(10, 0);
   // A change in outermost_main_frame_scroll_position by itself will not cause
@@ -1086,7 +964,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   auto b2_intersection_state = b2_node->render_manager()
                                    ->GetProxyToParent()
                                    ->cross_process_frame_connector()
-                                   ->intersection_state();
+                                   ->GetIntersectionState();
 
   b2_intersection_state.outermost_main_frame_scroll_position.Offset(20, 0);
   b2_intersection_state.viewport_intersection.set_y(
@@ -1115,7 +993,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   // the values for all child frames.
   ASSERT_TRUE(EvalJsAfterLifecycleUpdate(a_node->current_frame_host(),
                                          "window.scrollTo(0, 5)", "")
-                  .error.empty());
+                  .is_ok());
   flush_ipcs(b1_node);
   flush_ipcs(b2_node);
   ASSERT_TRUE(b1_to_c1_message_filter->MessageReceived());
@@ -1199,7 +1077,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest, ScrollByRAF) {
   ASSERT_TRUE(
       EvalJsAfterLifecycleUpdate(
           root->child_at(0)->child_at(0)->current_frame_host(), "", addContent)
-          .error.empty());
+          .is_ok());
   frame_observer.WaitForAnyFrameSubmission();
 
   // Fetch the initial metrics, as adding a div can incidentally trigger RAF
@@ -1228,7 +1106,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest, ScrollByRAF) {
   ASSERT_TRUE(
       EvalJsAfterLifecycleUpdate(
           root->child_at(0)->child_at(0)->current_frame_host(), scrollByRAF, "")
-          .error.empty());
+          .is_ok());
 
   // There will have been one frame before the RAF sequence. The minimum for
   // reporting if 100 frames, however we need to wait at least one extra frame.
@@ -1237,8 +1115,9 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest, ScrollByRAF) {
   // applied until the subsequent frame. So we wait for the minimum, then verify
   // afterwards.
   const int kExpectedNumberFrames = 101 + pre_scroll_frame_count;
-  while (frame_observer.render_frame_count() < kExpectedNumberFrames)
+  while (frame_observer.render_frame_count() < kExpectedNumberFrames) {
     frame_observer.WaitForAnyFrameSubmission();
+  }
 
   // We now wait for FrameSequenceTracker to time out in order for it to report.
   // This will occur once the minimum 100 frames have been produced, and 5s have
@@ -1250,100 +1129,6 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest, ScrollByRAF) {
     frame_observer.WaitForAnyFrameSubmission();
     FetchHistogramsFromChildProcesses();
   }
-}
-
-// Make sure that when a relevant feature of the main frame changes, e.g. the
-// frame width, that the browser is notified.
-IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest, TextAutosizerPageInfo) {
-  UpdateTextAutosizerInfoProxyObserver update_text_autosizer_info_observer;
-
-  blink::web_pref::WebPreferences prefs =
-      web_contents()->GetOrCreateWebPreferences();
-  prefs.text_autosizing_enabled = true;
-
-  GURL main_url(embedded_test_server()->GetURL(
-      "a.com", "/cross_site_iframe_factory.html?a(b)"));
-  EXPECT_TRUE(NavigateToURL(shell(), main_url));
-  web_contents()->SetWebPreferences(prefs);
-
-  FrameTreeNode* root = web_contents()->GetPrimaryFrameTree().root();
-  ASSERT_EQ(1U, root->child_count());
-  FrameTreeNode* b_child = root->child_at(0);
-
-  blink::mojom::TextAutosizerPageInfo received_page_info;
-  auto interceptor = std::make_unique<TextAutosizerPageInfoInterceptor>(
-      web_contents()->GetPrimaryMainFrame());
-#if BUILDFLAG(IS_ANDROID)
-  prefs.device_scale_adjustment += 0.05f;
-  // Change the device scale adjustment to trigger a RemotePageInfo update.
-  web_contents()->SetWebPreferences(prefs);
-  // Make sure we receive a ViewHostMsg from the main frame's renderer.
-  interceptor->WaitForPageInfo(std::optional<int>(),
-                               prefs.device_scale_adjustment);
-  // Make sure the correct page message is sent to the child.
-  base::RunLoop().RunUntilIdle();
-  received_page_info = interceptor->GetTextAutosizerPageInfo();
-  EXPECT_EQ(prefs.device_scale_adjustment,
-            received_page_info.device_scale_adjustment);
-#else
-  // Resize the main frame, then wait to observe that the RemotePageInfo message
-  // arrives.
-  auto* view = web_contents()->GetRenderWidgetHostView();
-  gfx::Rect old_bounds = view->GetViewBounds();
-  gfx::Rect new_bounds(
-      old_bounds.origin(),
-      gfx::Size(old_bounds.width() - 20, old_bounds.height() - 20));
-
-  view->SetBounds(new_bounds);
-  // Make sure we receive a ViewHostMsg from the main frame's renderer.
-  interceptor->WaitForPageInfo(new_bounds.width(), std::optional<float>());
-  // Make sure the correct page message is sent to the child.
-  base::RunLoop().RunUntilIdle();
-  received_page_info = interceptor->GetTextAutosizerPageInfo();
-  EXPECT_EQ(new_bounds.width(), received_page_info.main_frame_width);
-#endif  // BUILDFLAG(IS_ANDROID)
-
-  // Dynamically create a new, cross-process frame to test sending the cached
-  // TextAutosizerPageInfo.
-
-  GURL c_url = embedded_test_server()->GetURL("c.com", "/title1.html");
-  // The following is a hack so we can get an IPC watcher connected to the
-  // RenderProcessHost for C before the `blink::WebView` is created for it, and
-  // the TextAutosizerPageInfo IPC is sent to it.
-  scoped_refptr<SiteInstance> c_site =
-      web_contents()->GetSiteInstance()->GetRelatedSiteInstance(c_url);
-  // Force creation of a render process for c's SiteInstance, this will get
-  // used when we dynamically create the new frame.
-  auto* c_rph = static_cast<RenderProcessHostImpl*>(c_site->GetProcess());
-  ASSERT_TRUE(c_rph);
-  ASSERT_NE(c_rph, root->current_frame_host()->GetProcess());
-  ASSERT_NE(c_rph, b_child->current_frame_host()->GetProcess());
-
-  // Create the subframe now.
-  std::string create_frame_script = base::StringPrintf(
-      "var new_iframe = document.createElement('iframe');"
-      "new_iframe.src = '%s';"
-      "document.body.appendChild(new_iframe);",
-      c_url.spec().c_str());
-  EXPECT_TRUE(ExecJs(root, create_frame_script));
-  ASSERT_EQ(2U, root->child_count());
-
-  // Ensure IPC is sent.
-  base::RunLoop().RunUntilIdle();
-  blink::mojom::TextAutosizerPageInfo page_info_sent_to_remote_main_frames =
-      update_text_autosizer_info_observer.TextAutosizerPageInfo(
-          web_contents()
-              ->GetRenderManager()
-              ->GetAllProxyHostsForTesting()
-              .begin()
-              ->second.get());
-
-  EXPECT_EQ(received_page_info.main_frame_width,
-            page_info_sent_to_remote_main_frames.main_frame_width);
-  EXPECT_EQ(received_page_info.main_frame_layout_width,
-            page_info_sent_to_remote_main_frames.main_frame_layout_width);
-  EXPECT_EQ(received_page_info.device_scale_adjustment,
-            page_info_sent_to_remote_main_frames.device_scale_adjustment);
 }
 
 // Test that the physical backing size and view bounds for a scaled out-of-
@@ -1390,11 +1175,11 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   // good way to avoid this due to various device-scale-factor. (e.g. when
   // dsf=3.375, ceil(round(50 * 3.375) / 3.375) = 51. Thus, we allow the screen
   // size in dip to be off by 1 here.
-  EXPECT_NEAR(50, connector->rect_in_parent_view_in_dip().size().width(), 1);
-  EXPECT_NEAR(50, connector->rect_in_parent_view_in_dip().size().height(), 1);
+  EXPECT_NEAR(50, connector->GetRectInParentViewInDip().size().width(), 1);
+  EXPECT_NEAR(50, connector->GetRectInParentViewInDip().size().height(), 1);
   EXPECT_EQ(gfx::Size(100, 100), rwhv_nested->GetViewBounds().size());
-  EXPECT_EQ(gfx::Size(100, 100), connector->local_frame_size_in_dip());
-  EXPECT_EQ(connector->local_frame_size_in_pixels(),
+  EXPECT_EQ(gfx::Size(100, 100), connector->GetLocalFrameSizeInDip());
+  EXPECT_EQ(connector->GetLocalFrameSizeInPixels(),
             rwhv_nested->GetCompositorViewportPixelSize());
 }
 
@@ -1423,7 +1208,14 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
 // Test that the view bounds for an out-of-process iframe are set and updated
 // correctly, including accounting for local frame offsets in the parent and
 // scroll positions.
-IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest, ViewBoundsInNestedFrameTest) {
+// TODO(crbug.com/515693421): Flaky on Linux ASan and Fuchsia
+#if BUILDFLAG(IS_LINUX) && defined(ADDRESS_SANITIZER) || BUILDFLAG(IS_FUCHSIA)
+#define MAYBE_ViewBoundsInNestedFrameTest DISABLED_ViewBoundsInNestedFrameTest
+#else
+#define MAYBE_ViewBoundsInNestedFrameTest ViewBoundsInNestedFrameTest
+#endif
+IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
+                       MAYBE_ViewBoundsInNestedFrameTest) {
   GURL main_url(embedded_test_server()->GetURL(
       "a.com", "/cross_site_iframe_factory.html?a(a)"));
   EXPECT_TRUE(NavigateToURL(shell(), main_url));
@@ -1639,13 +1431,24 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   FrameTreeNode* root = web_contents()->GetPrimaryFrameTree().root();
   ASSERT_EQ(1u, root->child_count());
 
-  // The document in the iframe is blocked by CSPEE. An error page is loaded, it
-  // stays in the process of the main document.
-  EXPECT_EQ(
-      " Site A\n"
-      "   +--Site A\n"
-      "Where A = http://a.com/",
-      DepictFrameTree(root));
+  // The document in the iframe is blocked by CSPEE. An error page is loaded.
+  // With subframe error page isolation, the error page is isolated into its
+  // own process. Otherwise, it stays in the process of the main document.
+  if (SiteIsolationPolicy::IsErrorPageIsolationEnabled(
+          /*in_main_frame=*/false)) {
+    EXPECT_EQ(
+        " Site A ------------ proxies for B\n"
+        "   +--Site B ------- proxies for A\n"
+        "Where A = http://a.com/\n"
+        "      B = chrome-error://chromewebdata/",
+        DepictFrameTree(root));
+  } else {
+    EXPECT_EQ(
+        " Site A\n"
+        "   +--Site A\n"
+        "Where A = http://a.com/",
+        DepictFrameTree(root));
+  }
 
   FrameTreeNode* child = root->child_at(0);
 
@@ -1698,8 +1501,8 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
 // This test verifies that changing the CSS visibility of a cross-origin
 // <iframe> is forwarded to its corresponding RenderWidgetHost and all other
 // RenderWidgetHosts corresponding to the nested cross-origin frame.
-// TODO(crbug.com/40865141): Flaky on mac, linux-lacros, android.
-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_CHROMEOS_LACROS)
+// TODO(crbug.com/40865141): Flaky on mac and android.
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_MAC)
 #define MAYBE_CSSVisibilityChanged DISABLED_CSSVisibilityChanged
 #else
 #define MAYBE_CSSVisibilityChanged CSSVisibilityChanged
@@ -1716,8 +1519,9 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest, MAYBE_CSSVisibilityChanged) {
   for (auto* ftn : web_contents()->GetPrimaryFrameTree().SubtreeNodes(
            first_cross_process_child)) {
     RenderFrameHostImpl* frame_host = ftn->current_frame_host();
-    if (!frame_host->is_local_root())
+    if (!frame_host->is_local_root()) {
       continue;
+    }
 
     child_widget_hosts.push_back(frame_host->GetRenderWidgetHost());
   }
@@ -1728,7 +1532,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest, MAYBE_CSSVisibilityChanged) {
 
   // Initially all the RenderWidgetHosts should be visible.
   for (size_t index = 0; index < child_widget_hosts.size(); ++index) {
-    EXPECT_FALSE(child_widget_hosts[index]->is_hidden())
+    EXPECT_FALSE(child_widget_hosts[index]->IsHidden())
         << "The RWH at distance " << index + 1U
         << " from root RWH should not be hidden.";
   }
@@ -1827,17 +1631,18 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
           root->child_at(0)->child_at(0)->current_frame_host()->GetView());
 
   RenderFrameSubmissionObserver first_frame_counter(
-      first_child_view->host_->render_frame_metadata_provider());
+      first_child_view->host()->render_frame_metadata_provider());
   RenderFrameSubmissionObserver second_frame_counter(
-      second_child_view->host_->render_frame_metadata_provider());
+      second_child_view->host()->render_frame_metadata_provider());
   RenderFrameSubmissionObserver third_frame_counter(
-      nested_child_view->host_->render_frame_metadata_provider());
+      nested_child_view->host()->render_frame_metadata_provider());
 
   const int kFrameCountLimit = 20;
 
   // Wait for a minimum number of compositor frames for the second frame.
-  while (second_frame_counter.render_frame_count() < kFrameCountLimit)
+  while (second_frame_counter.render_frame_count() < kFrameCountLimit) {
     second_frame_counter.WaitForAnyFrameSubmission();
+  }
   ASSERT_LE(kFrameCountLimit, second_frame_counter.render_frame_count());
 
   // Now make sure all frames have roughly the counter value in the sense that
@@ -1881,8 +1686,9 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   third_frame_counter.ResetCounter();
 
   // We expect the second counter to keep running.
-  while (second_frame_counter.render_frame_count() < kFrameCountLimit)
+  while (second_frame_counter.render_frame_count() < kFrameCountLimit) {
     second_frame_counter.WaitForAnyFrameSubmission();
+  }
   ASSERT_LT(kFrameCountLimit, second_frame_counter.render_frame_count() + 1);
 
   // Verify that the counter for other two frames did not count much.
@@ -1948,17 +1754,18 @@ IN_PROC_BROWSER_TEST_P(
   EXPECT_FALSE(first_child_view->CanBecomeVisible());
 
   RenderFrameSubmissionObserver first_frame_counter(
-      first_child_view->host_->render_frame_metadata_provider());
+      first_child_view->host()->render_frame_metadata_provider());
   RenderFrameSubmissionObserver second_frame_counter(
-      second_child_view->host_->render_frame_metadata_provider());
+      second_child_view->host()->render_frame_metadata_provider());
 
   const int kFrameCountLimit = 20;
 
   // Wait for a certain number of swapped compositor frames generated for the
   // second child view. During the same interval the first frame should not have
   // swapped any compositor frames.
-  while (second_frame_counter.render_frame_count() < kFrameCountLimit)
+  while (second_frame_counter.render_frame_count() < kFrameCountLimit) {
     second_frame_counter.WaitForAnyFrameSubmission();
+  }
   ASSERT_LT(kFrameCountLimit, second_frame_counter.render_frame_count() + 1);
 
   float ratio = static_cast<float>(first_frame_counter.render_frame_count()) /
@@ -2253,7 +2060,7 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
   EXPECT_TRUE(
       EvalJs(root->current_frame_host(),
              "document.querySelector('iframe').style.transform = 'scale(0)'")
-          .error.empty());
+          .is_ok());
 
   // Wait for b.com frame's compositing scale factor to change, and check that
   // the final value is non-zero.
@@ -2439,7 +2246,8 @@ IN_PROC_BROWSER_TEST_P(SitePerProcessBrowserTest,
       scroll_end_location_in_screen.y());
   ASSERT_OK_AND_ASSIGN(
       auto parsed_json,
-      base::JSONReader::ReadAndReturnValueWithError(touch_move_sequence_json));
+      base::JSONReader::ReadAndReturnValueWithError(
+          touch_move_sequence_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS));
   ActionsParser actions_parser(std::move(parsed_json));
 
   ASSERT_TRUE(actions_parser.Parse());

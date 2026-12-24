@@ -9,6 +9,7 @@
 
 #include "base/check_op.h"
 #include "base/dcheck_is_on.h"
+#include "base/functional/function_ref.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/layout/block_break_token.h"
 #include "third_party/blink/renderer/core/layout/break_token.h"
@@ -16,9 +17,11 @@
 #include "third_party/blink/renderer/core/layout/flex/devtools_flex_info.h"
 #include "third_party/blink/renderer/core/layout/fragment_builder.h"
 #include "third_party/blink/renderer/core/layout/frame_set_layout_data.h"
+#include "third_party/blink/renderer/core/layout/gap/gap_geometry.h"
 #include "third_party/blink/renderer/core/layout/geometry/box_sides.h"
 #include "third_party/blink/renderer/core/layout/geometry/box_strut.h"
 #include "third_party/blink/renderer/core/layout/geometry/fragment_geometry.h"
+#include "third_party/blink/renderer/core/layout/geometry/logical_offset.h"
 #include "third_party/blink/renderer/core/layout/geometry/physical_rect.h"
 #include "third_party/blink/renderer/core/layout/inline/fragment_items_builder.h"
 #include "third_party/blink/renderer/core/layout/layout_result.h"
@@ -33,6 +36,8 @@
 
 namespace blink {
 
+class ColumnSpannerPath;
+class FragmentedOofContainer;
 class PhysicalFragment;
 
 class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
@@ -49,7 +54,8 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
                         space,
                         writing_direction,
                         previous_break_token),
-        is_inline_formatting_context_(node.IsInline()) {}
+        is_inline_formatting_context_(node.IsInline()),
+        is_line_clamp_clipped_float_(space.IsLineClampClippedFloat()) {}
 
   // Build a fragment for LayoutObject without LayoutInputNode. LayoutInline
   // has InlineItem but does not have corresponding LayoutInputNode.
@@ -62,7 +68,8 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
                         space,
                         writing_direction,
                         /*previous_break_token=*/nullptr),
-        is_inline_formatting_context_(true) {
+        is_inline_formatting_context_(true),
+        is_line_clamp_clipped_float_(space.IsLineClampClippedFloat()) {
     layout_object_ = layout_object;
   }
 
@@ -99,6 +106,52 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
     return *initial_fragment_geometry_;
   }
 
+  // Set up text box trimming state, based on the constraint space and computed
+  // style. To be called by all algorithms that implement text box trimming.
+  void SetInitialTextBoxTrim();
+
+  bool ShouldTextBoxTrimStart() const {
+    return should_text_box_trim_node_start_ ||
+           should_text_box_trim_fragmentainer_start_;
+  }
+
+  bool ShouldTextBoxTrimEnd() const {
+    return should_text_box_trim_node_end_ ||
+           should_text_box_trim_fragmentainer_end_;
+  }
+
+  bool ShouldTextBoxTrim() const {
+    return ShouldTextBoxTrimStart() || ShouldTextBoxTrimEnd();
+  }
+
+  void ClearShouldTextBoxTrimEnd() {
+    should_text_box_trim_node_end_ = false;
+    should_text_box_trim_fragmentainer_end_ = false;
+  }
+
+  void ClearShouldTextBoxTrimNodeStart() {
+    should_text_box_trim_node_start_ = false;
+  }
+  bool ShouldTextBoxTrimNodeStart() const {
+    return should_text_box_trim_node_start_;
+  }
+  void SetShouldTextBoxTrimNodeEnd(bool b) {
+    should_text_box_trim_node_end_ = b;
+  }
+  bool ShouldTextBoxTrimNodeEnd() const {
+    return should_text_box_trim_node_end_;
+  }
+
+  void ClearShouldTextBoxTrimFragmentainerStart() {
+    should_text_box_trim_fragmentainer_start_ = false;
+  }
+  bool ShouldTextBoxTrimFragmentainerStart() const {
+    return should_text_box_trim_fragmentainer_start_;
+  }
+  bool ShouldTextBoxTrimFragmentainerEnd() const {
+    return should_text_box_trim_fragmentainer_end_;
+  }
+
   const BlockBreakToken* PreviousBreakToken() const {
     return To<BlockBreakToken>(previous_break_token_);
   }
@@ -125,8 +178,9 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   }
   LayoutUnit FragmentsTotalBlockSize() const {
 #if DCHECK_IS_ON()
-    if (has_block_fragmentation_)
+    if (space_.HasBlockFragmentation()) {
       DCHECK(block_size_is_for_all_fragments_);
+    }
     DCHECK(size_.block_size != kIndefiniteSize);
 #endif
     return size_.block_size;
@@ -145,11 +199,31 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
 
   LayoutUnit FragmentBlockSize() const {
 #if DCHECK_IS_ON()
-    DCHECK(!block_size_is_for_all_fragments_ || !has_block_fragmentation_ ||
-           IsInitialColumnBalancingPass());
+    DCHECK(!block_size_is_for_all_fragments_ ||
+           !space_.HasBlockFragmentation() ||
+           space_.IsInitialColumnBalancingPass());
     DCHECK(size_.block_size != kIndefiniteSize);
 #endif
     return size_.block_size;
+  }
+
+  LayoutUnit FragmentInlineSize() const {
+    DCHECK(size_.inline_size != kIndefiniteSize);
+    return size_.inline_size;
+  }
+
+  LogicalSize SizeForAnchorQueries() const {
+    // TODO(layout-dev): This isn't great. But sometimes anchor queries are
+    // evaluated in the middle of layout of an OOF container. This happens when
+    // the OOF container is a multicol container, and column layout gets
+    // interrupted by a column spanner. We should probably provide the multicol
+    // block size we have at the point of being interrupted by the spanner,
+    // rather than using 0.
+    LogicalSize logical_size(InlineSize(), LayoutUnit());
+    if (HasBlockSize()) {
+      logical_size.block_size = FragmentBlockSize();
+    }
+    return logical_size;
   }
 
   void SetIntrinsicBlockSize(LayoutUnit intrinsic_block_size) {
@@ -177,7 +251,10 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   BoxStrut ExcludedSidesTruncated(const BoxStrut& strut) const {
     // Note that this only truncates along the block axis for now. When it comes
     // to the inline axis, BoxStrut has inline_start/inline_end, whereas
-    // LogicalBoxSides has line_left/line_right, so it's a bit more work.
+    // LineLogicalBoxSides has line_left/line_right, so it's a bit more work.
+    //
+    // TODO(layout-dev): It's rather straight-forward to fix the above now, if
+    // we want to, since we have a "well-behaving" LogicalBoxSides struct.
     return BoxStrut(
         strut.inline_start, strut.inline_end,
         sides_to_include_.block_start ? strut.block_start : LayoutUnit(),
@@ -258,29 +335,47 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   // block instead.
   const LayoutResult& LayoutResultForPropagation(const LayoutResult&) const;
 
-  // Add a break token for a child that doesn't yet have any fragments, because
-  // its first fragment is to be produced in the next fragmentainer. This will
-  // add a break token for the child, but no fragment. Break appeal should
-  // always be provided for regular in-flow children. For other types of
-  // children it may be omitted, if the break shouldn't affect the appeal of
-  // breaking inside this container.
+  // Add a break token for a non-out-of-flow child that doesn't yet have any
+  // fragments, because its first fragment is to be produced in the next
+  // fragmentainer. This will add a break token for the child, but no
+  // fragment. Break appeal should always be provided for regular in-flow
+  // children. For other types of children it may be omitted, if the break
+  // shouldn't affect the appeal of breaking inside this container.
   void AddBreakBeforeChild(LayoutInputNode child,
                            std::optional<BreakAppeal> appeal,
                            bool is_forced_break);
+
+  // Add a break token for an out-of-flow child that doesn't yet have any
+  // fragments, because its first fragment is to be produced in a subsequent
+  // fragmentainer, e.g. due to a large block-start inset.
+  //
+  // An out-of-flow positioned node may need to skip one or more fragmentainers
+  // before creating a fragment. `block_start_offset` is used to specify how
+  // much space still needs to be skipped before a fragment can start.
+  //
+  // Any post-layout offset (`post_layout_offset`) also needs to be recorded,
+  // since the inline-offset may be based on the hypothetically static position,
+  // which cannot be recomputed when in a subsequent fragmentainer. Also,
+  // offsets caused by non-atomic inline containing blocks are also part of the
+  // post-layout offset, and this cannot be computed in subsequent fragments, so
+  // it's carried in the break tokens.
+  void AddBreakBeforeOofChild(BlockNode child,
+                              LayoutUnit block_start_offset,
+                              LogicalOffset post_layout_offset);
 
   // Add a layout result and propagate info from it. This involves appending the
   // fragment and its relative offset to the builder, but also keeping track of
   // out-of-flow positioned descendants, propagating fragmentainer breaks, and
   // more. In some cases, such as grid, the relative offset may need to be
-  // computed ahead of time. If so, a |relative_offset| will be passed
+  // computed ahead of time. If so, a |relative_insets| will be passed
   // in. Otherwise, the relative offset will be calculated as normal.
   // |inline_container| is passed when adding an OOF that is contained by a
   // non-atomic inline.
   void AddResult(
       const LayoutResult&,
       const LogicalOffset,
-      std::optional<const BoxStrut> margins,
-      std::optional<LogicalOffset> relative_offset = std::nullopt,
+      std::optional<BoxStrut> margins,
+      std::optional<PhysicalBoxStrut> relative_insets = std::nullopt,
       const OofInlineContainer<LogicalOffset>* inline_container = nullptr);
   // AddResult() with the default margin computation.
   void AddResult(const LayoutResult& child_layout_result,
@@ -294,7 +389,7 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
       const LogicalOffset&,
       const MarginStrut* margin_strut = nullptr,
       bool is_self_collapsing = false,
-      std::optional<LogicalOffset> relative_offset = std::nullopt,
+      std::optional<PhysicalBoxStrut> relative_insets = std::nullopt,
       const OofInlineContainer<LogicalOffset>* inline_container = nullptr);
 
   // Manually add a break token to the builder. Note that we're assuming that
@@ -352,37 +447,19 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   void SetIsMonolithic(bool b) { is_monolithic_ = b; }
 
   // Set how much of the block-size we've used so far for this box. This will be
-  // the sum of the block-size of all previous fragments PLUS the one we're
-  // building now.
-  void SetConsumedBlockSize(LayoutUnit size) {
-    EnsureBreakTokenData()->consumed_block_size = size;
-  }
+  // the sum of the fragmentainer space used by all previous fragments PLUS the
+  // one we're building now.
+  void SetConsumedBlockSize(LayoutUnit size) { consumed_block_size_ = size; }
 
-  // Set how much to adjust |consumed_block_size_| for legacy write-back. See
-  // BlockBreakToken::ConsumedBlockSizeForLegacy() for more details.
-  void SetConsumedBlockSizeLegacyAdjustment(LayoutUnit adjustment) {
-    EnsureBreakTokenData()->consumed_block_size_legacy_adjustment = adjustment;
-  }
+  void UpdateConsumedBlockSizeToFragmentainerEnd();
 
   void ReserveSpaceForMonolithicOverflow(LayoutUnit monolithic_overflow) {
     DCHECK(GetConstraintSpace().IsPaginated());
-    auto* data = EnsureBreakTokenData();
-    data->monolithic_overflow =
-        std::max(data->monolithic_overflow, monolithic_overflow);
-  }
-
-  // Set how much of the column block-size we've used so far. This will be used
-  // to determine the block-size of any new columns added by descendant
-  // out-of-flow positioned elements.
-  void SetBlockOffsetForAdditionalColumns(LayoutUnit size) {
-    block_offset_for_additional_columns_ = size;
-  }
-  LayoutUnit BlockOffsetForAdditionalColumns() const {
-    return block_offset_for_additional_columns_;
+    monolithic_overflow_ = std::max(monolithic_overflow_, monolithic_overflow);
   }
 
   void SetSequenceNumber(unsigned sequence_number) {
-    EnsureBreakTokenData()->sequence_number = sequence_number;
+    sequence_number_ = sequence_number;
   }
 
   // During regular layout a break token is created at the end of layout, if
@@ -419,10 +496,10 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
     return false;
   }
 
-  // Return true if we need to break inside this node, the way things are
-  // currently looking. This should only be called at the end of layout, right
-  // before creating a fragment.
-  bool ShouldBreakInside() const {
+  // Return true if we need to break inside this node, due to content needing
+  // space in a subsequent fragmentainer. This should only be called at the end
+  // of layout, after having laid out all children.
+  bool ShouldBreakInsideForContent() const {
     if (HasInsertedChildBreak())
       return true;
     // If there's an outgoing inline break-token at this point, and we're about
@@ -432,7 +509,7 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
       return true;
 
     // If overflowed by monolithic overflow, we need more pages.
-    if (break_token_data_ && break_token_data_->monolithic_overflow) {
+    if (monolithic_overflow_) {
       return true;
     }
 
@@ -442,6 +519,15 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
     // are to start in a later fragmentainer. But we still want the
     // fragmentainer to create a break token, since there's going to be more.
     return has_subsequent_children_;
+  }
+
+  // Return true if the node is going to break, and resume in a subsequent
+  // fragmentainer.
+  //
+  // Calling this before `FinishFragmentation()` has been performed on the node
+  // is undefined behavior.
+  bool ShouldBreak() const {
+    return DidBreakSelf() || ShouldBreakInsideForContent();
   }
 
   // Return true if we need to break before or inside any in-flow child that
@@ -506,6 +592,10 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
     inflow_bounds_ = inflow_bounds;
   }
 
+  const std::optional<LogicalRect>& InflowBounds() const {
+    return inflow_bounds_;
+  }
+
   void SetEarlyBreak(const EarlyBreak* breakpoint) {
     early_break_ = breakpoint;
   }
@@ -513,6 +603,40 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   const EarlyBreak& GetEarlyBreak() const {
     DCHECK(early_break_);
     return *early_break_;
+  }
+
+  // There may be cases where a column spanner was previously found but is no
+  // longer accessible. For example, in simplified OOF layout, we may want to
+  // recreate a spanner break for an existing fragment being relaid out, but
+  // the spanner node is no longer available. In such cases,
+  // `has_column_spanner_` may be true while `column_spanner_path_` is not set.
+  void SetHasColumnSpanner() {
+    has_column_spanner_ = true;
+
+    // Adding a spanner automatically counts as an in-flow child break (no
+    // content that's defined after it should appear in columns preceding it),
+    // even if the container might be in a parallel flow.
+    has_inflow_child_break_inside_ = true;
+  }
+  void SetColumnSpannerPath(const ColumnSpannerPath& spanner_path) {
+    column_spanner_path_ = &spanner_path;
+    SetHasColumnSpanner();
+  }
+  bool FoundColumnSpanner() const {
+    DCHECK(has_column_spanner_ || !column_spanner_path_);
+    return has_column_spanner_;
+  }
+  void SetIsEmptySpannerParent(bool is_empty_spanner_parent) {
+    DCHECK(FoundColumnSpanner());
+    is_empty_spanner_parent_ = is_empty_spanner_parent;
+  }
+  bool IsEmptySpannerParent() const { return is_empty_spanner_parent_; }
+
+  void SetShouldForceSameFragmentationFlow() {
+    should_force_same_fragmentation_flow_ = true;
+  }
+  bool ShouldForceSameFragmentationFlow() const {
+    return should_force_same_fragmentation_flow_;
   }
 
   // Creates the fragment. Can only be called once.
@@ -541,8 +665,11 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
     mathml_paint_info_ = mathml_paint_info;
   }
 
-  void SetSidesToInclude(LogicalBoxSides sides_to_include) {
+  void SetSidesToInclude(LineLogicalBoxSides sides_to_include) {
     sides_to_include_ = sides_to_include;
+  }
+  void SetSidesToInclude(LogicalBoxSides sides_to_include) {
+    sides_to_include_ = LineLogicalBoxSides(sides_to_include, Direction());
   }
 
   void SetCustomLayoutData(
@@ -574,13 +701,16 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
     use_last_baseline_for_inline_baseline_ = true;
   }
 
+  void SetGapGeometry(const GapGeometry* gap_geometry);
+
+  const GapGeometry* GetGapGeometry() const { return gap_geometry_; }
+
   void SetTableGridRect(const LogicalRect& table_grid_rect) {
     table_grid_rect_ = table_grid_rect;
   }
 
-  void SetTableColumnGeometries(
-      const TableFragmentData::ColumnGeometries& table_column_geometries) {
-    table_column_geometries_ = table_column_geometries;
+  void SetTableColumnGeometries(TableColumnGeometries table_column_geometries) {
+    table_column_geometries_ = std::move(table_column_geometries);
   }
 
   void SetTableCollapsedBorders(const TableBorders& table_collapsed_borders) {
@@ -588,7 +718,7 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   }
 
   void SetTableCollapsedBordersGeometry(
-      std::unique_ptr<TableFragmentData::CollapsedBordersGeometry>
+      std::unique_ptr<CollapsedTableBordersGeometry>
           table_collapsed_borders_geometry) {
     table_collapsed_borders_geometry_ =
         std::move(table_collapsed_borders_geometry);
@@ -609,37 +739,26 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
     table_section_row_offsets_ = std::move(row_offsets);
   }
 
-  void TransferGridLayoutData(
-      std::unique_ptr<GridLayoutData> grid_layout_data) {
-    grid_layout_data_ = std::move(grid_layout_data);
+  void SetGridLayoutData(const GridLayoutData* grid_layout_data) {
+    grid_layout_data_ = grid_layout_data;
   }
-  void TransferFlexLayoutData(
-      std::unique_ptr<DevtoolsFlexInfo> flex_layout_data) {
-    flex_layout_data_ = std::move(flex_layout_data);
+  void SetFlexLayoutData(const DevtoolsFlexInfo* flex_layout_data) {
+    flex_layout_data_ = flex_layout_data;
   }
   void TransferFrameSetLayoutData(std::unique_ptr<FrameSetLayoutData> data) {
     frame_set_layout_data_ = std::move(data);
   }
-  void SetReadingFlowElements(HeapVector<Member<Element>>&& elements) {
-    reading_flow_elements_ = std::move(elements);
+  void SetReadingFlowNodes(const GCedHeapVector<Member<blink::Node>>* nodes) {
+    if (nodes && !nodes->empty()) {
+      reading_flow_nodes_ = nodes;
+    }
   }
 
-  const GridLayoutData& GetGridLayoutData() const {
-    DCHECK(grid_layout_data_);
-    return *grid_layout_data_.get();
-  }
+  const GridLayoutData* GetGridLayoutData() const { return grid_layout_data_; }
 
-  bool HasBreakTokenData() const { return break_token_data_; }
+  BreakTokenAlgorithmData* GetBreakTokenData() { return break_token_data_; }
 
-  BlockBreakTokenData* EnsureBreakTokenData() {
-    if (!HasBreakTokenData())
-      break_token_data_ = MakeGarbageCollected<BlockBreakTokenData>();
-    return break_token_data_;
-  }
-
-  BlockBreakTokenData* GetBreakTokenData() { return break_token_data_; }
-
-  void SetBreakTokenData(BlockBreakTokenData* break_token_data) {
+  void SetBreakTokenData(BreakTokenAlgorithmData* break_token_data) {
     break_token_data_ = break_token_data;
   }
 
@@ -649,9 +768,17 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   void CheckNoBlockFragmentation() const;
 #endif
 
-  // Moves all the children by |offset| in the block-direction. (Ensure that
-  // any baselines, OOFs, etc, are also moved by the appropriate amount).
-  void MoveChildrenInBlockDirection(LayoutUnit offset);
+  using AdditionalOffsetAdjustment =
+      base::RepeatingCallback<void(LogicalFragmentLink&)>;
+
+  // Moves all the children by `offset` in the block or inline direction.
+  // (Ensure that any baselines, OOFs, etc, are also moved by the appropriate
+  // amount). If `additional_offset_adjustment` is provided, apply it to each
+  // child before the shared `offset`.
+  void MoveChildrenInDirection(LayoutUnit offset,
+                               bool is_block_direction,
+                               std::optional<AdditionalOffsetAdjustment>
+                                   additional_offset_adjustment = std::nullopt);
 
   void SetMathItalicCorrection(LayoutUnit italic_correction) {
     math_italic_correction_ = italic_correction;
@@ -678,6 +805,45 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   // Propagate the break-before/break-after of the child (if applicable).
   void PropagateChildBreakValues(const LayoutResult& child_layout_result);
 
+  // Set the FragmentedOofContainer that represents this node. As we lay out
+  // children, we'll look for a corresponding FragmentedOofContainer child if it
+  // exists, and keep this with us as we lay out the subtree. As long as a
+  // FragmentedOofContainer is set, this bypasses regular OOF discovery (which
+  // normally happens during in-flow child layout). This is used to handle the
+  // beginning of an OOF at the correct containing fragment. OOFs may initially
+  // be discovered in a later fragmentainer than where it is supposed to start
+  // (e.g. if setting the block-start inset to 0, and we're way past the
+  // beginning of the containing block). This is when we go back and re-layout
+  // with a FragmentedOofContainer guiding us to the right start containing
+  // fragment.
+  void SetFragmentedOofContainer(const FragmentedOofContainer* container) {
+    fragmented_oof_container_ = container;
+  }
+
+  const FragmentedOofContainer* GetFragmentedOofContainer() const {
+    return fragmented_oof_container_;
+  }
+
+  // Find a FragmentedOofContainer for a child of this node. If it doesn't
+  // exist, it means that there are no OOFs to visit in that subtree.
+  const FragmentedOofContainer* FragmentedOofContainerForChildNode(
+      BlockNode child) const;
+
+  // Add unstarted OOFs that belong in this fragment, according to
+  // FragmentedOofContainer.
+  void AddPendingUnstartedOofs();
+
+  // Put all candidates that don't participate in block fragmentation (either
+  // because they are contained by the outer fragmentation context root itself,
+  // or by something on the outside) into a list. If we need to relayout for OOF
+  // fragmentation, these will not be discovered as normally in the second pass,
+  // since OOF discovery is managed by FragmentedOofContainer then, which means
+  // that they will have to be carried over manually.
+  void CollectUnfragmentedOofs();
+
+  void SetupRelayoutDataForOofFragmentation(
+      const BoxFragmentBuilder& previous_fragment_builder);
+
   bool ShouldCalculateScrollableOverflow() const {
     // Most nodes should calculate scrollable overflow and store it on the
     // resulting fragment, except for replaced content, and the root fragment
@@ -691,7 +857,7 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   // Handle (lay out / propagate) out-of-flow positioned descendants and other
   // special descendants. This function is to be called when an algorithm is
   // done with regular in-flow descendants and has set up its final size.
-  void HandleOofsAndSpecialDescendants();
+  LayoutResult::EStatus HandleOofsAndSpecialDescendants();
 
  private:
   // Propagate fragmentation details. This includes checking whether we have
@@ -727,15 +893,31 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   bool has_forced_break_ = false;
   bool has_seen_all_children_ = false;
   bool has_subsequent_children_ = false;
+  bool has_column_spanner_ = false;
+  bool is_empty_spanner_parent_ = false;
+  bool should_force_same_fragmentation_flow_ = false;
   bool is_math_fraction_ = false;
   bool is_math_operator_ = false;
   bool is_at_block_end_ = false;
   bool is_truncated_by_fragmentation_line = false;
   bool use_last_baseline_for_inline_baseline_ = false;
-  bool has_moved_children_in_block_direction_ = false;
-  LayoutUnit block_offset_for_additional_columns_;
+  bool has_moved_children_ = false;
+  bool is_line_clamp_clipped_float_ = false;
+
+  // Whether the `text-box-trim` is effective for block-start/end edges of a
+  // node.
+  bool should_text_box_trim_node_start_ = false;
+  bool should_text_box_trim_node_end_ = false;
+
+  // Whether the `text-box-trim` is effective for block-start/end edges of a
+  // fragmentainer.
+  bool should_text_box_trim_fragmentainer_start_ = false;
+  bool should_text_box_trim_fragmentainer_end_ = false;
 
   LayoutUnit block_size_for_fragmentation_;
+  LayoutUnit consumed_block_size_;
+  LayoutUnit monolithic_overflow_;
+  unsigned sequence_number_ = 0;
 
   // The break-before value on the initial child we cannot honor. There's no
   // valid class A break point before a first child, only *between* siblings.
@@ -744,17 +926,21 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   // The break-after value of the previous in-flow sibling.
   EBreakBetween previous_break_after_ = EBreakBetween::kAuto;
 
+  HeapVector<LogicalOofPositionedNode> unfragmented_oofs_;
+
   AtomicString page_name_ = g_null_atom;
 
   std::optional<LayoutUnit> first_baseline_;
   std::optional<LayoutUnit> last_baseline_;
   LayoutUnit math_italic_correction_;
 
+  const GapGeometry* gap_geometry_ = nullptr;
+
   // Table specific types.
   std::optional<LogicalRect> table_grid_rect_;
-  TableFragmentData::ColumnGeometries table_column_geometries_;
+  TableColumnGeometries table_column_geometries_;
   const TableBorders* table_collapsed_borders_ = nullptr;
-  std::unique_ptr<TableFragmentData::CollapsedBordersGeometry>
+  std::unique_ptr<CollapsedTableBordersGeometry>
       table_collapsed_borders_geometry_;
   std::optional<wtf_size_t> table_column_count_;
 
@@ -763,17 +949,17 @@ class CORE_EXPORT BoxFragmentBuilder final : public FragmentBuilder {
   wtf_size_t table_section_start_row_index_;
   Vector<LayoutUnit> table_section_row_offsets_;
 
-  BlockBreakTokenData* break_token_data_ = nullptr;
+  const ColumnSpannerPath* column_spanner_path_ = nullptr;
 
-  // Grid specific types.
-  std::unique_ptr<GridLayoutData> grid_layout_data_;
+  BreakTokenAlgorithmData* break_token_data_ = nullptr;
+  const GridLayoutData* grid_layout_data_ = nullptr;
 
-  std::unique_ptr<DevtoolsFlexInfo> flex_layout_data_;
+  const DevtoolsFlexInfo* flex_layout_data_ = nullptr;
   std::unique_ptr<FrameSetLayoutData> frame_set_layout_data_;
 
-  HeapVector<Member<Element>> reading_flow_elements_;
+  const GCedHeapVector<Member<blink::Node>>* reading_flow_nodes_ = nullptr;
 
-  LogicalBoxSides sides_to_include_;
+  LineLogicalBoxSides sides_to_include_;
 
   scoped_refptr<SerializedScriptValue> custom_layout_data_;
 

@@ -8,6 +8,7 @@
 #include "third_party/blink/renderer/core/css/css_primitive_value.h"
 #include "third_party/blink/renderer/core/css/media_values_cached.h"
 #include "third_party/blink/renderer/core/css/media_values_dynamic.h"
+#include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
@@ -92,7 +93,8 @@ TEST_F(MediaValuesTest, ZoomedFontUnits) {
   // Set 'font:Ahem 10px' as the default font.
   Settings* settings = GetDocument().GetSettings();
   ASSERT_TRUE(settings);
-  settings->GetGenericFontFamilySettings().UpdateStandard(AtomicString("Ahem"));
+  settings->GetGenericFontFamilySettings().Update(GenericFontFamily::kStandard,
+                                                  AtomicString("Ahem"));
   settings->SetDefaultFontSize(10.0f);
 
   UpdateAllLifecyclePhasesForTest();

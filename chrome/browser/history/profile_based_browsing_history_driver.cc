@@ -7,7 +7,6 @@
 #include <utility>
 
 #include "chrome/browser/history/history_utils.h"
-#include "chrome/browser/history/web_history_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "components/browsing_data/core/history_notice_utils.h"
 #include "components/history/core/common/pref_names.h"
@@ -15,13 +14,13 @@
 #include "components/webapps/browser/banners/app_banner_settings_helper.h"
 #include "extensions/buildflags/buildflags.h"
 
-#if BUILDFLAG(ENABLE_EXTENSIONS)
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 #include "chrome/browser/extensions/activity_log/activity_log.h"
 #endif
 
 void ProfileBasedBrowsingHistoryDriver::OnRemoveVisits(
     const std::vector<history::ExpireHistoryArgs>& expire_list) {
-#if BUILDFLAG(ENABLE_EXTENSIONS)
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
   // If the profile has activity logging enabled also clean up any URLs from the
   // extension activity log. The extension activity log contains URLS which
   // websites an extension has activity on so it will indirectly contain
@@ -47,11 +46,6 @@ bool ProfileBasedBrowsingHistoryDriver::AllowHistoryDeletions() {
 bool ProfileBasedBrowsingHistoryDriver::ShouldHideWebHistoryUrl(
     const GURL& url) {
   return !CanAddURLToHistory(url);
-}
-
-history::WebHistoryService*
-ProfileBasedBrowsingHistoryDriver::GetWebHistoryService() {
-  return WebHistoryServiceFactory::GetForProfile(GetProfile());
 }
 
 void ProfileBasedBrowsingHistoryDriver::

@@ -2,21 +2,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40285824): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "chrome/browser/download/download_target_determiner.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/files/file_path.h"
+#include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/json/values_util.h"
 #include "base/location.h"
@@ -24,11 +22,11 @@
 #include "base/memory/raw_ref.h"
 #include "base/observer_list.h"
 #include "base/path_service.h"
-#include "base/run_loop.h"
 #include "base/strings/string_util.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/test_future.h"
+#include "build/android_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/browser/download/chrome_download_manager_delegate.h"
 #include "chrome/browser/download/download_confirmation_result.h"
@@ -37,6 +35,8 @@
 #include "chrome/browser/download/download_prompt_status.h"
 #include "chrome/browser/download/download_stats.h"
 #include "chrome/browser/history/history_service_factory.h"
+#include "chrome/browser/supervised_user/child_accounts/child_account_service_factory.h"
+#include "chrome/browser/supervised_user/supervised_user_test_util.h"
 #include "chrome/common/buildflags.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/pref_names.h"
@@ -49,21 +49,26 @@
 #include "components/history/core/browser/history_types.h"
 #include "components/policy/core/common/policy_pref_names.h"
 #include "components/prefs/pref_service.h"
-#include "components/safe_browsing/content/common/file_type_policies.h"
-#include "components/safe_browsing/content/common/file_type_policies_test_util.h"
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies.h"
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies_test_util.h"
+#include "components/safe_browsing/core/common/features.h"
+#include "components/safe_browsing/core/common/safe_browsing_prefs.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
 #include "components/user_manager/scoped_user_manager.h"
 #include "content/public/browser/download_item_utils.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_delegate.h"
+#include "content/public/common/buildflags.h"
 #include "content/public/test/test_renderer_host.h"
 #include "content/public/test/web_contents_tester.h"
 #include "extensions/buildflags/buildflags.h"
+#include "google_apis/gaia/gaia_id.h"
+#include "net/base/filename_util.h"
 #include "net/base/mime_util.h"
-#include "ppapi/buildflags/buildflags.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/base/page_transition_types.h"
 #include "ui/shell_dialogs/selected_file_info.h"
 #include "url/origin.h"
 
@@ -73,17 +78,18 @@
 #include "content/public/common/webplugininfo.h"
 #endif
 
-#if BUILDFLAG(ENABLE_EXTENSIONS)
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 #include "extensions/common/extension.h"
 #endif
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/ash/login/users/fake_chrome_user_manager.h"
 #include "chrome/browser/ash/policy/dlp/dlp_files_controller_ash.h"
 #include "chrome/browser/chromeos/policy/dlp/dlp_file_destination.h"
 #include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager.h"
 #include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager_factory.h"
 #include "chrome/browser/chromeos/policy/dlp/test/mock_dlp_rules_manager.h"
+#include "components/user_manager/test_helper.h"
 #endif
 
 using download::DownloadItem;
@@ -110,15 +116,15 @@ const char kTransientPathValidationHistogram[] =
     "Download.PathValidationResult.Transient";
 
 template <typename T>
-base::HistogramBase::Sample ToHistogramSample(T t) {
-  return static_cast<base::HistogramBase::Sample>(t);
+base::HistogramBase::Sample32 ToHistogramSample(T t) {
+  return static_cast<base::HistogramBase::Sample32>(t);
 }
 
 // No-op delegate.
 class NullWebContentsDelegate : public content::WebContentsDelegate {
  public:
-  NullWebContentsDelegate() {}
-  ~NullWebContentsDelegate() override {}
+  NullWebContentsDelegate() = default;
+  ~NullWebContentsDelegate() override = default;
 };
 
 // Google Mock action that posts a task to the current message loop that invokes
@@ -240,6 +246,7 @@ class MockDownloadTargetDeterminerDelegate
                     ConfirmationCallback&));
 #if BUILDFLAG(IS_ANDROID)
   void RequestIncognitoWarningConfirmation(
+      content::WebContents* web_contents,
       IncognitoWarningConfirmationCallback cb) override {
     RequestIncognitoWarningConfirmation_(std::move(cb));
   }
@@ -260,7 +267,9 @@ class MockDownloadTargetDeterminerDelegate
       const base::FilePath& virtual_path,
       bool create_directory,
       DownloadPathReservationTracker::FilenameConflictAction action,
+      const base::FilePath& containment_directory,
       ReservedPathCallback cb) override {
+    last_containment_directory_ = containment_directory;
     ReserveVirtualPath_(download, virtual_path, create_directory, action, cb);
   }
   MOCK_METHOD5(ReserveVirtualPath_,
@@ -276,6 +285,10 @@ class MockDownloadTargetDeterminerDelegate
   MOCK_METHOD2(GetFileMimeType_,
                void(const base::FilePath&, GetFileMimeTypeCallback&));
 
+  const base::FilePath& last_containment_directory() const {
+    return last_containment_directory_;
+  }
+
   void SetupDefaults() {
     ON_CALL(*this, GetInsecureDownloadStatus_(_, _, _))
         .WillByDefault(WithArg<2>(ScheduleCallback(
@@ -287,20 +300,20 @@ class MockDownloadTargetDeterminerDelegate
         .WillByDefault(WithArg<2>(ScheduleCallback2(
             base::FilePath(), DownloadPathReservationTracker::UNIQUIFY)));
     ON_CALL(*this, ReserveVirtualPath_(_, _, _, _, _))
-        .WillByDefault(Invoke(
+        .WillByDefault(
             [](DownloadItem* download, const base::FilePath& virtual_path,
                bool create_directory,
                DownloadPathReservationTracker::FilenameConflictAction action,
-               ReservedPathCallback& callback) {
+               DownloadTargetDeterminerDelegate::ReservedPathCallback&
+                   callback) {
               std::move(callback).Run(download::PathValidationResult::SUCCESS,
                                       virtual_path);
-            }));
+            });
     ON_CALL(*this, RequestConfirmation_(_, _, _, _))
-        .WillByDefault(
-            Invoke(&MockDownloadTargetDeterminerDelegate::NullPromptUser));
+        .WillByDefault(&MockDownloadTargetDeterminerDelegate::NullPromptUser);
     ON_CALL(*this, DetermineLocalPath_(_, _, _))
-        .WillByDefault(Invoke(
-            &MockDownloadTargetDeterminerDelegate::NullDetermineLocalPath));
+        .WillByDefault(
+            &MockDownloadTargetDeterminerDelegate::NullDetermineLocalPath);
     ON_CALL(*this, GetFileMimeType_(_, _))
         .WillByDefault(WithArg<1>(ScheduleCallback("")));
   }
@@ -312,6 +325,7 @@ class MockDownloadTargetDeterminerDelegate
   static void NullDetermineLocalPath(DownloadItem* download,
                                      const base::FilePath& virtual_path,
                                      download::LocalPathCallback& callback);
+  base::FilePath last_containment_directory_;
 };
 
 class DownloadTargetDeterminerTest : public ChromeRenderViewHostTestHarness {
@@ -362,8 +376,8 @@ class DownloadTargetDeterminerTest : public ChromeRenderViewHostTestHarness {
   // Run through |test_case_count| tests in |test_cases|. A new MockDownloadItem
   // will be created for each test case and destroyed when the test case is
   // complete.
-  void RunTestCasesWithActiveItem(const DownloadTestCase test_cases[],
-                                  size_t test_case_count);
+  void RunTestCasesWithActiveItem(
+      base::span<const DownloadTestCase> test_cases);
 
   // Verifies that |target_path|, |disposition|, |expected_danger_type| and
   // |intermediate_path| matches the expectations of |test_case|. Posts
@@ -464,6 +478,8 @@ DownloadTargetDeterminerTest::CreateActiveDownloadItem(
       .WillByDefault(Return(test_case.mime_type));
   ON_CALL(*item, GetReferrerUrl())
       .WillByDefault(ReturnRefOfCopy(download_url));
+  ON_CALL(*item, GetRequestInitiator())
+      .WillByDefault(ReturnRefOfCopy(std::optional<url::Origin>()));
   ON_CALL(*item, GetState())
       .WillByDefault(Return(DownloadItem::IN_PROGRESS));
   ON_CALL(*item, GetTargetDisposition())
@@ -474,6 +490,7 @@ DownloadTargetDeterminerTest::CreateActiveDownloadItem(
       .WillByDefault(Return(ui::PAGE_TRANSITION_LINK));
   ON_CALL(*item, GetURL())
       .WillByDefault(ReturnRefOfCopy(download_url));
+  ON_CALL(*item, GetOriginalUrl()).WillByDefault(ReturnRefOfCopy(download_url));
   ON_CALL(*item, GetUrlChain())
       .WillByDefault(ReturnRefOfCopy(url_chain));
   ON_CALL(*item, HasUserGesture())
@@ -547,9 +564,8 @@ DownloadTargetDeterminerTest::RunDownloadTargetDeterminer(
 }
 
 void DownloadTargetDeterminerTest::RunTestCasesWithActiveItem(
-    const DownloadTestCase test_cases[],
-    size_t test_case_count) {
-  for (size_t i = 0; i < test_case_count; ++i) {
+    base::span<const DownloadTestCase> test_cases) {
+  for (size_t i = 0; i < test_cases.size(); ++i) {
     std::unique_ptr<download::MockDownloadItem> item =
         CreateActiveDownloadItem(i, test_cases[i]);
     SCOPED_TRACE(testing::Message() << "Running test case " << i);
@@ -647,7 +663,13 @@ void MockDownloadTargetDeterminerDelegate::NullDetermineLocalPath(
     DownloadItem* download,
     const base::FilePath& virtual_path,
     download::LocalPathCallback& callback) {
-  std::move(callback).Run(virtual_path, virtual_path.BaseName());
+  base::FilePath file_name = virtual_path.BaseName();
+#if BUILDFLAG(IS_ANDROID)
+  if (virtual_path.IsContentUri()) {
+    file_name.clear();
+  }
+#endif
+  std::move(callback).Run(virtual_path, file_name);
 }
 
 // NotifyExtensions implementation that overrides the path so that the target
@@ -713,7 +735,181 @@ TEST_F(DownloadTargetDeterminerTest, Basic) {
       DownloadFileType::ALLOW_ON_USER_GESTURE,
       safe_browsing::FileTypePolicies::GetInstance()->GetFileDangerLevel(
           base::FilePath(FILE_PATH_LITERAL("foo.kindabad")), GURL{}, nullptr));
-  RunTestCasesWithActiveItem(kBasicTestCases, std::size(kBasicTestCases));
+  RunTestCasesWithActiveItem(kBasicTestCases);
+}
+
+TEST_F(DownloadTargetDeterminerTest, NoSafeBrowsingSuppressWarnings) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      safe_browsing::kSafeBrowsingNoProtectionSuppressWarnings);
+
+  safe_browsing::SetSafeBrowsingState(
+      profile()->GetPrefs(),
+      safe_browsing::SafeBrowsingState::NO_SAFE_BROWSING);
+
+  const DownloadTestCase kNoSBTestCases[] = {
+      {// When Safe Browsing is turned off and
+       // kSafeBrowsingNoProtectionSuppressWarnings is enabled, heuristic
+       // dangerous file warning is suppressed for ALLOW_ON_USER_GESTURE.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.kindabad", "",
+       FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.kindabad"),
+       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_CRDOWNLOAD},
+
+      {// Dangerous file types (e.g. .bad) also have their warning suppressed.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.bad", "",
+       FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.bad"), DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_CRDOWNLOAD},
+  };
+
+  RunTestCasesWithActiveItem(kNoSBTestCases);
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       NoSafeBrowsingDisabledFeature_DoesNotSuppress) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      safe_browsing::kSafeBrowsingNoProtectionSuppressWarnings);
+
+  safe_browsing::SetSafeBrowsingState(
+      profile()->GetPrefs(),
+      safe_browsing::SafeBrowsingState::NO_SAFE_BROWSING);
+
+  const DownloadTestCase kNoSBDisabledTestCases[] = {
+      {// When the feature is disabled, dangerous file warnings are NOT
+       // suppressed in No Protection mode.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+       DownloadFileType::ALLOW_ON_USER_GESTURE,
+       "http://example.com/foo.kindabad", "", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.kindabad"),
+       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_UNCONFIRMED},
+  };
+
+  RunTestCasesWithActiveItem(kNoSBDisabledTestCases);
+}
+
+TEST_F(DownloadTargetDeterminerTest, StandardSafeBrowsing_DoesNotSuppress) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      safe_browsing::kSafeBrowsingNoProtectionSuppressWarnings);
+
+  safe_browsing::SetSafeBrowsingState(
+      profile()->GetPrefs(),
+      safe_browsing::SafeBrowsingState::STANDARD_PROTECTION);
+
+  const DownloadTestCase kStandardSBTestCases[] = {
+      {// For protected profiles, dangerous file warnings are NOT suppressed.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+       DownloadFileType::ALLOW_ON_USER_GESTURE,
+       "http://example.com/foo.kindabad", "", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.kindabad"),
+       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_UNCONFIRMED},
+  };
+
+  RunTestCasesWithActiveItem(kStandardSBTestCases);
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       NoSafeBrowsingSuppressWarnings_EnterprisePolicy) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      safe_browsing::kSafeBrowsingNoProtectionSuppressWarnings);
+
+  safe_browsing::SetSafeBrowsingState(
+      profile()->GetPrefs(),
+      safe_browsing::SafeBrowsingState::NO_SAFE_BROWSING);
+
+  // Set enterprise download restriction to block dangerous files.
+  profile()->GetPrefs()->SetInteger(
+      policy::policy_prefs::kDownloadRestrictions,
+      static_cast<int>(policy::DownloadRestriction::DANGEROUS_FILES));
+
+  const DownloadTestCase kNoSBPolicyTestCases[] = {
+      {// Even when Safe Browsing is turned off, enterprise download
+       // restrictions prevent suppression of dangerous file warnings.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+       DownloadFileType::ALLOW_ON_USER_GESTURE,
+       "http://example.com/foo.kindabad", "", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.kindabad"),
+       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_UNCONFIRMED},
+  };
+
+  RunTestCasesWithActiveItem(kNoSBPolicyTestCases);
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       NoSafeBrowsingSuppressWarnings_ExtensionControlled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      safe_browsing::kSafeBrowsingNoProtectionSuppressWarnings);
+
+  safe_browsing::SetSafeBrowsingState(
+      profile()->GetPrefs(),
+      safe_browsing::SafeBrowsingState::NO_SAFE_BROWSING);
+
+  // Mark Safe Browsing pref as extension-controlled.
+  profile()->GetTestingPrefService()->SetExtensionPref(
+      prefs::kSafeBrowsingEnabled, base::Value(false));
+
+  const DownloadTestCase kNoSBExtensionTestCases[] = {
+      {// Extension-controlled Safe Browsing setting prevents suppression.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+       DownloadFileType::ALLOW_ON_USER_GESTURE,
+       "http://example.com/foo.kindabad", "", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.kindabad"),
+       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_UNCONFIRMED},
+  };
+
+  RunTestCasesWithActiveItem(kNoSBExtensionTestCases);
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       NoSafeBrowsingSuppressWarnings_PolicyManagedSafeBrowsing) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      safe_browsing::kSafeBrowsingNoProtectionSuppressWarnings);
+
+  safe_browsing::SetSafeBrowsingState(
+      profile()->GetPrefs(),
+      safe_browsing::SafeBrowsingState::NO_SAFE_BROWSING);
+
+  // Mark Safe Browsing pref as enterprise-policy managed.
+  profile()->GetTestingPrefService()->SetManagedPref(
+      prefs::kSafeBrowsingEnabled, base::Value(false));
+
+  const DownloadTestCase kNoSBManagedTestCases[] = {
+      {// Policy-managed Safe Browsing setting prevents suppression.
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+       DownloadFileType::ALLOW_ON_USER_GESTURE,
+       "http://example.com/foo.kindabad", "", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.kindabad"),
+       DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_UNCONFIRMED},
+  };
+
+  RunTestCasesWithActiveItem(kNoSBManagedTestCases);
 }
 
 TEST_F(DownloadTargetDeterminerTest, CancelSaveAs) {
@@ -729,8 +925,7 @@ TEST_F(DownloadTargetDeterminerTest, CancelSaveAs) {
   ON_CALL(*delegate(), RequestConfirmation_(_, _, _, _))
       .WillByDefault(WithArg<3>(ScheduleCallback2(
           DownloadConfirmationResult::CANCELED, ui::SelectedFileInfo())));
-  RunTestCasesWithActiveItem(kCancelSaveAsTestCases,
-                             std::size(kCancelSaveAsTestCases));
+  RunTestCasesWithActiveItem(kCancelSaveAsTestCases);
 }
 
 // The SafeBrowsing check is performed early. Make sure that a download item
@@ -799,8 +994,7 @@ TEST_F(DownloadTargetDeterminerTest, DangerousUrl) {
   ON_CALL(*delegate(), CheckDownloadUrl_(_, _, _))
       .WillByDefault(WithArg<2>(
           ScheduleCallback(download::DOWNLOAD_DANGER_TYPE_DANGEROUS_URL)));
-  RunTestCasesWithActiveItem(kSafeBrowsingTestCases,
-                             std::size(kSafeBrowsingTestCases));
+  RunTestCasesWithActiveItem(kSafeBrowsingTestCases);
 }
 
 // The SafeBrowsing check is performed early. Make sure that a download item
@@ -856,8 +1050,7 @@ TEST_F(DownloadTargetDeterminerTest, MaybeDangerousContent) {
   ON_CALL(*delegate(), CheckDownloadUrl_(_, _, _))
       .WillByDefault(WithArg<2>(ScheduleCallback(
           download::DOWNLOAD_DANGER_TYPE_MAYBE_DANGEROUS_CONTENT)));
-  RunTestCasesWithActiveItem(kSafeBrowsingTestCases,
-                             std::size(kSafeBrowsingTestCases));
+  RunTestCasesWithActiveItem(kSafeBrowsingTestCases);
 }
 
 TEST_F(DownloadTargetDeterminerTest,
@@ -920,13 +1113,18 @@ TEST_F(DownloadTargetDeterminerTest,
     ON_CALL(*delegate(), CheckDownloadUrl_(_, _, _))
         .WillByDefault(WithArg<2>(ScheduleCallback(
             download::DOWNLOAD_DANGER_TYPE_MAYBE_DANGEROUS_CONTENT)));
-    RunTestCasesWithActiveItem(kSafeBrowsingTestCases,
-                               std::size(kSafeBrowsingTestCases));
+    RunTestCasesWithActiveItem(kSafeBrowsingTestCases);
   }
 }
 
 // Test whether the last saved directory is used for 'Save As' downloads.
-TEST_F(DownloadTargetDeterminerTest, LastSavePath) {
+#if BUILDFLAG(IS_DESKTOP_ANDROID)
+// https://crbug.com/531834681
+#define MAYBE_LastSavePath DISABLED_LastSavePath
+#else
+#define MAYBE_LastSavePath LastSavePath
+#endif
+TEST_F(DownloadTargetDeterminerTest, MAYBE_LastSavePath) {
   const DownloadTestCase kLastSavePathTestCasesPre[] = {
       {// 0: If the last save path is empty, then the default download directory
        //    should be used.
@@ -983,8 +1181,7 @@ TEST_F(DownloadTargetDeterminerTest, LastSavePath) {
     EXPECT_CALL(*delegate(),
                 RequestConfirmation_(_, prompt_path,
                                      DownloadConfirmationReason::SAVE_AS, _));
-    RunTestCasesWithActiveItem(kLastSavePathTestCasesPre,
-                               std::size(kLastSavePathTestCasesPre));
+    RunTestCasesWithActiveItem(kLastSavePathTestCasesPre);
   }
 
   // Try with a non-empty last save path.
@@ -997,8 +1194,7 @@ TEST_F(DownloadTargetDeterminerTest, LastSavePath) {
     EXPECT_CALL(*delegate(),
                 RequestConfirmation_(_, prompt_path,
                                      DownloadConfirmationReason::SAVE_AS, _));
-    RunTestCasesWithActiveItem(kLastSavePathTestCasesPost,
-                               std::size(kLastSavePathTestCasesPost));
+    RunTestCasesWithActiveItem(kLastSavePathTestCasesPost);
   }
 
   // And again, but this time use a virtual directory.
@@ -1015,8 +1211,116 @@ TEST_F(DownloadTargetDeterminerTest, LastSavePath) {
         .WillOnce(WithArg<2>(ScheduleCallback2(
             GetPathInDownloadDir(FILE_PATH_LITERAL("bar.txt")),
             base::FilePath())));
-    RunTestCasesWithActiveItem(kLastSavePathTestCasesVirtual,
-                               std::size(kLastSavePathTestCasesVirtual));
+    RunTestCasesWithActiveItem(kLastSavePathTestCasesVirtual);
+  }
+
+  // Test Case 1: Explicit Save As download.
+  {
+    SCOPED_TRACE(testing::Message()
+                 << "Running with local last_selected_directory outside "
+                    "default (SAVE_AS)");
+    base::FilePath outside_dir = profile()->GetPath().AppendASCII("OutsideDir");
+    ASSERT_TRUE(base::CreateDirectory(test_download_dir()));
+    ASSERT_TRUE(base::CreateDirectory(outside_dir));
+    download_prefs()->SetSaveFilePath(outside_dir);
+
+    base::FilePath virtual_path = outside_dir.AppendASCII("foo.txt");
+    std::unique_ptr<download::MockDownloadItem> item = CreateActiveDownloadItem(
+        0, {SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+            DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.txt",
+            "text/plain", FILE_PATH_LITERAL(""), FILE_PATH_LITERAL(""),
+            DownloadItem::TARGET_DISPOSITION_PROMPT, EXPECT_CRDOWNLOAD});
+
+    EXPECT_CALL(*delegate(), ReserveVirtualPath_(_, virtual_path, _, _, _))
+        .WillOnce(
+            [this](
+                DownloadItem* download, const base::FilePath& virtual_path,
+                bool create_directory,
+                DownloadPathReservationTracker::FilenameConflictAction action,
+                DownloadTargetDeterminerDelegate::ReservedPathCallback&
+                    callback) {
+              base::FilePath document_dir;
+              DownloadPathReservationTracker::GetReservedPath(
+                  download, virtual_path, download_prefs()->DownloadPath(),
+                  document_dir, create_directory, action, std::move(callback),
+                  delegate()->last_containment_directory());
+            });
+
+    EXPECT_CALL(*delegate(),
+                RequestConfirmation_(_, virtual_path,
+                                     DownloadConfirmationReason::SAVE_AS, _))
+        .WillOnce(
+            WithArg<3>(ScheduleCallback2(DownloadConfirmationResult::CONFIRMED,
+                                         ui::SelectedFileInfo(virtual_path))));
+
+    TargetInfoAndDangerLevel target_info =
+        RunDownloadTargetDeterminer(base::FilePath(), item.get());
+
+    EXPECT_EQ(virtual_path.value(),
+              target_info.target_info.target_path.value());
+    EXPECT_EQ(DownloadItem::TARGET_DISPOSITION_PROMPT,
+              target_info.target_info.target_disposition);
+
+    // Clean up reservation to avoid NOTREACHED crash on destruction.
+    EXPECT_CALL(*item, GetState())
+        .WillRepeatedly(Return(download::DownloadItem::COMPLETE));
+    item->NotifyObserversDownloadUpdated();
+  }
+
+  // Test Case 2: Regular download with "Ask where to save" enabled.
+  {
+    SCOPED_TRACE(testing::Message()
+                 << "Running with PromptForDownload enabled and local "
+                    "last_selected_directory outside default");
+    SetPromptForDownload(true);
+    base::FilePath outside_dir =
+        profile()->GetPath().AppendASCII("OutsideDir2");
+    ASSERT_TRUE(base::CreateDirectory(outside_dir));
+    download_prefs()->SetSaveFilePath(outside_dir);
+
+    base::FilePath virtual_path = outside_dir.AppendASCII("foo.txt");
+    std::unique_ptr<download::MockDownloadItem> item = CreateActiveDownloadItem(
+        0, {AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+            DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.txt",
+            "text/plain", FILE_PATH_LITERAL(""), FILE_PATH_LITERAL(""),
+            DownloadItem::TARGET_DISPOSITION_PROMPT, EXPECT_CRDOWNLOAD});
+
+    EXPECT_CALL(*delegate(), ReserveVirtualPath_(_, virtual_path, _, _, _))
+        .WillOnce(
+            [this](
+                DownloadItem* download, const base::FilePath& virtual_path,
+                bool create_directory,
+                DownloadPathReservationTracker::FilenameConflictAction action,
+                DownloadTargetDeterminerDelegate::ReservedPathCallback&
+                    callback) {
+              base::FilePath document_dir;
+              DownloadPathReservationTracker::GetReservedPath(
+                  download, virtual_path, download_prefs()->DownloadPath(),
+                  document_dir, create_directory, action, std::move(callback),
+                  delegate()->last_containment_directory());
+            });
+
+    EXPECT_CALL(*delegate(),
+                RequestConfirmation_(_, virtual_path,
+                                     DownloadConfirmationReason::PREFERENCE, _))
+        .WillOnce(
+            WithArg<3>(ScheduleCallback2(DownloadConfirmationResult::CONFIRMED,
+                                         ui::SelectedFileInfo(virtual_path))));
+
+    TargetInfoAndDangerLevel target_info =
+        RunDownloadTargetDeterminer(base::FilePath(), item.get());
+
+    EXPECT_EQ(virtual_path.value(),
+              target_info.target_info.target_path.value());
+    EXPECT_EQ(DownloadItem::TARGET_DISPOSITION_PROMPT,
+              target_info.target_info.target_disposition);
+
+    // Clean up reservation to avoid NOTREACHED crash on destruction.
+    EXPECT_CALL(*item, GetState())
+        .WillRepeatedly(Return(download::DownloadItem::COMPLETE));
+    item->NotifyObserversDownloadUpdated();
+
+    SetPromptForDownload(false);
   }
 }
 
@@ -1044,7 +1348,8 @@ TEST_F(DownloadTargetDeterminerTest, DefaultVirtual) {
         .WillOnce(WithArg<2>(ScheduleCallback2(
             GetPathInDownloadDir(FILE_PATH_LITERAL("foo-local.txt")),
             base::FilePath())));
-    RunTestCasesWithActiveItem(&kAutomaticDownloadToVirtualDir, 1);
+    RunTestCasesWithActiveItem(
+        base::span_from_ref(kAutomaticDownloadToVirtualDir));
   }
 
   {
@@ -1072,7 +1377,7 @@ TEST_F(DownloadTargetDeterminerTest, DefaultVirtual) {
             DownloadConfirmationResult::CONFIRMED,
             ui::SelectedFileInfo(
                 test_virtual_dir().AppendASCII("prompted.txt")))));
-    RunTestCasesWithActiveItem(&kSaveAsToVirtualDir, 1);
+    RunTestCasesWithActiveItem(base::span_from_ref(kSaveAsToVirtualDir));
   }
 
   // "Save as" is not supported on Android.
@@ -1097,7 +1402,7 @@ TEST_F(DownloadTargetDeterminerTest, DefaultVirtual) {
             DownloadConfirmationResult::CONFIRMED,
             ui::SelectedFileInfo(
                 GetPathInDownloadDir(FILE_PATH_LITERAL("foo-x.txt"))))));
-    RunTestCasesWithActiveItem(&kSaveAsToLocalDir, 1);
+    RunTestCasesWithActiveItem(base::span_from_ref(kSaveAsToLocalDir));
   }
 
   {
@@ -1114,23 +1419,22 @@ TEST_F(DownloadTargetDeterminerTest, DefaultVirtual) {
         DownloadItem::TARGET_DISPOSITION_OVERWRITE,
 
         EXPECT_LOCAL_PATH};
-    RunTestCasesWithActiveItem(&kForcedSafe, 1);
+    RunTestCasesWithActiveItem(base::span_from_ref(kForcedSafe));
   }
 }
 
 #if BUILDFLAG(ENABLE_PLUGINS)
-TEST_F(DownloadTargetDeterminerTest,
-       DetermineIfHandledSafelyHelperSynchronous) {
+TEST_F(DownloadTargetDeterminerTest, DetermineIfHandledSafelyHelper) {
   const char16_t kPluginName[] = u"PDF";
   const char kPdfMimeType[] = "application/pdf";
   const char kPdfFileType[] = "pdf";
   content::WebPluginInfo plugin_info;
-  plugin_info.type = content::WebPluginInfo::PLUGIN_TYPE_PEPPER_OUT_OF_PROCESS;
+  plugin_info.type =
+      content::WebPluginInfo::PLUGIN_TYPE_BROWSER_INTERNAL_PLUGIN;
   plugin_info.name = kPluginName;
   plugin_info.mime_types.emplace_back(kPdfMimeType, kPdfFileType,
                                       std::string());
-  content::PluginService::GetInstance()->RegisterInternalPlugin(plugin_info,
-                                                                false);
+  content::PluginService::GetInstance()->RegisterInternalPlugin(plugin_info);
 
   const DownloadTestCase download_test_case = {
       AUTOMATIC,
@@ -1145,9 +1449,8 @@ TEST_F(DownloadTargetDeterminerTest,
   std::unique_ptr<download::MockDownloadItem> item =
       CreateActiveDownloadItem(1, download_test_case);
 
-  EXPECT_TRUE(
-      DownloadTargetDeterminer::DetermineIfHandledSafelyHelperSynchronous(
-          item.get(), base::FilePath(), kPdfMimeType));
+  EXPECT_TRUE(DownloadTargetDeterminer::DetermineIfHandledSafelyHelper(
+      item.get(), base::FilePath(), kPdfMimeType));
 }
 #endif
 
@@ -1272,8 +1575,7 @@ TEST_F(DownloadTargetDeterminerTest, LocalPathFailed) {
           _, GetPathInDownloadDir(FILE_PATH_LITERAL("virtual/foo.txt")), _))
       .WillOnce(
           WithArg<2>(ScheduleCallback2(base::FilePath(), base::FilePath())));
-  RunTestCasesWithActiveItem(kLocalPathFailedCases,
-                             std::size(kLocalPathFailedCases));
+  RunTestCasesWithActiveItem(kLocalPathFailedCases);
 }
 
 // Downloads that have a danger level of ALLOW_ON_USER_GESTURE should be marked
@@ -1343,8 +1645,7 @@ TEST_F(DownloadTargetDeterminerTest, VisitedReferrer) {
   ASSERT_TRUE(history_service);
   history_service->AddPage(url, time_of_visit, history::SOURCE_BROWSED);
 
-  RunTestCasesWithActiveItem(kVisitedReferrerCases,
-                             std::size(kVisitedReferrerCases));
+  RunTestCasesWithActiveItem(kVisitedReferrerCases);
 }
 
 TEST_F(DownloadTargetDeterminerTest, TransitionType) {
@@ -1494,7 +1795,7 @@ TEST_F(DownloadTargetDeterminerTest, PromptAlways_SafeAutomatic) {
               RequestConfirmation_(
                   _, GetPathInDownloadDir(FILE_PATH_LITERAL("automatic.txt")),
                   DownloadConfirmationReason::PREFERENCE, _));
-  RunTestCasesWithActiveItem(&kSafeAutomatic, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kSafeAutomatic));
 }
 
 TEST_F(DownloadTargetDeterminerTest, PromptAlways_SafeSaveAs) {
@@ -1517,7 +1818,7 @@ TEST_F(DownloadTargetDeterminerTest, PromptAlways_SafeSaveAs) {
               RequestConfirmation_(
                   _, GetPathInDownloadDir(FILE_PATH_LITERAL("save-as.txt")),
                   DownloadConfirmationReason::SAVE_AS, _));
-  RunTestCasesWithActiveItem(&kSafeSaveAs, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kSafeSaveAs));
 }
 
 TEST_F(DownloadTargetDeterminerTest, PromptAlways_SafeForced) {
@@ -1536,7 +1837,7 @@ TEST_F(DownloadTargetDeterminerTest, PromptAlways_SafeForced) {
       EXPECT_LOCAL_PATH};
 
   SetPromptForDownload(true);
-  RunTestCasesWithActiveItem(&kSafeForced, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kSafeForced));
 }
 
 TEST_F(DownloadTargetDeterminerTest, PromptAlways_AutoOpen) {
@@ -1557,7 +1858,7 @@ TEST_F(DownloadTargetDeterminerTest, PromptAlways_AutoOpen) {
   SetPromptForDownload(true);
   EnableAutoOpenByUserBasedOnExtension(
       base::FilePath(FILE_PATH_LITERAL("dummy.dummy")));
-  RunTestCasesWithActiveItem(&kAutoOpen, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kAutoOpen));
 }
 
 // If an embedder responds to a RequestConfirmation with a new path and a
@@ -1583,7 +1884,7 @@ TEST_F(DownloadTargetDeterminerTest, ContinueWithoutConfirmation_SaveAs) {
           DownloadConfirmationResult::CONTINUE_WITHOUT_CONFIRMATION,
           ui::SelectedFileInfo(
               GetPathInDownloadDir(FILE_PATH_LITERAL("foo.kindabad"))))));
-  RunTestCasesWithActiveItem(&kTestCase, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kTestCase));
 }
 
 // Same as ContinueWithoutConfirmation_SaveAs, but the embedder response
@@ -1610,13 +1911,13 @@ TEST_F(DownloadTargetDeterminerTest, ContinueWithConfirmation_SaveAs) {
           DownloadConfirmationResult::CONFIRMED,
           ui::SelectedFileInfo(
               GetPathInDownloadDir(FILE_PATH_LITERAL("foo.kindabad"))))));
-  RunTestCasesWithActiveItem(&kTestCase, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kTestCase));
 }
 
-#if BUILDFLAG(ENABLE_EXTENSIONS)
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 // These test cases are run with "Prompt for download" user preference set to
 // true. For non-trusted extensions, download should cause prompting.
-// Android doesn't support extensions.
+// Desktop platforms, including desktop Android, support extensions.
 TEST_F(DownloadTargetDeterminerTest, PromptAlways_NonTrustedExtension) {
   const DownloadTestCase kPromptingTestCases[] = {
       {// 0: Automatic Browser Extension download. - Shouldn't prompt for
@@ -1629,22 +1930,10 @@ TEST_F(DownloadTargetDeterminerTest, PromptAlways_NonTrustedExtension) {
        FILE_PATH_LITERAL("foo.crx"), DownloadItem::TARGET_DISPOSITION_PROMPT,
 
        EXPECT_CRDOWNLOAD},
-
-      {// 1: Automatic User Script - Shouldn't prompt for user script downloads
-       //    even if "Prompt for download" preference is set.
-       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
-       DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.user.js", "",
-       FILE_PATH_LITERAL(""),
-
-       FILE_PATH_LITERAL("foo.user.js"),
-       DownloadItem::TARGET_DISPOSITION_PROMPT,
-
-       EXPECT_CRDOWNLOAD},
   };
 
   SetPromptForDownload(true);
-  RunTestCasesWithActiveItem(kPromptingTestCases,
-                             std::size(kPromptingTestCases));
+  RunTestCasesWithActiveItem(kPromptingTestCases);
 }
 
 // Trusted extension download should not cause prompting.
@@ -1660,9 +1949,28 @@ TEST_F(DownloadTargetDeterminerTest, PromptAlways_TrustedExtension) {
        FILE_PATH_LITERAL("foo.crx"), DownloadItem::TARGET_DISPOSITION_OVERWRITE,
 
        EXPECT_CRDOWNLOAD},
+  };
 
-      {// 1: Automatic User Script - Shouldn't prompt for user script downloads
-       //    even if "Prompt for download" preference is set.
+  auto allow_offstore_install =
+      download_crx_util::OverrideOffstoreInstallAllowedForTesting(true);
+  SetPromptForDownload(true);
+  RunTestCasesWithActiveItem(kPromptingTestCases);
+}
+
+TEST_F(DownloadTargetDeterminerTest, DownloadRestrictions_TrustedExtension) {
+  // The following test cases should not be blocked by the DownloadRestrictions
+  // policy, even if it is set to 1 or 2.
+  const DownloadTestCase kPromptingTestCases[] = {
+      {// 0: Automatic Browser Extension download
+       AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.kindabad",
+       extensions::Extension::kMimeType, FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.crx"), DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+
+       EXPECT_CRDOWNLOAD},
+
+      {// 1: Automatic User Script
        AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
        DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.user.js", "",
        FILE_PATH_LITERAL(""),
@@ -1675,11 +1983,17 @@ TEST_F(DownloadTargetDeterminerTest, PromptAlways_TrustedExtension) {
 
   auto allow_offstore_install =
       download_crx_util::OverrideOffstoreInstallAllowedForTesting(true);
-  SetPromptForDownload(true);
-  RunTestCasesWithActiveItem(kPromptingTestCases,
-                             std::size(kPromptingTestCases));
+
+  profile()->GetTestingPrefService()->SetInteger(
+        policy::policy_prefs::kDownloadRestrictions, 1);
+  RunTestCasesWithActiveItem(kPromptingTestCases);
+
+  profile()->GetTestingPrefService()->SetInteger(
+        policy::policy_prefs::kDownloadRestrictions, 2);
+  RunTestCasesWithActiveItem(kPromptingTestCases);
 }
-#endif  // BUILDFLAG(ENABLE_EXTENSIONS)
+
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 // If the download path is managed, then we don't show any prompts.
 // Note that if the download path is managed, then PromptForDownload() is false.
@@ -1706,8 +2020,7 @@ TEST_F(DownloadTargetDeterminerTest, ManagedPath) {
 
   SetManagedDownloadPath(test_download_dir());
   ASSERT_TRUE(download_prefs()->IsDownloadPathManaged());
-  RunTestCasesWithActiveItem(kManagedPathTestCases,
-                             std::size(kManagedPathTestCases));
+  RunTestCasesWithActiveItem(kManagedPathTestCases);
 }
 
 // Test basic blocking functionality via GetInsecureDownloadStatus.
@@ -1722,8 +2035,68 @@ TEST_F(DownloadTargetDeterminerTest, BlockDownloads) {
   ON_CALL(*delegate(), GetInsecureDownloadStatus_(_, _, _))
       .WillByDefault(WithArg<2>(ScheduleCallback(
           download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK)));
-  RunTestCasesWithActiveItem(kBlockDownloadsTestCases,
-                             std::size(kBlockDownloadsTestCases));
+  RunTestCasesWithActiveItem(kBlockDownloadsTestCases);
+}
+
+// Test that a download is blocked when the supervised user URL filter does not
+// allow the URL the content is served from, which is the URL at the end of the
+// redirect chain.
+TEST_F(DownloadTargetDeterminerTest, BlockDownloadsForSupervisedUser) {
+  const DownloadTestCase kBlockedForSupervisedUserTestCases[] = {
+      {AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.txt", "",
+       FILE_PATH_LITERAL(""), FILE_PATH_LITERAL(""),
+       DownloadItem::TARGET_DISPOSITION_OVERWRITE, EXPECT_EMPTY},
+  };
+
+  ChildAccountServiceFactory::GetForProfile(profile());
+  profile()->SetIsSupervisedProfile();
+  supervised_user_test_util::SetManualFilterForHost(profile(), "example.com",
+                                                    /*allowlist=*/false);
+
+  base::HistogramTester histogram_tester;
+  RunTestCasesWithActiveItem(kBlockedForSupervisedUserTestCases);
+
+  histogram_tester.ExpectBucketCount(
+      "Download.CancelReason", DownloadCancelReason::kSupervisedUserBlocked, 1);
+}
+
+// Test that a download is blocked when an earlier URL in the redirect chain is
+// blocked by the supervised user URL filter, even if the final destination URL
+// is allowed.
+TEST_F(DownloadTargetDeterminerTest,
+       BlockDownloadsInRedirectChainForSupervisedUser) {
+  const DownloadTestCase kTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "http://cdn.allowed.com/pdf/abc.pdf",
+      "",
+      FILE_PATH_LITERAL(""),
+      FILE_PATH_LITERAL(""),
+      DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+      EXPECT_EMPTY};
+
+  ChildAccountServiceFactory::GetForProfile(profile());
+  profile()->SetIsSupervisedProfile();
+  supervised_user_test_util::SetManualFilterForHost(profile(), "blocked.com",
+                                                    /*allowlist=*/false);
+  supervised_user_test_util::SetManualFilterForHost(
+      profile(), "cdn.allowed.com", /*allowlist=*/true);
+
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kTestCase);
+  std::vector<GURL> url_chain = {GURL("http://blocked.com/abc.pdf"),
+                                 GURL("http://cdn.allowed.com/pdf/abc.pdf")};
+  ON_CALL(*item, GetUrlChain()).WillByDefault(ReturnRefOfCopy(url_chain));
+  ON_CALL(*item, GetOriginalUrl())
+      .WillByDefault(ReturnRefOfCopy(url_chain.front()));
+
+  base::HistogramTester histogram_tester;
+  RunTestCase(kTestCase, base::FilePath(), item.get());
+
+  histogram_tester.ExpectBucketCount(
+      "Download.CancelReason", DownloadCancelReason::kSupervisedUserBlocked, 1);
 }
 
 // Test basic functionality supporting extensions that want to override download
@@ -1783,9 +2156,8 @@ TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsSafe) {
   };
 
   ON_CALL(*delegate(), NotifyExtensions_(_, _, _))
-      .WillByDefault(Invoke(&NotifyExtensionsOverridePath));
-  RunTestCasesWithActiveItem(kNotifyExtensionsTestCases,
-                             std::size(kNotifyExtensionsTestCases));
+      .WillByDefault(&NotifyExtensionsOverridePath);
+  RunTestCasesWithActiveItem(kNotifyExtensionsTestCases);
 }
 
 // Test that filenames provided by extensions are passed into SafeBrowsing
@@ -1818,13 +2190,13 @@ TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsUnsafe) {
       EXPECT_UNCONFIRMED};
 
   ON_CALL(*delegate(), NotifyExtensions_(_, _, _))
-      .WillByDefault(Invoke(&NotifyExtensionsOverridePath));
-  RunTestCasesWithActiveItem(&kNotHandledBySafeBrowsing, 1);
+      .WillByDefault(&NotifyExtensionsOverridePath);
+  RunTestCasesWithActiveItem(base::span_from_ref(kNotHandledBySafeBrowsing));
 
   ON_CALL(*delegate(), CheckDownloadUrl_(_, _, _))
       .WillByDefault(WithArg<2>(ScheduleCallback(
           download::DOWNLOAD_DANGER_TYPE_MAYBE_DANGEROUS_CONTENT)));
-  RunTestCasesWithActiveItem(&kHandledBySafeBrowsing, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kHandledBySafeBrowsing));
 }
 
 // Test that conflict actions set by extensions are passed correctly into
@@ -1907,6 +2279,73 @@ TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsDefaultPath) {
 }
 
 // Test that relative paths returned by extensions are always relative to the
+// default downloads path, even if "Ask where to save" (prompt) is enabled.
+#if BUILDFLAG(IS_DESKTOP_ANDROID)
+// TODO(crbug.com/531834681): Re-enable once MediaStore state is isolated.
+#define MAYBE_NotifyExtensionsSuggestedPathWithPrompt \
+  DISABLED_NotifyExtensionsSuggestedPathWithPrompt
+#else
+#define MAYBE_NotifyExtensionsSuggestedPathWithPrompt \
+  NotifyExtensionsSuggestedPathWithPrompt
+#endif
+TEST_F(DownloadTargetDeterminerTest,
+       MAYBE_NotifyExtensionsSuggestedPathWithPrompt) {
+  // Enable "Ask where to save" (PromptForDownload).
+  SetPromptForDownload(true);
+
+  // Set the last selected/save directory to something else, e.g.
+  // "last_selected".
+  base::FilePath last_selected_dir =
+      GetPathInDownloadDir(FILE_PATH_LITERAL("last_selected"));
+  ASSERT_TRUE(base::CreateDirectory(last_selected_dir));
+  download_prefs()->SetSaveFilePath(last_selected_dir);
+
+  const DownloadTestCase test_case = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "http://example.com/foo.txt",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+
+      FILE_PATH_LITERAL("overridden/foo.txt"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+      EXPECT_CRDOWNLOAD};
+
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, test_case);
+  base::FilePath overridden_path(FILE_PATH_LITERAL("overridden/foo.txt"));
+
+  EXPECT_CALL(*delegate(), NotifyExtensions_(_, _, _))
+      .WillOnce(WithArg<2>(ScheduleCallback2(
+          overridden_path, DownloadPathReservationTracker::UNIQUIFY)));
+
+  // Use the real GetReservedPath so that ValidatePathAndResolveConflicts is
+  // called.
+  EXPECT_CALL(*delegate(), ReserveVirtualPath_(_, _, _, _, _))
+      .WillOnce(
+          [this](DownloadItem* download, const base::FilePath& virtual_path,
+                 bool create_directory,
+                 DownloadPathReservationTracker::FilenameConflictAction action,
+                 DownloadTargetDeterminerDelegate::ReservedPathCallback&
+                     callback) {
+            base::FilePath document_dir;
+            DownloadPathReservationTracker::GetReservedPath(
+                download, virtual_path, download_prefs()->DownloadPath(),
+                document_dir, create_directory, action, std::move(callback),
+                delegate()->last_containment_directory());
+          });
+
+  RunTestCase(test_case, base::FilePath(), item.get());
+
+  // Clean up reservation to avoid NOTREACHED crash on destruction.
+  EXPECT_CALL(*item, GetState())
+      .WillRepeatedly(Return(download::DownloadItem::COMPLETE));
+  item->NotifyObserversDownloadUpdated();
+}
+
+// Test that relative paths returned by extensions are always relative to the
 // default downloads path.
 TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsLocalFile) {
   const DownloadTestCase kNotifyExtensionsTestCases[] = {
@@ -1927,8 +2366,7 @@ TEST_F(DownloadTargetDeterminerTest, NotifyExtensionsLocalFile) {
   EXPECT_CALL(*delegate(), NotifyExtensions_(_, _, _))
       .WillRepeatedly(WithArg<2>(ScheduleCallback2(
           overridden_path, DownloadPathReservationTracker::UNIQUIFY)));
-  RunTestCasesWithActiveItem(kNotifyExtensionsTestCases,
-                             std::size(kNotifyExtensionsTestCases));
+  RunTestCasesWithActiveItem(kNotifyExtensionsTestCases);
 }
 
 TEST_F(DownloadTargetDeterminerTest, InitialVirtualPathUnsafe) {
@@ -1968,12 +2406,12 @@ TEST_F(DownloadTargetDeterminerTest, InitialVirtualPathUnsafe) {
 // prompted, and not otherwise. These test cases shouldn't result in prompting
 // since the error is set to NETWORK_FAILED.
 TEST_F(DownloadTargetDeterminerTest, ResumedNoPrompt) {
-  // All test cases run with GetPathInDownloadDir(kInitialPath) as the inital
+  // All test cases run with GetPathInDownloadDir(kInitialPath) as the initial
   // path.
   const base::FilePath::CharType* kInitialPath =
       FILE_PATH_LITERAL("some_path/bar.txt");
 
-  const DownloadTestCase kResumedTestCases[] = {
+  const auto kResumedTestCases = std::to_array<DownloadTestCase>({
       {// 0: Automatic Safe: Initial path is ignored since the user has not been
        // prompted before.
        AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
@@ -2013,7 +2451,7 @@ TEST_F(DownloadTargetDeterminerTest, ResumedNoPrompt) {
        DownloadItem::TARGET_DISPOSITION_OVERWRITE,
 
        EXPECT_LOCAL_PATH},
-  };
+  });
 
   // The test assumes that .kindabad files have a danger level of
   // ALLOW_ON_USER_GESTURE.
@@ -2087,12 +2525,12 @@ TEST_F(DownloadTargetDeterminerTest, ResumedForcedDownload) {
 // prompted, and not otherwise. These test cases result in prompting since the
 // error is set to NO_SPACE.
 TEST_F(DownloadTargetDeterminerTest, ResumedWithPrompt) {
-  // All test cases run with GetPathInDownloadDir(kInitialPath) as the inital
+  // All test cases run with GetPathInDownloadDir(kInitialPath) as the initial
   // path.
   const base::FilePath::CharType* kInitialPath =
       FILE_PATH_LITERAL("some_path/bar.txt");
 
-  const DownloadTestCase kResumedTestCases[] = {
+  const auto kResumedTestCases = std::to_array<DownloadTestCase>({
       {// 0: Automatic Safe
        AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
        DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.txt",
@@ -2112,24 +2550,32 @@ TEST_F(DownloadTargetDeterminerTest, ResumedWithPrompt) {
 
       {
           // 2: Automatic Dangerous
-          AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
-          DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.kindabad",
-          "", FILE_PATH_LITERAL(""),
+          AUTOMATIC,
+          download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+          DownloadFileType::NOT_DANGEROUS,
+          "http://example.com/foo.kindabad",
+          "",
+          FILE_PATH_LITERAL(""),
 
           FILE_PATH_LITERAL("foo.kindabad"),
-          DownloadItem::TARGET_DISPOSITION_PROMPT, EXPECT_CRDOWNLOAD,
+          DownloadItem::TARGET_DISPOSITION_PROMPT,
+          EXPECT_CRDOWNLOAD,
       },
 
       {
           // 3: Automatic Dangerous
-          AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
-          DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.bad", "",
+          AUTOMATIC,
+          download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+          DownloadFileType::NOT_DANGEROUS,
+          "http://example.com/foo.bad",
+          "",
           FILE_PATH_LITERAL(""),
 
-          FILE_PATH_LITERAL("foo.bad"), DownloadItem::TARGET_DISPOSITION_PROMPT,
+          FILE_PATH_LITERAL("foo.bad"),
+          DownloadItem::TARGET_DISPOSITION_PROMPT,
           EXPECT_CRDOWNLOAD,
       },
-  };
+  });
 
   ASSERT_EQ(
       DownloadFileType::ALLOW_ON_USER_GESTURE,
@@ -2159,7 +2605,7 @@ TEST_F(DownloadTargetDeterminerTest, ResumedWithPrompt) {
 
 // Test intermediate filename generation for resumed downloads.
 TEST_F(DownloadTargetDeterminerTest, IntermediateNameForResumed) {
-  // All test cases run with GetPathInDownloadDir(kInitialPath) as the inital
+  // All test cases run with GetPathInDownloadDir(kInitialPath) as the initial
   // path.
   const base::FilePath::CharType kInitialPath[] =
       FILE_PATH_LITERAL("some_path/bar.txt");
@@ -2175,7 +2621,8 @@ TEST_F(DownloadTargetDeterminerTest, IntermediateNameForResumed) {
     // Expected intermediate path relatvie to the test download path. An exact
     // match is performed if this string is non-empty. Ignored otherwise.
     const base::FilePath::CharType* expected_intermediate_path;
-  } kIntermediateNameTestCases[] = {
+  };
+  auto kIntermediateNameTestCases = std::to_array<IntermediateNameTestCase>({
       {{// 0: Automatic Safe
         AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
         DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.txt",
@@ -2238,7 +2685,7 @@ TEST_F(DownloadTargetDeterminerTest, IntermediateNameForResumed) {
         EXPECT_LOCAL_PATH},
        FILE_PATH_LITERAL("forced-foo.txt"),
        FILE_PATH_LITERAL("forced-foo.txt")},
-  };
+  });
 
   // The test assumes that .kindabad files have a danger level of
   // ALLOW_ON_USER_GESTURE.
@@ -2274,7 +2721,7 @@ TEST_F(DownloadTargetDeterminerTest, IntermediateNameForResumed) {
 
 // Test MIME type determination based on the target filename.
 TEST_F(DownloadTargetDeterminerTest, MIMETypeDetermination) {
-  // All test cases run with GetPathInDownloadDir(kInitialPath) as the inital
+  // All test cases run with GetPathInDownloadDir(kInitialPath) as the initial
   // path.
   const base::FilePath::CharType kInitialPath[] =
       FILE_PATH_LITERAL("some_path/bar.txt");
@@ -2285,7 +2732,8 @@ TEST_F(DownloadTargetDeterminerTest, MIMETypeDetermination) {
 
     // Expected MIME type for test case.
     const char* expected_mime_type;
-  } kMIMETypeTestCases[] = {
+  };
+  auto kMIMETypeTestCases = std::to_array<MIMETypeTestCase>({
       {{// 0:
         AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
         DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.png",
@@ -2346,7 +2794,7 @@ TEST_F(DownloadTargetDeterminerTest, MIMETypeDetermination) {
 
         EXPECT_CRDOWNLOAD},
        ""},
-  };
+  });
 
   ON_CALL(
       *delegate(),
@@ -2386,7 +2834,8 @@ TEST_F(DownloadTargetDeterminerTest, MimeTypeFileExtension) {
 
     // Return value of DownloadItem::GetOriginalMimeType().
     std::string original_mime_type;
-  } kTestCases[] = {
+  };
+  auto kTestCases = std::to_array<MimeTypeFileExtensionTestCase>({
       {{// 0: Unsafe file extension generated by URL should not be replaced
         // to a safe extension to bypass the safe browsing check.
         AUTOMATIC, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
@@ -2443,7 +2892,8 @@ TEST_F(DownloadTargetDeterminerTest, MimeTypeFileExtension) {
         DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.png",
         "image/gif", FILE_PATH_LITERAL(""), FILE_PATH_LITERAL("foo.txt"),
         DownloadItem::TARGET_DISPOSITION_OVERWRITE, EXPECT_CRDOWNLOAD},
-       "foo.txt" /* suggested_file_name */}};
+       "foo.txt" /* suggested_file_name */},
+  });
 
   for (size_t i = 0; i < std::size(kTestCases); ++i) {
     std::unique_ptr<download::MockDownloadItem> item =
@@ -2593,6 +3043,36 @@ TEST_F(DownloadTargetDeterminerTest, TransientDownloadResumption) {
   histogram_tester.ExpectTotalCount(kTransientPathValidationHistogram, 1);
 }
 
+TEST_F(DownloadTargetDeterminerTest, TargetSameAsSource) {
+  const base::FilePath::CharType kInitialPath[] =
+      FILE_PATH_LITERAL("download.txt");
+  base::FilePath expected_path = GetPathInDownloadDir(kInitialPath);
+  GURL file_url = net::FilePathToFileURL(expected_path);
+
+  const DownloadTestCase kTestCase = {
+      AUTOMATIC,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      file_url.spec().c_str(),
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+      FILE_PATH_LITERAL(""),
+      DownloadItem::TARGET_DISPOSITION_OVERWRITE,
+      EXPECT_EMPTY};
+
+  const DownloadTestCase& test_case = kTestCase;
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, test_case);
+
+  EXPECT_CALL(*delegate(),
+              ReserveVirtualPath_(_, expected_path, false,
+                                  DownloadPathReservationTracker::UNIQUIFY, _))
+      .WillOnce(WithArg<4>(ScheduleCallback2(
+          download::PathValidationResult::SAME_AS_SOURCE, expected_path)));
+
+  RunTestCase(test_case, expected_path, item.get());
+}
+
 #if BUILDFLAG(IS_WIN)
 // Test that env variables will be removed from file name before prompting Save
 // As dialog.
@@ -2616,7 +3096,8 @@ TEST_F(DownloadTargetDeterminerTest, TestSanitizeEnvVariable) {
        DownloadItem::TARGET_DISPOSITION_PROMPT,
 
        EXPECT_CRDOWNLOAD},
-      {// 2: File name falling back to dangerous extensions after removing env var.
+      {// 2: File name falling back to dangerous extensions after removing env
+       // var.
        SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
        DownloadFileType::NOT_DANGEROUS, "http://example.com/foo2.lnk.%%",
        "application/octet-stream", FILE_PATH_LITERAL(""),
@@ -2625,27 +3106,71 @@ TEST_F(DownloadTargetDeterminerTest, TestSanitizeEnvVariable) {
        DownloadItem::TARGET_DISPOSITION_PROMPT,
 
        EXPECT_CRDOWNLOAD},
-      {// 3: File name is an env var.
+      {// 3: Double extension bug leading to dangerous extensions after removing
+       // env var.
+       SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://example.com/foo2.lnk %%",
+       "application/octet-stream", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo2.download"),
+       DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+       EXPECT_CRDOWNLOAD},
+      {// 4: Unicode char bug leading to dangerous extensions after removing env
+       // var. NOTE: The space before "%%" is a non-breaking space (U+00A0), not
+       // a normal space.
+       SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://example.com/foo2.lnk %%",
+       "application/octet-stream", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo2.download"),
+       DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+       EXPECT_CRDOWNLOAD},
+      {// 5: File name is an env var.
        SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
        DownloadFileType::NOT_DANGEROUS, "http://example.com/%foo.txt%",
        "text/plain", FILE_PATH_LITERAL(""),
 
        FILE_PATH_LITERAL("download"), DownloadItem::TARGET_DISPOSITION_PROMPT,
 
+       EXPECT_CRDOWNLOAD},
+      {// 6: Multiple env vars need to be filtered out.
+       SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://example.com/foo.lnk .%% .%%",
+       "application/octet-stream", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("foo.download"),
+       DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+       EXPECT_CRDOWNLOAD},
+      {// 7: Prevent hiding extensions (like .url) in the Windows Save As dialog
+       // by wrapping trailing spaces inside environment variables.
+       SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS,
+       "http://example.com/photo.jpg%20%25%25.url", "text/plain",
+       FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("photo.jpg.download"),
+       DownloadItem::TARGET_DISPOSITION_PROMPT,
+
+       EXPECT_CRDOWNLOAD},
+
+      {// 8: Ensure completely empty filenames made of just dots and environment
+       // variables collapse safely without retaining any dangerous extensions.
+       SAVE_AS, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+       DownloadFileType::NOT_DANGEROUS, "http://example.com/.%25%25.%25%25",
+       "text/plain", FILE_PATH_LITERAL(""),
+
+       FILE_PATH_LITERAL("download"), DownloadItem::TARGET_DISPOSITION_PROMPT,
+
        EXPECT_CRDOWNLOAD}};
 
-  RunTestCasesWithActiveItem(kSaveEnvPathTestCases,
-                             std::size(kSaveEnvPathTestCases));
+  RunTestCasesWithActiveItem(kSaveEnvPathTestCases);
 }
 #endif  // BUILDFLAG(IS_WIN)
 
 #if BUILDFLAG(ENABLE_PLUGINS)
-
-void DummyGetPluginsCallback(
-    base::OnceClosure closure,
-    const std::vector<content::WebPluginInfo>& plugins) {
-  std::move(closure).Run();
-}
 
 void ForceRefreshOfPlugins() {
 #if !BUILDFLAG(IS_WIN)
@@ -2653,10 +3178,7 @@ void ForceRefreshOfPlugins() {
   // unit_tests since /proc/self/exe can't be run as a utility process.
   content::RenderProcessHost::SetRunRendererInProcess(true);
 #endif
-  base::RunLoop run_loop;
-  content::PluginService::GetInstance()->GetPlugins(
-      base::BindOnce(&DummyGetPluginsCallback, run_loop.QuitClosure()));
-  run_loop.Run();
+  content::PluginService::GetInstance()->GetPlugins();
 #if !BUILDFLAG(IS_WIN)
   content::RenderProcessHost::SetRunRendererInProcess(false);
 #endif
@@ -2694,14 +3216,12 @@ class ScopedRegisterInternalPlugin {
     plugin_info.mime_types.push_back(plugin_mime_type);
     plugin_info.type = type;
 
-    plugin_service->RegisterInternalPlugin(plugin_info, true);
-    plugin_service->RefreshPlugins();
+    plugin_service->RegisterInternalPlugin(plugin_info);
     ForceRefreshOfPlugins();
   }
 
   ~ScopedRegisterInternalPlugin() {
     plugin_service_->UnregisterInternalPlugin(plugin_path_);
-    plugin_service_->RefreshPlugins();
     ForceRefreshOfPlugins();
   }
 
@@ -2743,7 +3263,7 @@ class DownloadTargetDeterminerTestWithPlugin
 // Check if secure handling of filetypes is determined correctly for PPAPI
 // plugins.
 TEST_F(DownloadTargetDeterminerTestWithPlugin, CheckForSecureHandling_PPAPI) {
-  // All test cases run with GetPathInDownloadDir(kInitialPath) as the inital
+  // All test cases run with GetPathInDownloadDir(kInitialPath) as the initial
   // path.
   const base::FilePath::CharType kInitialPath[] =
       FILE_PATH_LITERAL("some_path/bar.txt");
@@ -2769,8 +3289,7 @@ TEST_F(DownloadTargetDeterminerTestWithPlugin, CheckForSecureHandling_PPAPI) {
   {
     ForceRefreshOfPlugins();
     std::vector<content::WebPluginInfo> info;
-    ASSERT_FALSE(plugin_service->GetPluginInfoArray(GURL(), kTestMIMEType,
-                                                    false, &info, nullptr));
+    plugin_service->GetPluginInfoArray(GURL(), kTestMIMEType, &info, nullptr);
     ASSERT_EQ(0u, info.size())
         << "Name: " << info[0].name << ", Path: " << info[0].path.value();
   }
@@ -2789,10 +3308,8 @@ TEST_F(DownloadTargetDeterminerTestWithPlugin, CheckForSecureHandling_PPAPI) {
   // securely.
   ScopedRegisterInternalPlugin ppapi_plugin(
       plugin_service,
-      content::WebPluginInfo::PLUGIN_TYPE_PEPPER_OUT_OF_PROCESS,
-      test_download_dir().AppendASCII("ppapi"),
-      kTestMIMEType,
-      "fakeext");
+      content::WebPluginInfo::PLUGIN_TYPE_BROWSER_INTERNAL_PLUGIN,
+      test_download_dir().AppendASCII("ppapi"), kTestMIMEType, "fakeext");
   EXPECT_CALL(mock_plugin_filter_, MockPluginAvailable(ppapi_plugin.path()))
       .WillRepeatedly(Return(true));
 
@@ -2812,7 +3329,7 @@ TEST_F(DownloadTargetDeterminerTestWithPlugin, CheckForSecureHandling_PPAPI) {
 // BrowserPlugins.
 TEST_F(DownloadTargetDeterminerTestWithPlugin,
        CheckForSecureHandling_BrowserPlugin) {
-  // All test cases run with GetPathInDownloadDir(kInitialPath) as the inital
+  // All test cases run with GetPathInDownloadDir(kInitialPath) as the initial
   // path.
   const base::FilePath::CharType kInitialPath[] =
       FILE_PATH_LITERAL("some_path/bar.txt");
@@ -2838,8 +3355,7 @@ TEST_F(DownloadTargetDeterminerTestWithPlugin,
   {
     ForceRefreshOfPlugins();
     std::vector<content::WebPluginInfo> info;
-    ASSERT_FALSE(plugin_service->GetPluginInfoArray(GURL(), kTestMIMEType,
-                                                    false, &info, nullptr));
+    plugin_service->GetPluginInfoArray(GURL(), kTestMIMEType, &info, nullptr);
     ASSERT_EQ(0u, info.size())
         << "Name: " << info[0].name << ", Path: " << info[0].path.value();
   }
@@ -2911,9 +3427,142 @@ TEST_F(DownloadTargetDeterminerTest, DetermineLocalPathReturnsContentUri) {
   EXPECT_EQ(info.target_info.display_name.value(), "foor.txt");
   EXPECT_EQ(info.target_info.target_path.value(), "content://media/123");
 }
+
+TEST_F(DownloadTargetDeterminerTest,
+       ContentUri_PreservesDisplayNameAndDangerLevel) {
+  const DownloadTestCase kSaveAsTestCase = {
+      SAVE_AS,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "http://example.com/foo.txt",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+      FILE_PATH_LITERAL("content://media/123"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+      EXPECT_LOCAL_PATH};
+
+  // Safe display name.
+  {
+    std::unique_ptr<download::MockDownloadItem> item =
+        CreateActiveDownloadItem(0, kSaveAsTestCase);
+    ui::SelectedFileInfo selected_file_info(
+        base::FilePath(FILE_PATH_LITERAL("content://media/123")));
+    selected_file_info.display_name = FILE_PATH_LITERAL("safe.txt");
+
+    EXPECT_CALL(*delegate(), RequestConfirmation_(
+                                 _, _, DownloadConfirmationReason::SAVE_AS, _))
+        .WillOnce(WithArg<3>(ScheduleCallback2(
+            DownloadConfirmationResult::CONFIRMED, selected_file_info)));
+
+    TargetInfoAndDangerLevel info =
+        RunDownloadTargetDeterminer(base::FilePath(), item.get());
+
+    EXPECT_EQ(info.target_info.display_name.value(), "safe.txt");
+    EXPECT_EQ(info.target_info.target_path.value(), "content://media/123");
+    EXPECT_EQ(download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+              info.target_info.danger_type);
+  }
+
+  // Dangerous display name under download restriction policy.
+  {
+    profile()->GetTestingPrefService()->SetInteger(
+        policy::policy_prefs::kDownloadRestrictions,
+        static_cast<int>(policy::DownloadRestriction::DANGEROUS_FILES));
+
+    std::unique_ptr<download::MockDownloadItem> item =
+        CreateActiveDownloadItem(1, kSaveAsTestCase);
+    ui::SelectedFileInfo selected_file_info(
+        base::FilePath(FILE_PATH_LITERAL("content://media/123")));
+    selected_file_info.display_name = FILE_PATH_LITERAL("dangerous.bad");
+
+    EXPECT_CALL(*delegate(), RequestConfirmation_(
+                                 _, _, DownloadConfirmationReason::SAVE_AS, _))
+        .WillOnce(WithArg<3>(ScheduleCallback2(
+            DownloadConfirmationResult::CONFIRMED, selected_file_info)));
+
+    TargetInfoAndDangerLevel info =
+        RunDownloadTargetDeterminer(base::FilePath(), item.get());
+
+    EXPECT_EQ(info.target_info.display_name.value(), "dangerous.bad");
+    EXPECT_EQ(info.target_info.target_path.value(), "content://media/123");
+    EXPECT_EQ(download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+              info.target_info.danger_type);
+  }
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       ContentUri_BypassesDownloadPrefsSaveFilePath) {
+  const DownloadTestCase kSaveAsTestCase = {
+      SAVE_AS,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "http://example.com/foo.txt",
+      "text/plain",
+      FILE_PATH_LITERAL(""),
+      FILE_PATH_LITERAL("content://media/123"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+      EXPECT_LOCAL_PATH};
+
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kSaveAsTestCase);
+  base::FilePath initial_save_dir = download_prefs()->SaveFilePath();
+
+  ui::SelectedFileInfo selected_file_info(
+      base::FilePath(FILE_PATH_LITERAL("content://media/123")));
+  selected_file_info.display_name = FILE_PATH_LITERAL("custom.txt");
+
+  EXPECT_CALL(*delegate(), RequestConfirmation_(
+                               _, _, DownloadConfirmationReason::SAVE_AS, _))
+      .WillOnce(WithArg<3>(ScheduleCallback2(
+          DownloadConfirmationResult::CONFIRMED, selected_file_info)));
+
+  TargetInfoAndDangerLevel info =
+      RunDownloadTargetDeterminer(base::FilePath(), item.get());
+
+  EXPECT_EQ(initial_save_dir, download_prefs()->SaveFilePath());
+}
+
+TEST_F(DownloadTargetDeterminerTest,
+       ContentUri_EmptyDisplayNameFallsBackToGenerateFileName) {
+  profile()->GetTestingPrefService()->SetInteger(
+      policy::policy_prefs::kDownloadRestrictions,
+      static_cast<int>(policy::DownloadRestriction::DANGEROUS_FILES));
+
+  const DownloadTestCase kSaveAsTestCase = {
+      SAVE_AS,
+      download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+      DownloadFileType::NOT_DANGEROUS,
+      "http://example.com/foo.bad",
+      "application/octet-stream",
+      FILE_PATH_LITERAL(""),
+      FILE_PATH_LITERAL("content://media/123"),
+      DownloadItem::TARGET_DISPOSITION_PROMPT,
+      EXPECT_LOCAL_PATH};
+
+  std::unique_ptr<download::MockDownloadItem> item =
+      CreateActiveDownloadItem(0, kSaveAsTestCase);
+
+  ui::SelectedFileInfo selected_file_info(
+      base::FilePath(FILE_PATH_LITERAL("content://media/123")));
+  selected_file_info.display_name.clear();
+
+  EXPECT_CALL(*delegate(), RequestConfirmation_(
+                               _, _, DownloadConfirmationReason::SAVE_AS, _))
+      .WillOnce(WithArg<3>(ScheduleCallback2(
+          DownloadConfirmationResult::CONFIRMED, selected_file_info)));
+
+  TargetInfoAndDangerLevel info =
+      RunDownloadTargetDeterminer(base::FilePath(), item.get());
+
+  // Falls back to GenerateFileName(), which generates foo.bad.
+  EXPECT_EQ("foo.bad", info.target_info.display_name.value());
+  EXPECT_EQ("content://media/123", info.target_info.target_path.value());
+  EXPECT_EQ(download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+            info.target_info.danger_type);
+}
 #endif  // BUILDFLAG(IS_ANDROID)
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
 // Tests that DLP policies are checked before determining the download path.
 class DownloadTargetDeterminerDlpTest : public DownloadTargetDeterminerTest {
  protected:
@@ -2940,15 +3589,13 @@ class DownloadTargetDeterminerDlpTest : public DownloadTargetDeterminerTest {
     DownloadTargetDeterminerTest::SetUp();
 
     AccountId account_id =
-        AccountId::FromUserEmailGaiaId("test@example.com", "12345");
+        AccountId::FromUserEmailGaiaId("test@example.com", GaiaId("12345"));
     profile_->SetIsNewProfile(true);
-    user_manager::User* user =
-        user_manager_->AddUserWithAffiliationAndTypeAndProfile(
-            account_id, /*is_affiliated=*/false,
-            user_manager::UserType::kRegular, profile_.get());
-    user_manager_->UserLoggedIn(account_id, user->username_hash(),
-                                /*browser_restart=*/false,
-                                /*is_child=*/false);
+    user_manager_->AddUserWithAffiliationAndTypeAndProfile(
+        account_id, /*is_affiliated=*/false, user_manager::UserType::kRegular,
+        profile_.get());
+    user_manager_->UserLoggedIn(
+        account_id, user_manager::TestHelper::GetFakeUsernameHash(account_id));
     user_manager_->SimulateUserProfileLoad(account_id);
   }
 
@@ -3018,7 +3665,7 @@ TEST_F(DownloadTargetDeterminerDlpTest, InvalidUrl) {
                   _, GetPathInDownloadDir(FILE_PATH_LITERAL("download.txt")),
                   DownloadConfirmationReason::DLP_BLOCKED, _));
   EXPECT_CALL(*mock_files_controller_, ShouldPromptBeforeDownload).Times(0);
-  RunTestCasesWithActiveItem(&kManagedPathTestCase, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kManagedPathTestCase));
 }
 
 // Even if the download path is managed, we should prompt if the download path
@@ -3047,7 +3694,7 @@ TEST_F(DownloadTargetDeterminerDlpTest, ManagedPath_ShouldPrompt) {
                   DownloadConfirmationReason::DLP_BLOCKED, _));
   EXPECT_CALL(*mock_files_controller_, ShouldPromptBeforeDownload)
       .WillOnce(testing::Return(true));
-  RunTestCasesWithActiveItem(&kManagedPathTestCase, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kManagedPathTestCase));
 }
 
 // Even if "Prompt for download" user preference is set to false, we should
@@ -3075,7 +3722,7 @@ TEST_F(DownloadTargetDeterminerDlpTest, PromptAlways_SafeAutomatic) {
               RequestConfirmation_(
                   _, GetPathInDownloadDir(FILE_PATH_LITERAL("automatic.txt")),
                   DownloadConfirmationReason::DLP_BLOCKED, _));
-  RunTestCasesWithActiveItem(&kSafeAutomatic, 1);
+  RunTestCasesWithActiveItem(base::span_from_ref(kSafeAutomatic));
 }
 #endif
 

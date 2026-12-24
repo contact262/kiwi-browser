@@ -11,17 +11,20 @@
 #include "third_party/blink/renderer/core/css/css_selector_list.h"
 #include "third_party/blink/renderer/core/css/css_test_helpers.h"
 #include "third_party/blink/renderer/core/css/invalidation/invalidation_set.h"
+#include "third_party/blink/renderer/core/css/media_query_exp.h"
 #include "third_party/blink/renderer/core/css/parser/css_parser.h"
 #include "third_party/blink/renderer/core/css/rule_set.h"
 #include "third_party/blink/renderer/core/css/style_rule.h"
 #include "third_party/blink/renderer/core/dom/element_traversal.h"
 #include "third_party/blink/renderer/core/execution_context/security_context.h"
 #include "third_party/blink/renderer/core/html/html_body_element.h"
+#include "third_party/blink/renderer/core/html/html_div_element.h"
 #include "third_party/blink/renderer/core/html/html_document.h"
 #include "third_party/blink/renderer/core/html/html_element.h"
 #include "third_party/blink/renderer/core/html/html_html_element.h"
 #include "third_party/blink/renderer/core/testing/null_execution_context.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
 
@@ -42,7 +45,7 @@ class RuleFeatureSetTest : public testing::Test {
     html->AppendChild(MakeGarbageCollected<HTMLBodyElement>(*document_));
     document_->AppendChild(html);
 
-    document_->body()->setInnerHTML("<b><i></i></b>");
+    document_->body()->SetInnerHTMLWithoutTrustedTypes("<b><i></i></b>");
   }
 
   SelectorPreMatch CollectFeatures(
@@ -94,8 +97,7 @@ class RuleFeatureSetTest : public testing::Test {
     HeapVector<CSSSelector> arena;
     base::span<CSSSelector> selector_vector = CSSParser::ParseSelector(
         StrictCSSParserContext(SecureContextMode::kInsecureContext),
-        nesting_type, parent_rule_for_nesting, false /* is_within_scope */,
-        nullptr, selector_text, arena);
+        nesting_type, parent_rule_for_nesting, nullptr, selector_text, arena);
     return CollectFeaturesTo(selector_vector, nullptr /* style_scope */, set);
   }
 
@@ -158,6 +160,28 @@ class RuleFeatureSetTest : public testing::Test {
         .NeedsHasInvalidationForClass(AtomicString(class_name));
   }
 
+  bool NeedsHasInvalidationForAttribute(const char* attribute_name) {
+    return rule_feature_set_.GetRuleInvalidationData()
+        .NeedsHasInvalidationForAttribute(QualifiedName(
+            g_empty_atom, AtomicString(attribute_name), g_empty_atom));
+  }
+
+  bool NeedsHasInvalidationForInsertedOrRemovedElement(Element& element) {
+    return rule_feature_set_.GetRuleInvalidationData()
+        .NeedsHasInvalidationForInsertedOrRemovedElement(element);
+  }
+
+  bool NeedsHasInvalidationForPseudoClass(
+      CSSSelector::PseudoType pseudo_type) const {
+    return rule_feature_set_.GetRuleInvalidationData()
+        .NeedsHasInvalidationForPseudoClass(pseudo_type);
+  }
+
+  bool NeedsHasInvalidationForPseudoStateChange() const {
+    return rule_feature_set_.GetRuleInvalidationData()
+        .NeedsHasInvalidationForPseudoStateChange();
+  }
+
   void MergeInto(RuleFeatureSet& rule_feature_set) {
     rule_feature_set.Merge(rule_feature_set_);
   }
@@ -184,6 +208,12 @@ class RuleFeatureSetTest : public testing::Test {
 
   HashSet<AtomicString> TagNameSet(const InvalidationSet& invalidation_set) {
     return ToHashSet<BackingType::kTagNames>(invalidation_set.TagNames());
+  }
+
+  HashSet<AtomicString> CustomPseudoNameSet(
+      const InvalidationSet& invalidation_set) {
+    return ToHashSet<BackingType::kCustomPseudoNames>(
+        invalidation_set.CustomPseudoNames());
   }
 
   HashSet<AtomicString> AttributeSet(const InvalidationSet& invalidation_set) {
@@ -617,6 +647,36 @@ class RuleFeatureSetTest : public testing::Test {
     return AssertionSuccess();
   }
 
+  // Checks that the set invalidates the focused element and has no other
+  // features (and is not whole-subtree invalid).
+  AssertionResult HasOnlyFocusedInvalidation(
+      const InvalidationSet& invalidation_set) {
+    if (invalidation_set.WholeSubtreeInvalid()) {
+      return AssertionFailure() << "should not invalidate whole subtree";
+    }
+    if (!invalidation_set.InvalidatesFocused()) {
+      return AssertionFailure() << "should invalidate focused";
+    }
+    if (!ClassSet(invalidation_set).empty() ||
+        !IdSet(invalidation_set).empty() ||
+        !TagNameSet(invalidation_set).empty() ||
+        !AttributeSet(invalidation_set).empty() ||
+        !CustomPseudoNameSet(invalidation_set).empty()) {
+      return AssertionFailure() << "should have no other features: "
+                                << invalidation_set.ToString();
+    }
+    return AssertionSuccess();
+  }
+
+  AssertionResult HasOnlyFocusedInvalidation(
+      InvalidationSetVector& invalidation_sets) {
+    if (invalidation_sets.size() != 1u) {
+      return AssertionFailure() << "has " << invalidation_sets.size()
+                                << " invalidation set(s), should have 1";
+    }
+    return HasOnlyFocusedInvalidation(*invalidation_sets[0]);
+  }
+
   AssertionResult HasPartsInvalidation(
       InvalidationSetVector& invalidation_sets) {
     if (invalidation_sets.size() != 1u) {
@@ -625,6 +685,25 @@ class RuleFeatureSetTest : public testing::Test {
     }
     if (!invalidation_sets[0]->InvalidatesParts()) {
       return AssertionFailure() << "should invalidate parts";
+    }
+    return AssertionSuccess();
+  }
+
+  AssertionResult HasCustomPseudoNameInvalidation(
+      const char* pseudo_name,
+      InvalidationSetVector& invalidation_sets) {
+    if (invalidation_sets.size() != 1u) {
+      return AssertionFailure() << "has " << invalidation_sets.size()
+                                << " invalidation set(s), should have 1";
+    }
+    HashSet<AtomicString> custom_pseudo_names =
+        CustomPseudoNameSet(*invalidation_sets[0]);
+    if (custom_pseudo_names.size() != 1u) {
+      return AssertionFailure() << custom_pseudo_names.size() << " should be 1";
+    }
+    if (!custom_pseudo_names.Contains(AtomicString(pseudo_name))) {
+      return AssertionFailure()
+             << "should invalidate custom pseudo " << pseudo_name;
     }
     return AssertionSuccess();
   }
@@ -709,6 +788,8 @@ class RuleFeatureSetTest : public testing::Test {
   }
 
  protected:
+  Document& GetDocument() { return *document_; }
+
   test::TaskEnvironment task_environment_;
   ScopedNullExecutionContext execution_context_;
 
@@ -775,6 +856,269 @@ TEST_F(RuleFeatureSetTest, interleavedDescendantSibling6) {
   CollectInvalidationSetsForClass(invalidation_lists, "k");
   EXPECT_TRUE(HasClassInvalidation("p", invalidation_lists.descendants));
   EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+}
+
+TEST_F(RuleFeatureSetTest, FocusedDescendantFeature) {
+  const char* selectors[] = {".a :focus",
+                             ".a :focus-visible",
+                             ".a > :focus",
+                             ".a :focus:focus-visible",
+                             ".a :is(:focus, :focus-visible)",
+                             ".a :focus:not(.b)",
+                             ".a :focus:not(.b, .c .d)",
+                             ".a :focus::before",
+                             ".a :hover .b :focus",
+                             ".a :focus:hover",
+                             ".a :hover:focus"};
+  for (const char* selector : selectors) {
+    SCOPED_TRACE(selector);
+    ClearFeatures();
+    EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(selector));
+
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasOnlyFocusedInvalidation(invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoSelfInvalidation(invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+  }
+}
+
+TEST_F(RuleFeatureSetTest, OtherUserActionPseudoClassesNotFeatures) {
+  // Only focus changes unconditionally recalculate the style of the elements
+  // involved. Hover, active and focus-within changes rely on the AffectedBy*
+  // flags of the current style, which might not have been set if a non-matching
+  // rule was rejected by the bloom filter, so they can not be used as features.
+  const char* selectors[] = {".a :hover",
+                             ".a :active",
+                             ".a :focus-within",
+                             ".a :hover:active",
+                             ".a :is(:focus, :hover)",
+                             ".a :is(:hover, :focus-within)"};
+  for (const char* selector : selectors) {
+    SCOPED_TRACE(selector);
+    ClearFeatures();
+    EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(selector));
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasWholeSubtreeInvalidation(invalidation_lists.descendants));
+  }
+}
+
+TEST_F(RuleFeatureSetTest, FocusedFeatureNarrowedByOtherFeatures) {
+  // The focused feature is only used when the rightmost compound has no other
+  // feature.
+  const char* class_selectors[] = {".a .b:focus",          ".a :focus.b",
+                                   ".a :is(:focus).b",     ".a :is(.b):focus",
+                                   ".a :focus:is(.b, .c)", ".a :focus.b:hover"};
+  for (const char* selector : class_selectors) {
+    SCOPED_TRACE(selector);
+    ClearFeatures();
+    EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(selector));
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    ASSERT_EQ(1u, invalidation_lists.descendants.size());
+    EXPECT_FALSE(invalidation_lists.descendants[0]->InvalidatesFocused());
+    EXPECT_FALSE(invalidation_lists.descendants[0]->WholeSubtreeInvalid());
+    EXPECT_TRUE(ClassSet(*invalidation_lists.descendants[0])
+                    .Contains(AtomicString("b")));
+  }
+
+  ClearFeatures();
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a div:focus"));
+  InvalidationLists invalidation_lists;
+  CollectInvalidationSetsForClass(invalidation_lists, "a");
+  EXPECT_TRUE(HasTagNameInvalidation("div", invalidation_lists.descendants));
+  EXPECT_FALSE(invalidation_lists.descendants[0]->InvalidatesFocused());
+}
+
+TEST_F(RuleFeatureSetTest, FocusedFeatureInIsNarrowedByLaterFeatures) {
+  // Features relying on the focused state (from :is(:focus, .b)) are weaker
+  // than a plain class or id, even when combined with one.
+  struct {
+    const char* selector;
+    const char* expected_class;
+  } test_cases[] = {
+      {".a :is(:focus, .b).c", "c"},
+      {".a :is(:focus, .b):is(.c)", "c"},
+      {".a :is(:focus, .b):is(.c, .d)", "c"},
+      {".a .c:is(:focus, .b)", "c"},
+      {".a :is(.c, .d):is(:focus, .b)", "c"},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.selector);
+    ClearFeatures();
+    EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(test_case.selector));
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    ASSERT_EQ(1u, invalidation_lists.descendants.size());
+    const InvalidationSet& set = *invalidation_lists.descendants[0];
+    EXPECT_FALSE(set.InvalidatesFocused());
+    EXPECT_FALSE(set.WholeSubtreeInvalid());
+    EXPECT_TRUE(ClassSet(set).Contains(AtomicString(test_case.expected_class)));
+    EXPECT_FALSE(ClassSet(set).Contains(AtomicString("b")));
+  }
+
+  ClearFeatures();
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(".a :is(:focus, .b)#i"));
+  InvalidationLists invalidation_lists;
+  CollectInvalidationSetsForClass(invalidation_lists, "a");
+  EXPECT_TRUE(HasIdInvalidation("i", invalidation_lists.descendants));
+  EXPECT_FALSE(invalidation_lists.descendants[0]->InvalidatesFocused());
+}
+
+TEST_F(RuleFeatureSetTest, FocusedFeatureWithIsAndNot) {
+  // :is() with a mix of features: all of them are needed.
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a :is(:focus, .b)"));
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasClassInvalidation("b", invalidation_lists.descendants));
+    EXPECT_TRUE(invalidation_lists.descendants[0]->InvalidatesFocused());
+  }
+
+  // Negation or a universal alternative still needs the whole subtree.
+  const char* whole_subtree_selectors[] = {
+      ".a :not(:focus)", ".a :is(:focus, *)", ".a :where(:focus, :not(.b))"};
+  for (const char* selector : whole_subtree_selectors) {
+    SCOPED_TRACE(selector);
+    ClearFeatures();
+    EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(selector));
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasWholeSubtreeInvalidation(invalidation_lists.descendants));
+  }
+}
+
+TEST_F(RuleFeatureSetTest, FocusedFeatureAfterPseudoElement) {
+  // A pseudo-class after a pseudo-element describes the state of the
+  // pseudo-element, not of the originating element, so it can not be used as
+  // a feature for invalidating the originating element. This includes logical
+  // combinations after the pseudo-element.
+  const char* whole_subtree_selectors[] = {
+      ".a ::scroll-marker:focus", ".a ::scroll-marker:focus-visible",
+      ".a ::scroll-marker:is(:focus)",
+      ".a ::scroll-marker:where(:is(:focus-visible))",
+      ".a ::scroll-marker:where(:is(:focus, :focus-visible))"};
+  for (const char* selector : whole_subtree_selectors) {
+    SCOPED_TRACE(selector);
+    ClearFeatures();
+    EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(selector));
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasWholeSubtreeInvalidation(invalidation_lists.descendants));
+  }
+
+  // Before the pseudo-element, the pseudo-class applies to the originating
+  // element.
+  const char* originating_element_selectors[] = {
+      ".a :focus::scroll-marker", ".a :is(:focus)::scroll-marker",
+      ".a :where(:is(:focus))::scroll-marker"};
+  for (const char* selector : originating_element_selectors) {
+    SCOPED_TRACE(selector);
+    ClearFeatures();
+    EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(selector));
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasOnlyFocusedInvalidation(invalidation_lists.descendants));
+  }
+
+  // ::part() is matched against the part element itself, which is found via
+  // the part feature regardless of its state.
+  ClearFeatures();
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a ::part(p):focus"));
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasPartsInvalidation(invalidation_lists.descendants));
+    EXPECT_FALSE(invalidation_lists.descendants[0]->InvalidatesFocused());
+  }
+
+  // The argument of ::slotted() describes the slotted element, which is what
+  // the features are matched against.
+  const char* slotted_selectors[] = {".a ::slotted(:focus)",
+                                     ".a ::slotted(:is(:focus))"};
+  for (const char* selector : slotted_selectors) {
+    SCOPED_TRACE(selector);
+    ClearFeatures();
+    EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(selector));
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    ASSERT_EQ(1u, invalidation_lists.descendants.size());
+    EXPECT_TRUE(invalidation_lists.descendants[0]->InvalidatesSlotted());
+    EXPECT_TRUE(HasOnlyFocusedInvalidation(invalidation_lists.descendants));
+  }
+}
+
+TEST_F(RuleFeatureSetTest, FocusedSiblingFeature) {
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a ~ :focus"));
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.descendants));
+    ASSERT_EQ(1u, invalidation_lists.siblings.size());
+    const auto& sibling_set =
+        To<SiblingInvalidationSet>(*invalidation_lists.siblings[0]);
+    EXPECT_TRUE(HasOnlyFocusedInvalidation(sibling_set));
+    EXPECT_TRUE(sibling_set.InvalidatesSelf());
+    EXPECT_FALSE(sibling_set.SiblingDescendants());
+    EXPECT_EQ(SiblingInvalidationSet::kDirectAdjacentMax,
+              sibling_set.MaxDirectAdjacentSelectors());
+  }
+
+  ClearFeatures();
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a + .b :focus"));
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.descendants));
+    ASSERT_EQ(1u, invalidation_lists.siblings.size());
+    const auto& sibling_set =
+        To<SiblingInvalidationSet>(*invalidation_lists.siblings[0]);
+    EXPECT_TRUE(HasClassInvalidation("b", invalidation_lists.siblings));
+    EXPECT_FALSE(sibling_set.InvalidatesSelf());
+    ASSERT_TRUE(sibling_set.SiblingDescendants());
+    EXPECT_TRUE(HasOnlyFocusedInvalidation(*sibling_set.SiblingDescendants()));
+  }
+
+  ClearFeatures();
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a + :focus .b"));
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    ASSERT_EQ(1u, invalidation_lists.siblings.size());
+    const auto& sibling_set =
+        To<SiblingInvalidationSet>(*invalidation_lists.siblings[0]);
+    EXPECT_TRUE(HasOnlyFocusedInvalidation(sibling_set));
+    EXPECT_FALSE(sibling_set.InvalidatesSelf());
+    ASSERT_TRUE(sibling_set.SiblingDescendants());
+    EXPECT_FALSE(sibling_set.SiblingDescendants()->WholeSubtreeInvalid());
+    EXPECT_FALSE(sibling_set.SiblingDescendants()->InvalidatesFocused());
+    EXPECT_TRUE(ClassSet(*sibling_set.SiblingDescendants())
+                    .Contains(AtomicString("b")));
+  }
+}
+
+TEST_F(RuleFeatureSetTest, FocusKeyedInvalidationUnchanged) {
+  // The invalidation sets *keyed* by :focus, used when the focus itself
+  // changes, are not affected by the focused feature.
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a :focus"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(":focus .b"));
+  InvalidationLists invalidation_lists;
+  CollectInvalidationSetsForPseudoClass(invalidation_lists,
+                                        CSSSelector::kPseudoFocus);
+  EXPECT_TRUE(HasSelfInvalidation(invalidation_lists.descendants));
+  EXPECT_TRUE(HasClassInvalidation("b", invalidation_lists.descendants));
+  EXPECT_FALSE(invalidation_lists.descendants[0]->InvalidatesFocused());
+  EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+}
+
+TEST_F(RuleFeatureSetTest, FocusedFeatureDisabled) {
+  ScopedInvalidationSetFocusFeatureForTest disabled(false);
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a :focus"));
+  InvalidationLists invalidation_lists;
+  CollectInvalidationSetsForClass(invalidation_lists, "a");
+  EXPECT_TRUE(HasWholeSubtreeInvalidation(invalidation_lists.descendants));
 }
 
 TEST_F(RuleFeatureSetTest, anySibling) {
@@ -902,37 +1246,20 @@ TEST_F(RuleFeatureSetTest, tagName) {
   EXPECT_TRUE(HasTagNameInvalidation("e", invalidation_lists.descendants));
 }
 
-TEST_F(RuleFeatureSetTest, nonMatchingHost) {
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches, CollectFeatures(".a:host"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches, CollectFeatures("*:host(.a)"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches, CollectFeatures("*:host .a"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches, CollectFeatures("div :host .a"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches, CollectFeatures(":host:hover .a"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
-            CollectFeatures(":host:has(.b):hover .a"));
+TEST_F(RuleFeatureSetTest, mayMatchHostAndHostContext) {
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(":host"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(":has(.a):host"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(":has(.a):host .b"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(":has(.a):host:has(.b) .c"));
 
-  InvalidationLists invalidation_lists;
-  CollectInvalidationSetsForClass(invalidation_lists, "a");
-  EXPECT_TRUE(HasNoInvalidation(invalidation_lists.descendants));
-}
-
-TEST_F(RuleFeatureSetTest, nonMatchingHostContext) {
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
-            CollectFeatures(".a:host-context(*)"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
-            CollectFeatures("*:host-context(.a)"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
-            CollectFeatures("*:host-context(*) .a"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
-            CollectFeatures("div :host-context(div) .a"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
-            CollectFeatures(":host-context(div):hover .a"));
-  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
-            CollectFeatures(":host-context(div):has(.b):hover .a"));
-
-  InvalidationLists invalidation_lists;
-  CollectInvalidationSetsForClass(invalidation_lists, "a");
-  EXPECT_TRUE(HasNoInvalidation(invalidation_lists.descendants));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(":host-context(div)"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(":has(.a):host-context(div)"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(":has(.a):host-context(div) .b"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(":has(.a):host-context(div):has(.b) .c"));
 }
 
 TEST_F(RuleFeatureSetTest, emptyIsWhere) {
@@ -1734,6 +2061,245 @@ TEST_F(RuleFeatureSetTest,
   }
 }
 
+TEST_F(RuleFeatureSetTest, InvalidatesHasWithAttributeAtNonSubjectPosition) {
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(".a:has([b=\"c\"]) .d"));
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasClassInvalidation("d", invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_FALSE(NeedsHasInvalidationForClass("a"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForAttribute(
+        invalidation_lists,
+        QualifiedName(g_empty_atom, AtomicString("b"), g_empty_atom));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_TRUE(NeedsHasInvalidationForAttribute("b"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "d");
+    EXPECT_TRUE(HasSelfInvalidation(invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_FALSE(NeedsHasInvalidationForClass("d"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForPseudoClass(invalidation_lists,
+                                          CSSSelector::kPseudoHas);
+    EXPECT_EQ(1u, invalidation_lists.descendants.size());
+    EXPECT_TRUE(HasClassInvalidation("d", invalidation_lists.descendants));
+    EXPECT_FALSE(invalidation_lists.descendants[0]->TreeBoundaryCrossing());
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+  }
+
+  {
+    Element* element = MakeGarbageCollected<HTMLDivElement>(GetDocument());
+    EXPECT_FALSE(NeedsHasInvalidationForInsertedOrRemovedElement(*element));
+
+    element->setAttribute(
+        QualifiedName(g_empty_atom, AtomicString("e"), g_empty_atom),
+        AtomicString("f"));
+    EXPECT_TRUE(NeedsHasInvalidationForInsertedOrRemovedElement(*element));
+  }
+}
+
+TEST_F(RuleFeatureSetTest, InvalidatesHasWithIdAttributeAtNonSubjectPosition) {
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(".a:has([id=\"b\"]) .c"));
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasClassInvalidation("c", invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_FALSE(NeedsHasInvalidationForClass("a"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForAttribute(
+        invalidation_lists,
+        QualifiedName(g_empty_atom, AtomicString("id"), g_empty_atom));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_TRUE(NeedsHasInvalidationForAttribute("id"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "c");
+    EXPECT_TRUE(HasSelfInvalidation(invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_FALSE(NeedsHasInvalidationForClass("c"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForPseudoClass(invalidation_lists,
+                                          CSSSelector::kPseudoHas);
+    EXPECT_EQ(1u, invalidation_lists.descendants.size());
+    EXPECT_TRUE(HasClassInvalidation("c", invalidation_lists.descendants));
+    EXPECT_FALSE(invalidation_lists.descendants[0]->TreeBoundaryCrossing());
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+  }
+
+  {
+    Element* element = MakeGarbageCollected<HTMLDivElement>(GetDocument());
+    EXPECT_FALSE(NeedsHasInvalidationForInsertedOrRemovedElement(*element));
+
+    element->setAttribute(html_names::kIdAttr, AtomicString("f"));
+    EXPECT_TRUE(NeedsHasInvalidationForInsertedOrRemovedElement(*element));
+  }
+}
+
+TEST_F(RuleFeatureSetTest,
+       InvalidatesHasWithClassAttributeAtNonSubjectPosition) {
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(".a:has([class=\"b\"]) .c"));
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "a");
+    EXPECT_TRUE(HasClassInvalidation("c", invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_FALSE(NeedsHasInvalidationForClass("a"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForAttribute(
+        invalidation_lists,
+        QualifiedName(g_empty_atom, AtomicString("class"), g_empty_atom));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_TRUE(NeedsHasInvalidationForAttribute("class"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForClass(invalidation_lists, "c");
+    EXPECT_TRUE(HasSelfInvalidation(invalidation_lists.descendants));
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+    EXPECT_FALSE(NeedsHasInvalidationForClass("c"));
+  }
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForPseudoClass(invalidation_lists,
+                                          CSSSelector::kPseudoHas);
+    EXPECT_EQ(1u, invalidation_lists.descendants.size());
+    EXPECT_TRUE(HasClassInvalidation("c", invalidation_lists.descendants));
+    EXPECT_FALSE(invalidation_lists.descendants[0]->TreeBoundaryCrossing());
+    EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
+  }
+
+  {
+    Element* element = MakeGarbageCollected<HTMLDivElement>(GetDocument());
+    EXPECT_FALSE(NeedsHasInvalidationForInsertedOrRemovedElement(*element));
+
+    element->setAttribute(html_names::kClassAttr, AtomicString("f"));
+    EXPECT_TRUE(NeedsHasInvalidationForInsertedOrRemovedElement(*element));
+  }
+}
+
+TEST_F(RuleFeatureSetTest, NeedsHasInvalidationForPseudoClass) {
+  ScopedCSSMediaElementPseudosForTest scoped_media_pseudos(true);
+
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoStateChange());
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoActive));
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoHover));
+
+  // Exercise pseudo-classes spanning all three 64-bit words of
+  // PseudosInHasArgument ([0..63], [64..127], and [128..172]), including the
+  // kFirstPseudoType (kPseudoActive == 0) boundary and nested :is() selectors.
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a:has(:active)"));
+  EXPECT_TRUE(NeedsHasInvalidationForPseudoStateChange());
+  EXPECT_TRUE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoActive));
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoHover));
+
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(".a:has(:is(:focus .b))"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a:has(:defined)"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(".a:has(:popover-open)"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(".a:has(:volume-locked)"));
+
+  EXPECT_TRUE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoFocus));
+  EXPECT_TRUE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoDefined));
+  EXPECT_TRUE(
+      NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoPopoverOpen));
+  EXPECT_TRUE(
+      NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoVolumeLocked));
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoChecked));
+
+  // :visited and :scope inside :has() are intentionally ignored.
+  ClearFeatures();
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoStateChange());
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a:has(:visited)"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch, CollectFeatures(".a:has(:scope)"));
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoStateChange());
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoVisited));
+  EXPECT_FALSE(NeedsHasInvalidationForPseudoClass(CSSSelector::kPseudoScope));
+
+  // Verify RuleFeatureSet::Merge, equality, and Clear.
+  ClearFeatures();
+  RuleFeatureSet local1;
+  CollectFeatures(".a:has(:active)");
+  MergeInto(local1);
+  ClearFeatures();
+
+  RuleFeatureSet local2;
+  CollectFeatures(".a:has(:popover-open)");
+  MergeInto(local2);
+  ClearFeatures();
+
+  RuleFeatureSet merged;
+  merged.Merge(local1);
+  EXPECT_NE(merged, local2);
+  merged.Merge(local2);
+
+  RuleFeatureSet combined;
+  CollectFeatures(".a:has(:active)");
+  CollectFeatures(".a:has(:popover-open)");
+  MergeInto(combined);
+  ClearFeatures();
+
+  EXPECT_EQ(merged, combined);
+  EXPECT_TRUE(
+      merged.GetRuleInvalidationData().NeedsHasInvalidationForPseudoClass(
+          CSSSelector::kPseudoActive));
+  EXPECT_TRUE(
+      merged.GetRuleInvalidationData().NeedsHasInvalidationForPseudoClass(
+          CSSSelector::kPseudoPopoverOpen));
+
+  merged.Clear();
+  EXPECT_FALSE(merged.GetRuleInvalidationData()
+                   .NeedsHasInvalidationForPseudoStateChange());
+}
+
+TEST_F(RuleFeatureSetTest, invalidatesCustomPseudo) {
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(":hover::-webkit-slider-thumb"));
+
+  {
+    InvalidationLists invalidation_lists;
+    CollectInvalidationSetsForPseudoClass(invalidation_lists,
+                                          CSSSelector::kPseudoHover);
+    EXPECT_TRUE(HasCustomPseudoNameInvalidation(
+        "-webkit-slider-thumb", invalidation_lists.descendants));
+  }
+}
+
 TEST_F(RuleFeatureSetTest, MediaQueryResultFlagsEquality) {
   RuleFeatureSet empty;
 
@@ -2039,7 +2605,7 @@ RefTestData ref_scope_equal_test_data[] = {
     {"@scope (.a, .b) to (.c, .d) { div {} }",
      ":is(.a, .b, .c, .d) div, :is(.a, .b):is(.c, .d):is(div) {}"},
 
-    // TODO(crbug.com/1280240): Many of the following tests current expect
+    // TODO(crbug.com/40208848): Many of the following tests currently expect
     // whole-subtree invalidation, because we don't extract any features from
     // :scope. That should be improved.
 
@@ -2053,15 +2619,15 @@ RefTestData ref_scope_equal_test_data[] = {
     {"@scope (.a, .b) { @scope (.c, :scope .d) { .e {} } }",
      ":is(.a, .b):is(.c, .d) .e, :is(.a, .b):is(.c, .d):is(.e) {}"},
 
-    // &
-    {"@scope (.a) { & {} }", ".a .a {}"},
-    {"@scope (.a) { .b & {} }", ".b .a, .a .a {}"},
-    {"@scope (.a, .b) { & {} }", ":is(.a, .b) :is(.a, .b) {}"},
+    // & - Expectations are identical to the explicit :scope block:
+    {"@scope (.a) { & {} }", ".a *, .a {}"},
+    {"@scope (.a) { .b & {} }", ".a :is(.b *), .b .a {}"},
+    {"@scope (.a, .b) { & {} }", ":is(.a, .b) *, :is(.a, .b) {}"},
 
+    {"@scope (.a) to (&) { .b {} }", ".a .b, .a.b {}"},
+    {"@scope (.a) to (&) { & {} }", ".a *, .a {}"},
     {"@scope (.a, .b) { @scope (.c, & .d) { .e {} } }",
-     ":is(.a, .b, .c, .d) .e, :is(.a, .b), :is(.c, .d) {}"},
-    {"@scope (.a) to (&) { .b {} }", ".a .b, .a {}"},
-    {"@scope (.a) to (&) { & {} }", ".a .a {}"},
+     ":is(.a, .b):is(.c, .d) .e, :is(.a, .b):is(.c, .d):is(.e) {}"},
 
     // Nested @scopes
     {"@scope (.a, .b) { @scope (.c, .d) { .e {} } }",
@@ -2854,8 +3420,7 @@ TEST_F(RuleFeatureSetTest, NestedSelector) {
   base::span<CSSSelector> selector_vector = CSSParser::ParseSelector(
       StrictCSSParserContext(SecureContextMode::kInsecureContext),
       CSSNestingType::kNone,
-      /*parent_rule_for_nesting=*/nullptr, /*is_within_scope=*/false, nullptr,
-      ".a, .b", arena);
+      /*parent_rule_for_nesting=*/nullptr, nullptr, ".a, .b", arena);
   auto* parent_rule = StyleRule::Create(
       selector_vector,
       MakeGarbageCollected<MutableCSSPropertyValueSet>(kHTMLStandardMode));
@@ -2961,6 +3526,49 @@ TEST_F(RuleFeatureSetTest, NestingSelectorPointingToScopeInsideHas) {
     EXPECT_TRUE(HasSelfInvalidation(invalidation_lists.descendants));
     EXPECT_TRUE(HasNoInvalidation(invalidation_lists.siblings));
   }
+}
+
+TEST_F(RuleFeatureSetTest, NestingSelectorInsideHasPointingToPart) {
+  Document* document =
+      Document::CreateForTest(execution_context_.GetExecutionContext());
+  auto* parent_rule = DynamicTo<StyleRule>(
+      css_test_helpers::ParseRule(*document, "::part(foo) {}"));
+  ASSERT_TRUE(parent_rule);
+
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            CollectFeatures(":has(&)", CSSNestingType::kNesting,
+                            /*parent_rule_for_nesting=*/parent_rule));
+}
+
+TEST_F(RuleFeatureSetTest, PseudoElementInParentPseudoPreMatch) {
+  Document* document =
+      Document::CreateForTest(execution_context_.GetExecutionContext());
+
+  auto collect_nested_features = [&](String outer_rule) {
+    auto* parent_rule_for_nesting = DynamicTo<StyleRule>(
+        css_test_helpers::ParseRule(*document, outer_rule));
+    CHECK(parent_rule_for_nesting);
+    return CollectFeatures("&", CSSNestingType::kNesting,
+                           parent_rule_for_nesting);
+  };
+
+  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
+            collect_nested_features("::before {}"));
+  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
+            collect_nested_features("::after {}"));
+  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
+            collect_nested_features("::placeholder {}"));
+  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
+            collect_nested_features("::before, ::after {}"));
+  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
+            collect_nested_features("::before, ::after {}"));
+  EXPECT_EQ(SelectorPreMatch::kNeverMatches,
+            collect_nested_features("::before, ::placeholder {}"));
+
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            collect_nested_features("::before, .a {}"));
+  EXPECT_EQ(SelectorPreMatch::kMayMatch,
+            collect_nested_features(".a, ::before {}"));
 }
 
 }  // namespace blink

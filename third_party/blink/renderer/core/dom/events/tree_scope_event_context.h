@@ -40,6 +40,7 @@ namespace blink {
 class ContainerNode;
 class EventPath;
 class EventTarget;
+class PointerEventContext;
 template <typename NodeType>
 class StaticNodeTypeList;
 using StaticNodeList = StaticNodeTypeList<Node>;
@@ -66,7 +67,12 @@ class CORE_EXPORT TreeScopeEventContext final
   }
   TouchEventContext& EnsureTouchEventContext();
 
-  HeapVector<Member<EventTarget>>& EnsureEventPath(EventPath&);
+  PointerEventContext* GetPointerEventContext() const {
+    return pointer_event_context_.Get();
+  }
+  PointerEventContext& EnsurePointerEventContext();
+
+  GCedHeapVector<Member<EventTarget>>& EnsureEventPath(EventPath&);
 
   bool IsInclusiveAncestorOf(const TreeScopeEventContext&) const;
   bool IsDescendantOf(const TreeScopeEventContext&) const;
@@ -93,8 +99,9 @@ class CORE_EXPORT TreeScopeEventContext final
   Member<TreeScope> tree_scope_;
   Member<EventTarget> target_;
   Member<EventTarget> related_target_;
-  Member<HeapVector<Member<EventTarget>>> event_path_;
+  Member<GCedHeapVector<Member<EventTarget>>> event_path_;
   Member<TouchEventContext> touch_event_context_;
+  Member<PointerEventContext> pointer_event_context_;
   Member<TreeScopeEventContext> containing_closed_shadow_tree_;
 
   HeapVector<Member<TreeScopeEventContext>> children_;
@@ -109,8 +116,7 @@ inline void TreeScopeEventContext::CheckReachableNode(EventTarget& target) {
   // FIXME: Checks also for SVG elements.
   if (target.ToNode()->IsSVGElement())
     return;
-  DCHECK(target.ToNode()->GetTreeScope().IsInclusiveAncestorTreeScopeOf(
-      GetTreeScope()));
+  DCHECK(target.ToNode()->GetTreeScope().IsInclusiveAncestorOf(GetTreeScope()));
 }
 #else
 inline void TreeScopeEventContext::CheckReachableNode(EventTarget&) {}

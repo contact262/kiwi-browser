@@ -4,7 +4,6 @@
 
 #include "content/public/common/content_switch_dependent_feature_overrides.h"
 
-#include "components/attribution_reporting/features.h"
 #include "content/common/features.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switches.h"
@@ -36,23 +35,11 @@ GetSwitchDependentFeatureOverrides(const base::CommandLine& command_line) {
       {switches::kEnableExperimentalWebPlatformFeatures,
        std::cref(features::kDocumentPolicyNegotiation),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-#if BUILDFLAG(ENABLE_REPORTING)
-      {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(net::features::kDocumentReporting),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-#endif  // BUILDFLAG(ENABLE_REPORTING)
       {switches::kEnableExperimentalWebPlatformFeatures,
        std::cref(features::kExperimentalContentSecurityPolicyFeatures),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
       {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(blink::features::kDocumentPictureInPictureAPI),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnableExperimentalWebPlatformFeatures,
        std::cref(features::kOriginIsolationHeader),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(
-           blink::features::kDocumentPolicyIncludeJSCallStacksInCrashReports),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
       {switches::kEnableExperimentalWebPlatformFeatures,
        std::cref(features::kEnableCanvas2DLayers),
@@ -64,25 +51,34 @@ GetSwitchDependentFeatureOverrides(const base::CommandLine& command_line) {
        std::cref(features::kCriticalClientHint),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
       {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(net::features::kSchemefulSameSite),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(features::kBlockInsecurePrivateNetworkRequests),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(features::kBlockInsecurePrivateNetworkRequestsFromPrivate),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(features::kBlockInsecurePrivateNetworkRequestsFromUnknown),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(features::kPrivateNetworkAccessRespectPreflightResults),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnableExperimentalWebPlatformFeatures,
        std::cref(net::features::kThirdPartyStoragePartitioning),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
       {switches::kEnableExperimentalWebPlatformFeatures,
-       std::cref(blink::features::kPartitionedPopins),
+       std::cref(network::features::kCookieIndicesHeader),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalWebPlatformFeatures,
+       std::cref(features::kPrefetchCookieIndices),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalWebPlatformFeatures,
+       std::cref(net::features::kHstsTopLevelNavigationsOnly),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalWebPlatformFeatures,
+       std::cref(blink::features::kGlobalPrivacyControlApi),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalWebPlatformFeatures,
+       std::cref(blink::features::kSpecCompliantXmlMimeTypes),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalWebPlatformFeatures,
+       std::cref(blink::features::kPermissionsPolicyForSharedWorkers),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalWebPlatformFeatures,
+       std::cref(blink::features::kCapabilityDelegationPopup),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalWebPlatformFeatures,
+       std::cref(features::kDeviceBoundSessionJsApi),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalWebPlatformFeatures,
+       std::cref(blink::features::kWebMCPWaitForToolsUntil),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
 
       // Overrides for --enable-experimental-cookie-features.
@@ -98,6 +94,9 @@ GetSwitchDependentFeatureOverrides(const base::CommandLine& command_line) {
       {switches::kEnableExperimentalCookieFeatures,
        std::cref(net::features::kEnableSchemeBoundCookies),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+      {switches::kEnableExperimentalCookieFeatures,
+       std::cref(net::features::kDisallowNonAsciiCookies),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
 
       // Test behavior for third-party cookie phaseout.
       {network::switches::kTestThirdPartyCookiePhaseout,
@@ -107,16 +106,13 @@ GetSwitchDependentFeatureOverrides(const base::CommandLine& command_line) {
        std::cref(net::features::kThirdPartyStoragePartitioning),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
 
-      // Overrides for --isolation-by-default.
-      {switches::kIsolationByDefault,
-       std::cref(features::kEmbeddingRequiresOptIn),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kIsolationByDefault,
-       std::cref(network::features::kCrossOriginOpenerPolicyByDefault),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-
       // Overrides for headless
       {::switches::kHeadless, std::cref(blink::features::kPaintHolding),
+       base::FeatureList::OVERRIDE_DISABLE_FEATURE},
+
+      // Overrides for disable-ignore-duplicate-navs-for-testing.
+      {switches::kDisableIgnoreDuplicateNavsForTesting,
+       std::cref(features::kIgnoreDuplicateNavs),
        base::FeatureList::OVERRIDE_DISABLE_FEATURE},
 
       // Override for --reduce-user-agent-minor-version.
@@ -124,14 +120,14 @@ GetSwitchDependentFeatureOverrides(const base::CommandLine& command_line) {
        std::cref(blink::features::kReduceUserAgentMinorVersion),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
 
-      // Override for --reduce-user-agent-platform-oscpu.
-      {switches::kReduceUserAgentPlatformOsCpu,
-       std::cref(blink::features::kReduceUserAgentPlatformOsCpu),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-
       // Override for --reduce-accept-language.
       {switches::kReduceAcceptLanguage,
        std::cref(network::features::kReduceAcceptLanguage),
+       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
+
+      // Override for --reduce-accept-language-http.
+      {switches::kReduceAcceptLanguageHTTP,
+       std::cref(network::features::kReduceAcceptLanguageHTTP),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
 
       // Override for --privacy-sandbox-ads-apis. See also chrome layer
@@ -140,34 +136,13 @@ GetSwitchDependentFeatureOverrides(const base::CommandLine& command_line) {
        std::cref(features::kPrivacySandboxAdsAPIsOverride),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
       {switches::kEnablePrivacySandboxAdsApis,
-       std::cref(blink::features::kInterestGroupStorage),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnablePrivacySandboxAdsApis,
-       std::cref(blink::features::kFledge),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnablePrivacySandboxAdsApis,
-       std::cref(blink::features::kBiddingAndScoringDebugReportingAPI),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnablePrivacySandboxAdsApis,
        std::cref(blink::features::kAllowURNsInIframes),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
       {switches::kEnablePrivacySandboxAdsApis,
-       std::cref(blink::features::kBrowsingTopics),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnablePrivacySandboxAdsApis,
-       std::cref(attribution_reporting::features::kConversionMeasurement),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnablePrivacySandboxAdsApis,
-       std::cref(network::features::kAttributionReportingCrossAppWeb),
+       std::cref(network::features::kBrowsingTopics),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
       {switches::kEnablePrivacySandboxAdsApis,
        std::cref(blink::features::kFencedFrames),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnablePrivacySandboxAdsApis,
-       std::cref(blink::features::kSharedStorageAPI),
-       base::FeatureList::OVERRIDE_ENABLE_FEATURE},
-      {switches::kEnablePrivacySandboxAdsApis,
-       std::cref(blink::features::kPrivateAggregationApi),
        base::FeatureList::OVERRIDE_ENABLE_FEATURE},
   };
 

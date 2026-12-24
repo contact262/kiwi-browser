@@ -30,9 +30,11 @@
 
 #include "third_party/blink/renderer/core/page/chrome_client_impl.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
 #include "base/test/scoped_feature_list.h"
 #include "cc/trees/layer_tree_host.h"
@@ -40,14 +42,16 @@
 #include "services/network/public/mojom/web_sandbox_flags.mojom-blink.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
-#include "third_party/blink/public/common/permissions_policy/permissions_policy.h"
 #include "third_party/blink/public/mojom/choosers/color_chooser.mojom-blink.h"
+#include "third_party/blink/public/web/web_autofill_client.h"
 #include "third_party/blink/public/web/web_autofill_state.h"
+#include "third_party/blink/public/web/web_form_related_change_type.h"
 #include "third_party/blink/public/web/web_local_frame.h"
 #include "third_party/blink/public/web/web_local_frame_client.h"
 #include "third_party/blink/public/web/web_testing_support.h"
 #include "third_party/blink/public/web/web_view.h"
 #include "third_party/blink/public/web/web_view_client.h"
+#include "third_party/blink/renderer/core/editing/commands/typing_command.h"
 #include "third_party/blink/renderer/core/exported/web_view_impl.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
@@ -70,8 +74,8 @@
 #include "third_party/blink/renderer/core/page/scoped_page_pauser.h"
 #include "third_party/blink/renderer/core/script/classic_script.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
+#include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/language.h"
-#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
 
 // To avoid conflicts with the CreateWindow macro from the Windows SDK...
@@ -86,9 +90,10 @@ namespace blink {
 namespace {
 class FakeChromeClientForAutofill : public EmptyChromeClient {
  public:
-  void JavaScriptChangedValue(HTMLFormControlElement& element,
-                              const String& old_value,
-                              bool was_autofilled) override {
+  void JavaScriptSetValue(HTMLFormControlElement& element,
+                          const String& old_value,
+                          bool was_autofilled,
+                          bool value_changed) override {
     last_notification_ = {element.GetIdAttribute().Utf8(), old_value.Utf8()};
   }
   std::vector<std::string> GetAndResetLastEvent() {
@@ -106,11 +111,11 @@ class ViewCreatingClient : public frame_test_helpers::TestWebFrameClient {
       const WebURLRequest&,
       const WebWindowFeatures&,
       const WebString& name,
+      const gfx::Rect& requested_screen_rect,
       WebNavigationPolicy,
       network::mojom::blink::WebSandboxFlags,
       const SessionStorageNamespaceId&,
       bool& consumed_user_gesture,
-      const std::optional<Impression>&,
       const std::optional<WebPictureInPictureWindowOptions>&,
       const WebURL& creator_base_url) override {
     return web_view_helper_.InitializeWithOpener(Frame());
@@ -132,14 +137,14 @@ class CreateWindowTest : public testing::Test {
   test::TaskEnvironment task_environment_;
   ViewCreatingClient web_frame_client_;
   frame_test_helpers::WebViewHelper helper_;
-  WebViewImpl* web_view_;
-  WebLocalFrame* main_frame_;
+  raw_ptr<WebViewImpl, UnprotectedInRelease | DanglingUntriaged> web_view_;
+  raw_ptr<WebLocalFrame, UnprotectedInRelease | DanglingUntriaged> main_frame_;
   Persistent<ChromeClientImpl> chrome_client_impl_;
 };
 
 TEST_F(CreateWindowTest, CreateWindowFromPausedPage) {
   ScopedPagePauser pauser;
-  LocalFrame* frame = To<WebLocalFrameImpl>(main_frame_)->GetFrame();
+  LocalFrame* frame = To<WebLocalFrameImpl>(main_frame_.get())->GetFrame();
   FrameLoadRequest request(frame->DomWindow(), ResourceRequest());
   request.SetNavigationPolicy(kNavigationPolicyNewForegroundTab);
   WebWindowFeatures features;
@@ -222,6 +227,7 @@ class FakeColorChooserClient : public GarbageCollected<FakeColorChooserClient>,
     return gfx::Rect();
   }
   Color CurrentColor() override { return Color(); }
+  bool ShouldShowAlpha() const override { return false; }
   bool ShouldShowSuggestions() const override { return false; }
   Vector<mojom::blink::ColorSuggestionPtr> Suggestions() const override {
     return Vector<mojom::blink::ColorSuggestionPtr>();
@@ -307,7 +313,7 @@ class PagePopupSuppressionTest : public testing::Test {
  protected:
   test::TaskEnvironment task_environment_;
   frame_test_helpers::WebViewHelper helper_;
-  WebViewImpl* web_view_;
+  raw_ptr<WebViewImpl, UnprotectedInRelease | DanglingUntriaged> web_view_;
   Persistent<WebLocalFrameImpl> main_frame_;
   Persistent<ChromeClientImpl> chrome_client_impl_;
   Persistent<FakeColorChooserClient> color_chooser_client_;
@@ -329,6 +335,7 @@ class MockFileChooserClient : public GarbageCollected<MockFileChooserClient>,
   // FilesChosen() and WillOpenPopup() are never called in the test.
   void FilesChosen(FileChooserFileInfoList, const base::FilePath&) override {}
   void WillOpenPopup() override {}
+  void FileChooserCanceled() override {}
 
   LocalFrame* FrameOrNull() const override { return frame_.Get(); }
 
@@ -345,7 +352,7 @@ class FileChooserQueueTest : public testing::Test {
 
   test::TaskEnvironment task_environment_;
   frame_test_helpers::WebViewHelper helper_;
-  WebViewImpl* web_view_;
+  raw_ptr<WebViewImpl, UnprotectedInRelease | DanglingUntriaged> web_view_;
   Persistent<ChromeClientImpl> chrome_client_impl_;
 };
 
@@ -504,31 +511,188 @@ TEST_F(AutofillChromeClientTest, NotificationsOfJavaScriptChangesDuringFill) {
   // JavaScript edits the value later. A common usecase is that we fill a
   // credit card as a sequence of digits and the website inserts spaces to
   // group the digits into blocks of four.
-  // When the feature AllowJavaScriptToResetAutofillState is enabled, we expect
-  // the opposite since this feature experiments with changing the product
-  // decision.
-  EXPECT_EQ(
-      text_element->GetAutofillState() == WebAutofillState::kAutofilled,
-      !RuntimeEnabledFeatures::AllowJavaScriptToResetAutofillStateEnabled());
+  EXPECT_EQ(text_element->GetAutofillState(), WebAutofillState::kAutofilled);
   EXPECT_THAT(chrome_client_->GetAndResetLastEvent(),
               ::testing::ElementsAre("text", "autofilled_text"));
 
   textarea_element->SetAutofillValue("autofilled_textarea");
   EXPECT_THAT(textarea_element->Value(), Eq("overridden"));
-  EXPECT_EQ(
-      textarea_element->GetAutofillState() == WebAutofillState::kAutofilled,
-      !RuntimeEnabledFeatures::AllowJavaScriptToResetAutofillStateEnabled());
+  EXPECT_EQ(textarea_element->GetAutofillState(),
+            WebAutofillState::kAutofilled);
   EXPECT_THAT(chrome_client_->GetAndResetLastEvent(),
               ::testing::ElementsAre("textarea", "autofilled_textarea"));
 
   select_element->SetAutofillValue("autofilled_select",
                                    WebAutofillState::kAutofilled);
   EXPECT_THAT(select_element->Value(), Eq("overridden"));
-  EXPECT_EQ(
-      select_element->GetAutofillState() == WebAutofillState::kAutofilled,
-      !RuntimeEnabledFeatures::AllowJavaScriptToResetAutofillStateEnabled());
+  EXPECT_EQ(select_element->GetAutofillState(), WebAutofillState::kAutofilled);
   EXPECT_THAT(chrome_client_->GetAndResetLastEvent(),
               ::testing::ElementsAre("select", "autofilled_select"));
+}
+
+class MockWebAutofillClient : public WebAutofillClient {
+ public:
+  bool IsAutofillableElement(const WebFormControlElement&) const override {
+    return is_autofillable_;
+  }
+  void SetIsAutofillable(bool is_autofillable) {
+    is_autofillable_ = is_autofillable;
+  }
+
+  void TextFieldValueChanged(const WebFormControlElement& element) override {
+    ++text_field_value_changed_count_;
+    last_element_ = element;
+  }
+  int text_field_value_changed_count() const {
+    return text_field_value_changed_count_;
+  }
+
+  void DidChangeFormRelatedElementDynamically(
+      WebFormRelatedChangeType,
+      std::optional<mojom::FormControlType> form_control_type,
+      base::FunctionRef<WebElement()> element) override {
+    last_form_control_type_ = form_control_type;
+    last_element_ = element();
+  }
+  const std::optional<mojom::FormControlType>& last_form_control_type() const {
+    return last_form_control_type_;
+  }
+  const WebElement& last_element() const { return last_element_; }
+
+ private:
+  bool is_autofillable_ = false;
+  int text_field_value_changed_count_ = 0;
+  std::optional<mojom::FormControlType> last_form_control_type_;
+  WebElement last_element_;
+};
+
+class ChromeClientImplAutofillTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    web_view_ = helper_.Initialize();
+    main_frame_ = helper_.LocalMainFrame();
+    chrome_client_impl_ =
+        To<ChromeClientImpl>(&web_view_->GetPage()->GetChromeClient());
+  }
+
+  test::TaskEnvironment task_environment_;
+  frame_test_helpers::WebViewHelper helper_;
+  raw_ptr<WebViewImpl, UnprotectedInRelease | DanglingUntriaged> web_view_;
+  raw_ptr<WebLocalFrame, UnprotectedInRelease | DanglingUntriaged> main_frame_;
+  Persistent<ChromeClientImpl> chrome_client_impl_;
+};
+
+TEST_F(ChromeClientImplAutofillTest, IsAutofillableElement) {
+  frame_test_helpers::LoadHTMLString(
+      main_frame_, "<body><input id=input></body>", blink::WebURL());
+  auto* web_frame = To<WebLocalFrameImpl>(main_frame_.get());
+  MockWebAutofillClient mock_autofill_client;
+  web_frame->SetAutofillClient(&mock_autofill_client);
+
+  Document* document = web_frame->GetFrame()->GetDocument();
+  auto* input = To<HTMLFormControlElement>(
+      document->getElementById(AtomicString("input")));
+  ASSERT_NE(input, nullptr);
+
+  mock_autofill_client.SetIsAutofillable(false);
+  EXPECT_FALSE(chrome_client_impl_->IsAutofillableElement(*input));
+
+  mock_autofill_client.SetIsAutofillable(true);
+  EXPECT_TRUE(chrome_client_impl_->IsAutofillableElement(*input));
+
+  web_frame->SetAutofillClient(nullptr);
+}
+
+TEST_F(ChromeClientImplAutofillTest, DidChangeFormRelatedElementDynamically) {
+  frame_test_helpers::LoadHTMLString(
+      main_frame_,
+      "<body><input id=input type=checkbox><form id=form></form>"
+      "<input id=password type=password>",
+      blink::WebURL());
+  auto* web_frame = To<WebLocalFrameImpl>(main_frame_.get());
+  MockWebAutofillClient mock_autofill_client;
+  web_frame->SetAutofillClient(&mock_autofill_client);
+
+  LocalFrame* frame = web_frame->GetFrame();
+  Document* document = frame->GetDocument();
+  auto* input =
+      To<HTMLElement>(document->getElementById(AtomicString("input")));
+  auto* form = To<HTMLElement>(document->getElementById(AtomicString("form")));
+  auto* password =
+      To<HTMLInputElement>(document->getElementById(AtomicString("password")));
+
+  chrome_client_impl_->DidChangeFormRelatedElementDynamically(
+      frame, input, WebFormRelatedChangeType::kAdd);
+  EXPECT_EQ(mock_autofill_client.last_form_control_type(),
+            mojom::FormControlType::kInputCheckbox);
+  EXPECT_EQ(mock_autofill_client.last_element(), WebElement(input));
+
+  chrome_client_impl_->DidChangeFormRelatedElementDynamically(
+      frame, form, WebFormRelatedChangeType::kAdd);
+  EXPECT_EQ(mock_autofill_client.last_form_control_type(), std::nullopt);
+  EXPECT_EQ(mock_autofill_client.last_element(), WebElement(form));
+
+  // The client is told FormControlTypeForAutofill(): a text field that was a
+  // password field still counts as one.
+  password->setType(input_type_names::kText);
+  ASSERT_EQ(password->FormControlType(), mojom::FormControlType::kInputText);
+  chrome_client_impl_->DidChangeFormRelatedElementDynamically(
+      frame, password, WebFormRelatedChangeType::kAdd);
+  EXPECT_EQ(mock_autofill_client.last_form_control_type(),
+            mojom::FormControlType::kInputPassword);
+  EXPECT_EQ(mock_autofill_client.last_element(), WebElement(password));
+
+  web_frame->SetAutofillClient(nullptr);
+}
+
+TEST_F(ChromeClientImplAutofillTest, DidChangeValueInTextField) {
+  frame_test_helpers::LoadHTMLString(
+      main_frame_,
+      "<body><input id=input type=email><textarea id=textarea></textarea>"
+      "</body>",
+      blink::WebURL());
+  auto* web_frame = To<WebLocalFrameImpl>(main_frame_.get());
+  MockWebAutofillClient mock_autofill_client;
+  web_frame->SetAutofillClient(&mock_autofill_client);
+
+  Document* document = web_frame->GetFrame()->GetDocument();
+  auto* input =
+      To<HTMLInputElement>(document->getElementById(AtomicString("input")));
+  auto* textarea = To<HTMLTextAreaElement>(
+      document->getElementById(AtomicString("textarea")));
+  ASSERT_NE(input, nullptr);
+  ASSERT_NE(textarea, nullptr);
+
+  // Value changes caused by document.execCommand should not notify the
+  // autofill client as user text field edits.
+  input->Focus();
+  ASSERT_TRUE(document->execCommand("insertText", false, "sample@example.com",
+                                    ASSERT_NO_EXCEPTION));
+  EXPECT_EQ(input->Value(), "sample@example.com");
+  EXPECT_EQ(mock_autofill_client.text_field_value_changed_count(), 0);
+  EXPECT_TRUE(mock_autofill_client.last_element().IsNull());
+
+  textarea->Focus();
+  ASSERT_TRUE(document->execCommand("insertText", false, "sample text",
+                                    ASSERT_NO_EXCEPTION));
+  EXPECT_EQ(textarea->Value(), "sample text");
+  EXPECT_EQ(mock_autofill_client.text_field_value_changed_count(), 0);
+  EXPECT_TRUE(mock_autofill_client.last_element().IsNull());
+
+  // User typing outside of document.execCommand notifies the autofill client.
+  input->Focus();
+  TypingCommand::InsertText(*document, "x", 0,
+                            TypingCommand::PasswordEchoBehavior::kDoNotEcho);
+  EXPECT_EQ(mock_autofill_client.text_field_value_changed_count(), 1);
+  EXPECT_EQ(mock_autofill_client.last_element(), WebElement(input));
+
+  textarea->Focus();
+  TypingCommand::InsertText(*document, "y", 0,
+                            TypingCommand::PasswordEchoBehavior::kDoNotEcho);
+  EXPECT_EQ(mock_autofill_client.text_field_value_changed_count(), 2);
+  EXPECT_EQ(mock_autofill_client.last_element(), WebElement(textarea));
+
+  web_frame->SetAutofillClient(nullptr);
 }
 
 }  // namespace blink

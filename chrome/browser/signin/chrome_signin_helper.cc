@@ -4,6 +4,7 @@
 
 #include "chrome/browser/signin/chrome_signin_helper.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -14,8 +15,6 @@
 #include "base/strings/string_util.h"
 #include "base/supports_user_data.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
-#include "chrome/browser/prefs/incognito_mode_prefs.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/signin/account_consistency_mode_manager.h"
 #include "chrome/browser/signin/account_reconcilor_factory.h"
@@ -23,43 +22,53 @@
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/signin/signin_ui_util.h"
 #include "chrome/browser/ui/webui/signin/signin_url_utils.h"
-#include "components/account_manager_core/account_manager_facade.h"
 #include "components/google/core/common/google_util.h"
 #include "components/policy/core/common/policy_pref_names.h"
 #include "components/signin/core/browser/account_reconcilor.h"
+#include "components/signin/core/browser/dice_header_helper.h"
 #include "components/signin/public/base/account_consistency_method.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/base/signin_buildflags.h"
+#include "components/signin/public/base/signin_metrics.h"
 #include "components/signin/public/base/signin_switches.h"
+#include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/accounts_cookie_mutator.h"
+#include "components/signin/public/identity_manager/accounts_in_cookie_jar_info.h"
+#include "components/signin/public/identity_manager/identity_manager.h"
+#include "components/signin/public/identity_manager/tribool.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "google_apis/gaia/gaia_auth_util.h"
+#include "google_apis/gaia/gaia_id.h"
 #include "net/http/http_response_headers.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
+#include "ui/base/page_transition_types.h"
 
 #if BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/android/tab_android.h"
 #include "chrome/browser/signin/android/signin_bridge.h"
+#include "chrome/browser/signin/android/signin_bridge_factory.h"
 #include "chrome/browser/ui/android/tab_model/tab_model.h"
 #include "chrome/browser/ui/android/tab_model/tab_model_list.h"
 #include "chrome/common/webui_url_constants.h"
 #include "ui/android/view_android.h"
 #else
 #include "chrome/browser/ui/browser_commands.h"
-#include "chrome/browser/ui/browser_finder.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_CHROMEOS)
+#include "chrome/browser/ash/account_manager/account_manager_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/supervised_user/supervised_user_service_factory.h"
+#include "chrome/browser/ui/ash/account_manager/account_manager_dialog_coordinator.h"
+#include "chrome/browser/ui/ash/account_manager/account_manager_dialog_coordinator_factory.h"
 #include "chrome/browser/ui/browser_window.h"
-#include "components/account_manager_core/chromeos/account_manager_facade_factory.h"
+#include "components/account_manager_core/account_addition_options.h"
+#include "components/account_manager_core/account_manager_metrics.h"
 #include "components/supervised_user/core/browser/supervised_user_service.h"
-
-#if BUILDFLAG(ENABLE_EXTENSIONS)
-#include "content/public/browser/render_process_host.h"
-#include "extensions/browser/guest_view/web_view/web_view_renderer_state.h"
-#endif  // BUILDFLAG(ENABLE_EXTENSIONS)
-
+#include "components/tabs/public/tab_interface.h"
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
@@ -90,9 +99,36 @@ const char kRemoveLocalAccountObfuscatedIDAttrName[] = "obfuscatedid";
 // the server side.
 int g_dice_account_reconcilor_blocked_delay_ms = 1000;
 
-#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+#if BUILDFLAG(IS_ANDROID)
+std::optional<CoreAccountInfo> FindCoreAccountInfoByEmail(
+    const signin::IdentityManager* identity_manager,
+    const std::string& email) {
+  CHECK(identity_manager);
+  for (const CoreAccountInfo& account :
+       identity_manager->GetAccountsWithRefreshTokens()) {
+    if (gaia::AreEmailsSame(email, account.email)) {
+      return account;
+    }
+  }
+  return std::nullopt;
+}
 
-const char kGoogleSignoutResponseHeader[] = "Google-Accounts-SignOut";
+// Returns whether the primary account is signed in to the Gaia cookies,
+// according to the last known accounts in the cookie jar, which might not be
+// fresh.
+bool IsPrimaryAccountInCookieJar(
+    const signin::IdentityManager* identity_manager) {
+  CHECK(identity_manager);
+  const signin::AccountsInCookieJarInfo accounts_in_cookie_jar =
+      identity_manager->GetAccountsInCookieJar();
+  return std::ranges::contains(
+      accounts_in_cookie_jar.GetValidSignedInAccounts(),
+      identity_manager->GetPrimaryAccountId(signin::ConsentLevel::kSignin),
+      &gaia::ListedAccount::id);
+}
+#endif
+
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 // Refcounted wrapper that facilitates creating and deleting a
 // AccountReconcilor::Lock.
@@ -101,7 +137,7 @@ class AccountReconcilorLockWrapper
  public:
   explicit AccountReconcilorLockWrapper(
       const content::WebContents::Getter& web_contents_getter) {
-    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
     content::WebContents* web_contents = web_contents_getter.Run();
     if (!web_contents)
       return;
@@ -127,7 +163,7 @@ class AccountReconcilorLockWrapper
  private:
   friend class base::RefCountedThreadSafe<AccountReconcilorLockWrapper>;
   ~AccountReconcilorLockWrapper() {
-    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
   }
 
   std::unique_ptr<AccountReconcilor::Lock> account_reconcilor_lock_;
@@ -180,9 +216,12 @@ bool IsWebContentsForemost(Profile* profile,
                            content::WebContents* web_contents,
                            GAIAServiceType service_type) {
 #if BUILDFLAG(IS_CHROMEOS)
-  Browser* browser = chrome::FindBrowserWithTab(web_contents);
+  BrowserWindowInterface* browser =
+      GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(web_contents);
   // Do not do anything if the navigation happened in the "background".
-  if (!browser || !browser->window()->IsActive()) {
+  if (!browser || !browser->GetWindow()->IsActive() ||
+      !browser->GetActiveTabInterface() ||
+      browser->GetActiveTabInterface()->GetContents() != web_contents) {
     return false;
   }
 
@@ -197,9 +236,6 @@ bool IsWebContentsForemost(Profile* profile,
   }
   return true;
 #elif BUILDFLAG(IS_ANDROID)
-  if (!base::FeatureList::IsEnabled(kIgnoreMirrorHeadersInBackgoundTabs)) {
-    return true;
-  }
   TabModel* tab_model = TabModelList::GetTabModelForWebContents(web_contents);
   return tab_model && tab_model->IsActiveModel() &&
          tab_model->GetActiveWebContents() == web_contents;
@@ -215,10 +251,10 @@ void ProcessMirrorHeader(
     ManageAccountsParams manage_accounts_params,
     const content::WebContents::Getter& web_contents_getter,
     const std::optional<url::Origin>& request_initiator) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
 
   GAIAServiceType service_type = manage_accounts_params.service_type;
-  DCHECK_NE(GAIA_SERVICE_TYPE_NONE, service_type);
+  CHECK_NE(GAIA_SERVICE_TYPE_NONE, service_type, base::NotFatalUntil::M162);
 
   content::WebContents* web_contents = web_contents_getter.Run();
   if (!web_contents)
@@ -233,8 +269,7 @@ void ProcessMirrorHeader(
   // Do not allow non-Google origins to open incognito windows.
   // TODO(crbug.com/40064889): Expand this check to all Mirror headers,
   //                          regardless of `service_type`.
-  if (service_type == GAIA_SERVICE_TYPE_INCOGNITO &&
-      base::FeatureList::IsEnabled(kVerifyRequestInitiatorForMirrorHeaders)) {
+  if (service_type == GAIA_SERVICE_TYPE_INCOGNITO) {
     GURL initiator_url =
         request_initiator ? request_initiator->GetURL() : GURL();
     bool is_request_initiated_by_google_domain =
@@ -277,7 +312,7 @@ void ProcessMirrorHeader(
   //    webpages, thereby decreasing their session validity. After their session
   //    expires, they will receive a "Mirror" re-authentication request for all
   //    Google web properties. Another case when this can be triggered is
-  //    https://crbug.com/1012649.
+  //    https://crbug.com/40102460.
   // 3. Displaying an account addition window: when user clicks "Add another
   //    account" in One Google Bar.
   // 4. Displaying the Account Manager for managing accounts.
@@ -294,7 +329,7 @@ void ProcessMirrorHeader(
     // by supervision being enabled for an account.  In this situation, a
     // complete signout is required.
     supervised_user::SupervisedUserService* service =
-        SupervisedUserServiceFactory::GetForProfile(profile);
+        supervised_user::SupervisedUserServiceFactory::GetForProfile(profile);
     if (service && service->signout_required_after_supervision_enabled()) {
       return;
     }
@@ -316,48 +351,138 @@ void ProcessMirrorHeader(
     // Display a re-authentication dialog.
     signin_ui_util::ShowReauthForAccount(
         profile, manage_accounts_params.email,
-        signin_metrics::AccessPoint::ACCESS_POINT_WEB_SIGNIN);
+        signin_metrics::AccessPoint::kWebSignin);
     return;
   }
 
   // 3. Displaying an account addition window.
   if (service_type == GAIA_SERVICE_TYPE_ADDSESSION) {
-    ::GetAccountManagerFacade(profile->GetPath().value())
-        ->ShowAddAccountDialog(account_manager::AccountManagerFacade::
-                                   AccountAdditionSource::kOgbAddAccount);
+    ash::AccountManagerDialogCoordinatorFactory::GetForProfile(profile)
+        ->ShowAddAccountDialog(
+            account_manager::AccountAdditionSource::kOgbAddAccount,
+            {.is_available_in_arc = false,
+             .show_arc_availability_picker = false},
+            base::DoNothing());
     return;
   }
 
   // 4. Displaying the Account Manager for managing accounts.
-  ::GetAccountManagerFacade(profile->GetPath().value())
-      ->ShowManageAccountsSettings();
+  ash::OpenAccountManagerSettingsForActiveUser();
   return;
 
 #elif BUILDFLAG(IS_ANDROID)
+  GURL continue_url = GURL(manage_accounts_params.continue_url.empty()
+                               ? chrome::kChromeUINativeNewTabURL
+                               : manage_accounts_params.continue_url);
+  signin::IdentityManager* const identity_manager =
+      IdentityManagerFactory::GetForProfile(profile);
+
+  std::optional<CoreAccountInfo> target_account_info =
+      manage_accounts_params.email.empty()
+          ? std::nullopt
+          : FindCoreAccountInfoByEmail(identity_manager,
+                                       manage_accounts_params.email);
+
   if (manage_accounts_params.show_consistency_promo) {
-    SigninBridge::OpenAccountPickerBottomSheet(
-        web_contents, manage_accounts_params.continue_url.empty()
-                          ? chrome::kChromeUINativeNewTabURL
-                          : manage_accounts_params.continue_url);
+    SigninBridgeFactory::GetForProfile(profile)
+        ->OpenAccountPickerBottomSheetForWebSignin(
+            web_contents, continue_url,
+            target_account_info
+                ? std::make_optional(target_account_info->account_id)
+                : std::nullopt);
     return;
   }
+
   if (service_type == signin::GAIA_SERVICE_TYPE_INCOGNITO) {
-    GURL url(manage_accounts_params.continue_url.empty()
-                 ? chrome::kChromeUINativeNewTabURL
-                 : manage_accounts_params.continue_url);
     web_contents->OpenURL(
-        content::OpenURLParams(url, content::Referrer(),
-                               WindowOpenDisposition::OFF_THE_RECORD,
-                               ui::PAGE_TRANSITION_AUTO_TOPLEVEL, false),
+        content::OpenURLParams::CreateBrowserInitiated(
+            continue_url, ui::mojom::WindowOpenDisposition::kOffTheRecord,
+            ui::PAGE_TRANSITION_AUTO_TOPLEVEL),
         /*navigation_handle_callback=*/{});
-  } else {
-    signin_metrics::LogAccountReconcilorStateOnGaiaResponse(
-        account_reconcilor->GetState());
-    auto* window = web_contents->GetNativeView()->GetWindowAndroid();
-    if (!window)
-      return;
-    SigninBridge::OpenAccountManagementScreen(window, service_type);
+    return;
   }
+
+  if (service_type == signin::GAIA_SERVICE_TYPE_ADDSESSION &&
+      base::FeatureList::IsEnabled(switches::kSupportWebSigninAddSession)) {
+    // Gaia may send ADDSESSION without an email, e.g. when the user taps "Add
+    // account" on the web, or when a page requires the user to sign in. If the
+    // primary account is in the Gaia cookies, the user most likely wants to add
+    // another account, so start the add account flow. Otherwise, handle the
+    // header for the primary account (wait for its cookies or reauth it)
+    // instead of asking the user to add an account that is already on the
+    // device.
+    if (manage_accounts_params.email.empty() &&
+        identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin) &&
+        !IsPrimaryAccountInCookieJar(identity_manager) &&
+        base::FeatureList::IsEnabled(
+            switches::kAddSessionFallbackToPrimaryAccount)) {
+      target_account_info = identity_manager->GetPrimaryAccountInfo(
+          signin::ConsentLevel::kSignin);
+    }
+
+    if (!target_account_info.has_value()) {
+      // Target account is not on the device.
+      base::UmaHistogramEnumeration(
+          "Signin.ProcessMirrorHeaders.Event",
+          signin::MirrorHeaderEvent::kAccountNotOnDevice);
+      SigninBridgeFactory::GetForProfile(profile)->StartAddAccountFlow(
+          TabAndroid::FromWebContents(web_contents),
+          manage_accounts_params.email, continue_url, /*extension_name=*/"");
+      return;
+    }
+
+    // The target account was found on the device, check for a persistent auth
+    // error.
+    const bool is_target_in_error =
+        identity_manager->HasAccountWithRefreshTokenInPersistentErrorState(
+            target_account_info->account_id);
+    // If the target is a healthy secondary account but the primary account is
+    // in a persistent auth error, the AccountReconcilor will not mint cookies
+    // for the target until the primary account is fixed, so reauth the primary
+    // account first. If both accounts are in error, reauth the target account.
+    const CoreAccountId primary_account_id =
+        identity_manager->GetPrimaryAccountId(signin::ConsentLevel::kSignin);
+    const bool should_reauth_primary =
+        base::FeatureList::IsEnabled(
+            switches::kAddSessionReauthPrimaryAccountFirst) &&
+        !is_target_in_error &&
+        identity_manager->HasAccountWithRefreshTokenInPersistentErrorState(
+            primary_account_id);
+
+    if (is_target_in_error || should_reauth_primary) {
+      base::UmaHistogramEnumeration(
+          "Signin.ProcessMirrorHeaders.Event",
+          should_reauth_primary
+              ? signin::MirrorHeaderEvent::kAccountWithPrimaryInPersistentError
+              : signin::MirrorHeaderEvent::kAccountInPersistentError);
+      const CoreAccountId& account_to_reauth =
+          should_reauth_primary ? primary_account_id
+                                : target_account_info->account_id;
+      SigninBridgeFactory::GetForProfile(profile)->StartUpdateCredentialsFlow(
+          TabAndroid::FromWebContents(web_contents), continue_url,
+          account_to_reauth, target_account_info->account_id);
+      return;
+    }
+
+    // If the account is available on the device but is not in error state
+    // then we wait for cookies.
+    base::UmaHistogramEnumeration(
+        "Signin.ProcessMirrorHeaders.Event",
+        signin::MirrorHeaderEvent::kAccountRecentlyAdded);
+    SigninBridgeFactory::GetForProfile(profile)->WaitForCookiesAndRedirect(
+        TabAndroid::FromWebContents(web_contents), continue_url,
+        target_account_info->account_id);
+    return;
+  }
+
+  auto* window = web_contents->GetNativeView()->GetWindowAndroid();
+  if (!window) {
+    return;
+  }
+  signin_metrics::LogAccountReconcilorStateOnGaiaResponse(
+      account_reconcilor->GetState());
+  SigninBridgeFactory::GetForProfile(profile)->OpenAccountManagementScreen(
+      window, service_type);
 #endif  // BUILDFLAG(IS_CHROMEOS)
 }
 #endif  // BUILDFLAG(ENABLE_MIRROR)
@@ -365,9 +490,9 @@ void ProcessMirrorHeader(
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 void ProcessDiceHeader(
-    const DiceResponseParams& dice_params,
+    DiceResponseParams dice_params,
     const content::WebContents::Getter& web_contents_getter) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
 
   content::WebContents* web_contents = web_contents_getter.Run();
   if (!web_contents)
@@ -375,7 +500,7 @@ void ProcessDiceHeader(
 
   Profile* profile =
       Profile::FromBrowserContext(web_contents->GetBrowserContext());
-  DCHECK(!profile->IsOffTheRecord());
+  CHECK(!profile->IsOffTheRecord(), base::NotFatalUntil::M162);
 
   // Ignore Dice response headers if Dice is not enabled.
   if (!AccountConsistencyModeManager::IsDiceEnabledForProfile(profile))
@@ -384,7 +509,8 @@ void ProcessDiceHeader(
   DiceResponseHandler* dice_response_handler =
       DiceResponseHandlerFactory::GetForProfile(profile);
   dice_response_handler->ProcessDiceHeader(
-      dice_params, ProcessDiceHeaderDelegateImpl::Create(web_contents));
+      std::move(dice_params),
+      ProcessDiceHeaderDelegateImpl::Create(web_contents));
 }
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
@@ -453,26 +579,16 @@ void ProcessDiceResponseHeaderIfExists(ResponseAdapter* response,
   if (!response_headers)
     return;
 
-  DiceResponseParams params;
-  std::optional<std::string> header_value =
-      response_headers->GetNormalizedHeader(kDiceResponseHeader);
-  if (header_value) {
-    params = BuildDiceSigninResponseParams(*header_value);
-    // The header must be removed for privacy reasons, so that renderers never
-    // have access to the authorization code.
+  DiceResponseParams params =
+      DiceHeaderHelper::CreateDiceResponseParams(response_headers);
+
+  if (response_headers->HasHeader(kDiceResponseHeader)) {
     response->RemoveHeader(kDiceResponseHeader);
-  } else {
-    header_value =
-        response_headers->GetNormalizedHeader(kGoogleSignoutResponseHeader);
-    if (header_value) {
-      params = BuildDiceSignoutResponseParams(*header_value);
-    }
   }
 
-  // If the request does not have a response header or if the header contains
-  // garbage, then |user_intention| is set to |NONE|.
-  if (params.user_intention == DiceAction::NONE)
+  if (!params.IsValid()) {
     return;
+  }
 
   // Post a task even if we are already on the UI thread to avoid making any
   // requests while processing a throttle event.
@@ -482,29 +598,32 @@ void ProcessDiceResponseHeaderIfExists(ResponseAdapter* response,
 }
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
-std::string ParseGaiaIdFromRemoveLocalAccountResponseHeader(
+GaiaId ParseGaiaIdFromRemoveLocalAccountResponseHeader(
     const net::HttpResponseHeaders* response_headers) {
-  if (!response_headers)
-    return std::string();
+  if (!response_headers) {
+    return GaiaId();
+  }
 
   std::optional<std::string> header_value =
       response_headers->GetNormalizedHeader(
           kGoogleRemoveLocalAccountResponseHeader);
   if (!header_value) {
-    return std::string();
+    return GaiaId();
   }
 
   const SigninHeaderHelper::ResponseHeaderDictionary header_dictionary =
       SigninHeaderHelper::ParseAccountConsistencyResponseHeader(*header_value);
 
-  std::string gaia_id;
   const auto it =
       header_dictionary.find(kRemoveLocalAccountObfuscatedIDAttrName);
-  if (it != header_dictionary.end()) {
-    // The Gaia ID is wrapped in quotes.
-    base::TrimString(it->second, "\"", &gaia_id);
+  if (it == header_dictionary.end()) {
+    return GaiaId();
   }
-  return gaia_id;
+
+  // The Gaia ID is wrapped in quotes.
+  std::string gaia_id_str;
+  base::TrimString(it->second, "\"", &gaia_id_str);
+  return GaiaId(gaia_id_str);
 }
 
 void ProcessRemoveLocalAccountResponseHeaderIfExists(ResponseAdapter* response,
@@ -514,7 +633,7 @@ void ProcessRemoveLocalAccountResponseHeaderIfExists(ResponseAdapter* response,
   if (is_off_the_record)
     return;
 
-  const std::string gaia_id =
+  const GaiaId gaia_id =
       ParseGaiaIdFromRemoveLocalAccountResponseHeader(response->GetHeaders());
 
   if (gaia_id.empty())
@@ -529,7 +648,7 @@ void ProcessRemoveLocalAccountResponseHeaderIfExists(ResponseAdapter* response,
 
   Profile* profile =
       Profile::FromBrowserContext(web_contents->GetBrowserContext());
-  DCHECK(!profile->IsOffTheRecord());
+  CHECK(!profile->IsOffTheRecord(), base::NotFatalUntil::M162);
 
   IdentityManagerFactory::GetForProfile(profile)
       ->GetAccountsCookieMutator()
@@ -562,15 +681,16 @@ void FixAccountConsistencyRequestHeader(
     ChromeRequestAdapter* request,
     const GURL& redirect_url,
     bool is_off_the_record,
-    int incognito_availibility,
+    int incognito_availability,
     AccountConsistencyMethod account_consistency,
-    const std::string& gaia_id,
+    const GaiaId& primary_account_gaia_id,
+    ConsentLevel primary_account_consent_level,
     signin::Tribool is_child_account,
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(ENABLE_MIRROR)
     bool is_secondary_account_addition_allowed,
 #endif
+    bool is_sync_feature_enabled,
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
-    bool is_sync_enabled,
     const std::string& signin_scoped_device_id,
 #endif
     content_settings::CookieSettings* cookie_settings) {
@@ -583,13 +703,12 @@ void FixAccountConsistencyRequestHeader(
   // The Mirror header may be added on desktop platforms, for integration with
   // Google Drive.
   int profile_mode_mask = PROFILE_MODE_DEFAULT;
-  if (incognito_availibility ==
-          static_cast<int>(policy::IncognitoModeAvailability::kDisabled) ||
-      IncognitoModePrefs::ArePlatformParentalControlsEnabled()) {
+  if (incognito_availability ==
+      static_cast<int>(policy::IncognitoModeAvailability::kDisabled)) {
     profile_mode_mask |= PROFILE_MODE_INCOGNITO_DISABLED;
   }
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(ENABLE_MIRROR)
   if (!is_secondary_account_addition_allowed) {
     account_consistency = AccountConsistencyMethod::kMirror;
     // Can't add new accounts.
@@ -597,16 +716,23 @@ void FixAccountConsistencyRequestHeader(
   }
 #endif
 
+  GaiaId primary_account_gaia_id_to_use =
+      (primary_account_consent_level == ConsentLevel::kSignin ||
+       is_sync_feature_enabled)
+          ? primary_account_gaia_id
+          : GaiaId();
+
   AppendOrRemoveMirrorRequestHeader(
-      request, redirect_url, gaia_id, is_child_account, account_consistency,
-      cookie_settings, profile_mode_mask, kChromeMirrorHeaderSource,
+      request, redirect_url, primary_account_gaia_id_to_use, is_child_account,
+      account_consistency, cookie_settings, profile_mode_mask,
+      kChromeMirrorHeaderSource,
       /*force_account_consistency=*/false);
 
 // Dice header:
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
-  bool dice_header_added = AppendOrRemoveDiceRequestHeader(
-      request, redirect_url, gaia_id, is_sync_enabled, account_consistency,
-      cookie_settings, signin_scoped_device_id);
+  bool dice_header_added = DiceHeaderHelper::AppendOrRemoveDiceRequestHeader(
+      request, redirect_url, primary_account_gaia_id, is_sync_feature_enabled,
+      account_consistency, signin_scoped_device_id);
 
   // Block the AccountReconcilor while the Dice requests are in flight. This
   // allows the DiceReponseHandler to process the response before the reconcilor
@@ -644,7 +770,7 @@ void ProcessAccountConsistencyResponseHeaders(ResponseAdapter* response,
   ProcessRemoveLocalAccountResponseHeaderIfExists(response, is_off_the_record);
 }
 
-std::string ParseGaiaIdFromRemoveLocalAccountResponseHeaderForTesting(
+GaiaId ParseGaiaIdFromRemoveLocalAccountResponseHeaderForTesting(
     const net::HttpResponseHeaders* response_headers) {
   return ParseGaiaIdFromRemoveLocalAccountResponseHeader(response_headers);
 }

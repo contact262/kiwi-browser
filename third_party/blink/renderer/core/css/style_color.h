@@ -32,13 +32,16 @@
 #define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_STYLE_COLOR_H_
 
 #include <memory>
+#include <optional>
 
 #include "base/check.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/values_equivalent.h"
-#include "third_party/blink/public/mojom/frame/color_scheme.mojom-blink-forward.h"
+#include "third_party/blink/public/mojom/frame/color_scheme.mojom-blink.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/css_value_keywords.h"
 #include "third_party/blink/renderer/platform/graphics/color.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/heap/member.h"
 #include "third_party/blink/renderer/platform/heap/visitor.h"
@@ -51,7 +54,23 @@ class ColorProvider;
 
 namespace blink {
 class CalculationValue;
+class CSSLengthResolver;
 class CSSValue;
+
+// Bundles the theme-related inputs needed to resolve a system-color keyword to
+// a concrete color.
+struct ColorThemeInfo {
+  raw_ptr<const ui::ColorProvider> color_provider = nullptr;
+  mojom::blink::ColorScheme color_scheme = mojom::blink::ColorScheme::kLight;
+  // When set, this is the resolved `accent-color` that the
+  // `AccentColor`/`AccentColorText` keywords mirror. A null value means those
+  // keywords should fall back to the system accent color.
+  std::optional<Color> accent_color = std::nullopt;
+  // Whether the OS accent color may be exposed to this document. This is
+  // restricted to installed web apps in the initial browser profile to limit
+  // fingerprinting.
+  bool can_expose_system_accent_color = false;
+};
 
 class CORE_EXPORT StyleColor {
   DISALLOW_NEW();
@@ -111,7 +130,7 @@ class CORE_EXPORT StyleColor {
     // function.
     virtual Color Resolve(const Color& current_color) const = 0;
 
-    enum class Type { kColorMix, kRelativeColor };
+    enum class Type { kColorMix, kRelativeColor, kContrastColor, kAlphaColor };
     Type GetType() const { return type_; }
 
     bool operator==(const UnresolvedColorFunction& other) const;
@@ -123,52 +142,50 @@ class CORE_EXPORT StyleColor {
 
   class CORE_EXPORT UnresolvedColorMix : public UnresolvedColorFunction {
    public:
+    // A color argument of the mix.
+    struct Item {
+      DISALLOW_NEW();
+
+     public:
+      CORE_EXPORT explicit Item(const StyleColor& color);
+
+      void Trace(Visitor* visitor) const { visitor->Trace(color); }
+
+      bool operator==(const Item& other) const {
+        return color_type == other.color_type &&
+               ColorOrUnresolvedColorFunction::Equals(color, other.color,
+                                                      color_type);
+      }
+
+      ColorOrUnresolvedColorFunction color;
+      UnderlyingColorType color_type;
+    };
+
+    using ItemVector = HeapVector<Item>;
+
+    // `items` must have exactly two items for now, and `percentage` is the
+    // progress percentage towards the second one.
     UnresolvedColorMix(Color::ColorSpace color_interpolation_space,
                        Color::HueInterpolationMethod hue_interpolation_method,
-                       const StyleColor& c1,
-                       const StyleColor& c2,
+                       ItemVector items,
                        double percentage,
                        double alpha_multiplier);
 
-    void Trace(Visitor* visitor) const override {
-      UnresolvedColorFunction::Trace(visitor);
-      visitor->Trace(color1_);
-      visitor->Trace(color2_);
-    }
+    void Trace(Visitor* visitor) const override;
 
     CSSValue* ToCSSValue() const override;
 
     Color Resolve(const Color& current_color) const override;
 
-    bool operator==(const UnresolvedColorMix& other) const {
-      if (color_interpolation_space_ != other.color_interpolation_space_ ||
-          hue_interpolation_method_ != other.hue_interpolation_method_ ||
-          percentage_ != other.percentage_ ||
-          alpha_multiplier_ != other.alpha_multiplier_ ||
-          color1_type_ != other.color1_type_ ||
-          color2_type_ != other.color2_type_) {
-        return false;
-      }
-      return ColorOrUnresolvedColorFunction::Equals(color1_, other.color1_,
-                                                    color1_type_) &&
-             ColorOrUnresolvedColorFunction::Equals(color2_, other.color2_,
-                                                    color2_type_);
-    }
-
-    bool operator!=(const UnresolvedColorMix& other) const {
-      return !(*this == other);
-    }
+    bool operator==(const UnresolvedColorMix& other) const;
 
    private:
     Color::ColorSpace color_interpolation_space_ = Color::ColorSpace::kNone;
     Color::HueInterpolationMethod hue_interpolation_method_ =
         Color::HueInterpolationMethod::kShorter;
-    ColorOrUnresolvedColorFunction color1_;
-    ColorOrUnresolvedColorFunction color2_;
+    ItemVector items_;
     double percentage_ = 0.0;
     double alpha_multiplier_ = 1.0;
-    UnderlyingColorType color1_type_ = UnderlyingColorType::kColor;
-    UnderlyingColorType color2_type_ = UnderlyingColorType::kColor;
   };
 
   class CORE_EXPORT UnresolvedRelativeColor : public UnresolvedColorFunction {
@@ -178,7 +195,8 @@ class CORE_EXPORT StyleColor {
                             const CSSValue& channel0,
                             const CSSValue& channel1,
                             const CSSValue& channel2,
-                            const CSSValue* alpha);
+                            const CSSValue* alpha,
+                            const CSSLengthResolver& length_resolver);
     virtual ~UnresolvedRelativeColor() = default;
     void Trace(Visitor* visitor) const override;
     CSSValue* ToCSSValue() const override;
@@ -194,10 +212,42 @@ class CORE_EXPORT StyleColor {
     bool alpha_was_specified_ = false;
 
     // nullptr on any of these fields represents `none`.
-    scoped_refptr<const CalculationValue> channel0_;
-    scoped_refptr<const CalculationValue> channel1_;
-    scoped_refptr<const CalculationValue> channel2_;
-    scoped_refptr<const CalculationValue> alpha_;
+    Member<const CalculationValue> channel0_;
+    Member<const CalculationValue> channel1_;
+    Member<const CalculationValue> channel2_;
+    Member<const CalculationValue> alpha_;
+  };
+
+  class CORE_EXPORT UnresolvedContrastColor : public UnresolvedColorFunction {
+   public:
+    explicit UnresolvedContrastColor(const StyleColor& param_color);
+    virtual ~UnresolvedContrastColor() = default;
+    CSSValue* ToCSSValue() const override;
+    Color Resolve(const Color& current_color) const override;
+    bool operator==(const UnresolvedContrastColor& other) const;
+    void Trace(Visitor* visitor) const override;
+
+   private:
+    ColorOrUnresolvedColorFunction param_color_;
+    UnderlyingColorType param_color_type_ = UnderlyingColorType::kColor;
+  };
+
+  class CORE_EXPORT UnresolvedAlphaColor : public UnresolvedColorFunction {
+   public:
+    UnresolvedAlphaColor(const StyleColor& origin_color,
+                         const CSSValue* alpha,
+                         const CSSLengthResolver& length_resolver);
+    virtual ~UnresolvedAlphaColor() = default;
+    CSSValue* ToCSSValue() const override;
+    Color Resolve(const Color& current_color) const override;
+    bool operator==(const UnresolvedAlphaColor& other) const;
+    void Trace(Visitor* visitor) const override;
+
+   private:
+    ColorOrUnresolvedColorFunction origin_color_;
+    UnderlyingColorType origin_color_type_ = UnderlyingColorType::kColor;
+    bool alpha_was_specified_ = false;
+    Member<const CalculationValue> alpha_;
   };
 
   StyleColor() = default;
@@ -227,6 +277,9 @@ class CORE_EXPORT StyleColor {
     return color_or_unresolved_color_function_.unresolved_color_function !=
            nullptr;
   }
+  bool DependsOnCurrentColor() const {
+    return IsCurrentColor() || IsUnresolvedColorFunction();
+  }
   bool IsSystemColorIncludingDeprecated() const {
     return IsSystemColorIncludingDeprecated(color_keyword_);
   }
@@ -249,20 +302,11 @@ class CORE_EXPORT StyleColor {
                 mojom::blink::ColorScheme color_scheme,
                 bool* is_current_color = nullptr) const;
 
-  // Resolve and override the resolved color's alpha channel as specified by
-  // |alpha|.
-  Color ResolveWithAlpha(Color current_color,
-                         mojom::blink::ColorScheme color_scheme,
-                         int alpha,
-                         bool* is_current_color = nullptr) const;
-
   // Re-resolve the current system color keyword. This is needed in cases such
   // as forced colors mode because initial values for some internal forced
   // colors properties are system colors so we need to re-resolve them to ensure
   // they pick up the correct color on theme change.
-  StyleColor ResolveSystemColor(mojom::blink::ColorScheme color_scheme,
-                                const ui::ColorProvider* color_provider,
-                                bool is_in_web_app_scope) const;
+  StyleColor ResolveSystemColor(const ColorThemeInfo& theme_info) const;
 
   const CSSValue* ToCSSValue() const;
 
@@ -270,10 +314,7 @@ class CORE_EXPORT StyleColor {
     return EffectiveColorKeyword() == CSSValueID::kInvalid;
   }
 
-  static Color ColorFromKeyword(CSSValueID,
-                                mojom::blink::ColorScheme color_scheme,
-                                const ui::ColorProvider* color_provider,
-                                bool is_in_web_app_scope);
+  static Color ColorFromKeyword(CSSValueID, const ColorThemeInfo& theme_info);
   static bool IsColorKeyword(CSSValueID);
   static bool IsSystemColorIncludingDeprecated(CSSValueID);
   static bool IsSystemColor(CSSValueID);
@@ -291,10 +332,6 @@ class CORE_EXPORT StyleColor {
 
     return color_or_unresolved_color_function_.color ==
            other.color_or_unresolved_color_function_.color;
-  }
-
-  inline bool operator!=(const StyleColor& other) const {
-    return !(*this == other);
   }
 
  protected:
@@ -336,6 +373,22 @@ struct DowncastTraits<StyleColor::UnresolvedRelativeColor> {
   }
 };
 
+template <>
+struct DowncastTraits<StyleColor::UnresolvedContrastColor> {
+  static bool AllowFrom(const StyleColor::UnresolvedColorFunction& value) {
+    return value.GetType() ==
+           StyleColor::UnresolvedColorFunction::Type::kContrastColor;
+  }
+};
+
+template <>
+struct DowncastTraits<StyleColor::UnresolvedAlphaColor> {
+  static bool AllowFrom(const StyleColor::UnresolvedColorFunction& value) {
+    return value.GetType() ==
+           StyleColor::UnresolvedColorFunction::Type::kAlphaColor;
+  }
+};
+
 // For debugging only.
 CORE_EXPORT std::ostream& operator<<(std::ostream& stream,
                                      const StyleColor& color);
@@ -346,4 +399,6 @@ CORE_EXPORT std::ostream& operator<<(
 }  // namespace blink
 
 WTF_ALLOW_CLEAR_UNUSED_SLOTS_WITH_MEM_FUNCTIONS(blink::StyleColor)
+WTF_ALLOW_CLEAR_UNUSED_SLOTS_WITH_MEM_FUNCTIONS(
+    blink::StyleColor::UnresolvedColorMix::Item)
 #endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CSS_STYLE_COLOR_H_

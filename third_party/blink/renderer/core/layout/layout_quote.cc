@@ -23,15 +23,14 @@
 
 #include <algorithm>
 
+#include "base/no_destructor.h"
 #include "third_party/blink/renderer/core/css/style_containment_scope.h"
-#include "third_party/blink/renderer/core/css/style_containment_scope_tree.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
 #include "third_party/blink/renderer/core/dom/pseudo_element.h"
 #include "third_party/blink/renderer/core/layout/layout_text_combine.h"
 #include "third_party/blink/renderer/core/layout/layout_text_fragment.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/platform/text/layout_locale.h"
-#include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
 #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 
 namespace blink {
@@ -41,7 +40,7 @@ LayoutQuote::LayoutQuote(LayoutObject& owner, QuoteType quote)
       type_(quote),
       depth_(0),
       owning_pseudo_(DynamicTo<PseudoElement>(owner.GetNode())) {
-  SetDocumentForAnonymous(&owner.GetDocument());
+  SetDocumentForAnonymous(owner.GetDocument());
 }
 
 LayoutQuote::~LayoutQuote() {
@@ -54,16 +53,16 @@ void LayoutQuote::Trace(Visitor* visitor) const {
   LayoutInline::Trace(visitor);
 }
 
-void LayoutQuote::WillBeDestroyed() {
+void LayoutQuote::WillBeDestroyed(const ComputedStyle* style) {
   NOT_DESTROYED();
   if (scope_) {
     GetDocument()
         .GetStyleEngine()
         .EnsureStyleContainmentScopeTree()
-        .UpdateOutermostQuotesDirtyScope(scope_);
-    scope_->DetachQuote(*this);
+        .UpdateOutermostDirtyScope(scope_);
+    scope_->DetachItem(*this);
   }
-  LayoutInline::WillBeDestroyed();
+  LayoutInline::WillBeDestroyed(style);
 }
 
 void LayoutQuote::WillBeRemovedFromTree() {
@@ -73,22 +72,26 @@ void LayoutQuote::WillBeRemovedFromTree() {
     GetDocument()
         .GetStyleEngine()
         .EnsureStyleContainmentScopeTree()
-        .UpdateOutermostQuotesDirtyScope(scope_);
-    scope_->DetachQuote(*this);
+        .UpdateOutermostDirtyScope(scope_);
+    scope_->DetachItem(*this);
   }
 }
 
-void LayoutQuote::StyleDidChange(StyleDifference diff,
-                                 const ComputedStyle* old_style) {
+void LayoutQuote::StyleDidChange(
+    StyleDifference diff,
+    const ComputedStyle* old_style,
+    const ComputedStyle& new_style,
+    const StyleChangeContext& style_change_context) {
   NOT_DESTROYED();
-  LayoutInline::StyleDidChange(diff, old_style);
+  LayoutInline::StyleDidChange(diff, old_style, new_style,
+                               style_change_context);
   UpdateText();
 }
 
 static scoped_refptr<const QuotesData> BasicQuotesData() {
-  DEFINE_STATIC_REF(QuotesData, static_basic_quotes,
-                    (QuotesData::Create(0x201c, 0x201d, 0x2018, 0x2019)));
-  return static_basic_quotes;
+  static const base::NoDestructor<scoped_refptr<QuotesData>>
+      static_basic_quotes(QuotesData::Create(0x201c, 0x201d, 0x2018, 0x2019));
+  return *static_basic_quotes;
 }
 
 void LayoutQuote::UpdateText() {
@@ -141,10 +144,11 @@ String LayoutQuote::ComputeText() const {
 
 scoped_refptr<const QuotesData> LayoutQuote::GetQuotesData() const {
   NOT_DESTROYED();
-  if (scoped_refptr<const QuotesData> custom_quotes = StyleRef().Quotes())
+  if (scoped_refptr<const QuotesData> custom_quotes = Style().Quotes()) {
     return custom_quotes;
+  }
 
-  if (const LayoutLocale* locale = StyleRef().GetFontDescription().Locale()) {
+  if (const LayoutLocale* locale = Style().GetFontDescription().Locale()) {
     if (scoped_refptr<const QuotesData> custom_quotes = locale->GetQuotesData())
       return custom_quotes;
   }

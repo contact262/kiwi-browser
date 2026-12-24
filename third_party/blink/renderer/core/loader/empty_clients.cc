@@ -96,10 +96,6 @@ void EmptyChromeClient::OpenFileChooser(LocalFrame*,
 void EmptyChromeClient::AttachRootLayer(scoped_refptr<cc::Layer>, LocalFrame*) {
 }
 
-String EmptyChromeClient::AcceptLanguages() {
-  return String();
-}
-
 bool EmptyChromeClient::StartDeferringCommits(LocalFrame& main_frame,
                                               base::TimeDelta timeout,
                                               cc::PaintHoldingReason reason) {
@@ -124,24 +120,23 @@ void EmptyLocalFrameClient::BeginNavigation(
     network::mojom::CSPDisposition,
     mojo::PendingRemote<mojom::blink::BlobURLToken>,
     base::TimeTicks,
+    base::TimeTicks,
     const String&,
-    const std::optional<Impression>&,
     const LocalFrameToken* initiator_frame_token,
-    std::unique_ptr<SourceLocation>,
+    const InitiatorStateToken& initiator_state_token,
+    const DocumentToken& initiator_document_token,
+    SourceLocation*,
     mojo::PendingRemote<mojom::blink::NavigationStateKeepAliveHandle>,
     bool is_container_initiated,
-    bool has_rel_opener) {}
+    bool has_rel_opener,
+    mojo::PendingReceiver<mojom::blink::NavigationResumeDeferredCommitListener>,
+    std::optional<ToolInvocationToken> script_tool_invocation_id,
+    const String&) {}
 
 void EmptyLocalFrameClient::DispatchWillSendSubmitEvent(HTMLFormElement*) {}
 
 LocalFrame* EmptyLocalFrameClient::CreateFrame(const AtomicString&,
                                                HTMLFrameOwnerElement*) {
-  return nullptr;
-}
-
-RemoteFrame* EmptyLocalFrameClient::CreateFencedFrame(
-    HTMLFencedFrameElement*,
-    mojo::PendingAssociatedReceiver<mojom::blink::FencedFrameOwnerHost>) {
   return nullptr;
 }
 

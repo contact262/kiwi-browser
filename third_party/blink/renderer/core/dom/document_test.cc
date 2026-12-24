@@ -33,38 +33,55 @@
 #include <algorithm>
 #include <memory>
 
+#include "base/memory/raw_ptr.h"
+#include "base/strings/stringprintf.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/ukm/test_ukm_recorder.h"
+#include "services/network/public/cpp/web_sandbox_flags.h"
 #include "services/network/public/mojom/referrer_policy.mojom-blink.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/permissions_policy/document_policy_features.h"
-#include "third_party/blink/public/common/privacy_budget/identifiable_surface.h"
-#include "third_party/blink/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
 #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
+#include "third_party/blink/public/platform/web_isolated_world_info.h"
 #include "third_party/blink/public/web/web_print_page_description.h"
 #include "third_party/blink/renderer/bindings/core/v8/isolated_world_csp.h"
+#include "third_party/blink/renderer/bindings/core/v8/script_evaluation_result.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_tester.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_testing.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_dom_exception.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_parse_html_unsafe_options.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_sanitizer_config.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_set_html_options.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_set_html_unsafe_options.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_throw_dom_exception.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_union_sanitizer_sanitizerconfig_sanitizerpresets.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_union_sanitizerelementnamespace_string.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_union_sanitizerelementnamespacewithattributes_string.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_union_string_trustedhtml.h"
 #include "third_party/blink/renderer/core/css/media_query_list_listener.h"
 #include "third_party/blink/renderer/core/css/media_query_matcher.h"
+#include "third_party/blink/renderer/core/css/style_engine.h"
 #include "third_party/blink/renderer/core/dom/document_fragment.h"
 #include "third_party/blink/renderer/core/dom/dom_exception.h"
 #include "third_party/blink/renderer/core/dom/dom_implementation.h"
+#include "third_party/blink/renderer/core/dom/events/native_event_listener.h"
+#include "third_party/blink/renderer/core/dom/events/simulated_click_options.h"
+#include "third_party/blink/renderer/core/dom/focus_params.h"
 #include "third_party/blink/renderer/core/dom/node_with_index.h"
 #include "third_party/blink/renderer/core/dom/range.h"
 #include "third_party/blink/renderer/core/dom/scripted_animation_controller.h"
-#include "third_party/blink/renderer/core/dom/synchronous_mutation_observer.h"
 #include "third_party/blink/renderer/core/dom/text.h"
+#include "third_party/blink/renderer/core/event_type_names.h"
 #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
+#include "third_party/blink/renderer/core/frame/permissions_policy_violation_report_body.h"
+#include "third_party/blink/renderer/core/frame/report.h"
 #include "third_party/blink/renderer/core/frame/reporting_context.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/frame/viewport_data.h"
@@ -76,11 +93,15 @@
 #include "third_party/blink/renderer/core/html/html_head_element.h"
 #include "third_party/blink/renderer/core/html/html_iframe_element.h"
 #include "third_party/blink/renderer/core/html/html_link_element.h"
+#include "third_party/blink/renderer/core/html/html_unknown_element.h"
 #include "third_party/blink/renderer/core/layout/layout_box.h"
 #include "third_party/blink/renderer/core/loader/document_loader.h"
+#include "third_party/blink/renderer/core/page/focus_controller.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/page/page_animator.h"
 #include "third_party/blink/renderer/core/page/validation_message_client.h"
+#include "third_party/blink/renderer/core/script/classic_script.h"
+#include "third_party/blink/renderer/core/svg_names.h"
 #include "third_party/blink/renderer/core/testing/color_scheme_helper.h"
 #include "third_party/blink/renderer/core/testing/mock_policy_container_host.h"
 #include "third_party/blink/renderer/core/testing/null_execution_context.h"
@@ -88,6 +109,8 @@
 #include "third_party/blink/renderer/core/testing/scoped_mock_overlay_scrollbars.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_request.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_test.h"
+#include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
@@ -118,7 +141,7 @@ class DocumentTest : public PageTestBase {
     PageTestBase::TearDown();
   }
 
-  void SetHtmlInnerHTML(const char*);
+  void SetHtmlInnerHTML(std::string_view html_content);
 
   // Note: callers must mock any urls that are referred to in `html_content`,
   // with the exception of foo.html, which can be assumed to be defined by this
@@ -135,8 +158,7 @@ class DocumentTest : public PageTestBase {
       const UseCountedExpectation use_counted_expectation) {
     WebURL mocked_mainframe_url =
         url_test_helpers::RegisterMockedURLLoadFromBase(
-            base_url, test::CoreTestDataPath(),
-            WebString::FromUTF8("foo.html"));
+            base_url, test::CoreTestDataPath(), WebString("foo.html"));
 
     frame_test_helpers::WebViewHelper web_view_helper;
     // Load a non-about:blank simple mainframe page.
@@ -182,6 +204,12 @@ class DocumentTest : public PageTestBase {
         mock_policy_container_host.BindNewEndpointAndPassDedicatedRemote());
     params->policy_container->policies.sandbox_flags =
         network::mojom::blink::WebSandboxFlags::kAll;
+    if ((params->policy_container->policies.sandbox_flags &
+         network::mojom::blink::WebSandboxFlags::kOrigin) !=
+        network::mojom::blink::WebSandboxFlags::kNone) {
+      params->origin_to_commit =
+          SecurityOrigin::Create(url)->DeriveNewOpaqueOrigin();
+    }
     GetFrame().Loader().CommitNavigation(std::move(params),
                                          /*extra_data=*/nullptr);
     test::RunPendingTasks();
@@ -189,186 +217,15 @@ class DocumentTest : public PageTestBase {
   }
 };
 
-void DocumentTest::SetHtmlInnerHTML(const char* html_content) {
-  GetDocument().documentElement()->setInnerHTML(String::FromUTF8(html_content));
+void DocumentTest::SetHtmlInnerHTML(std::string_view html_content) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(
+      String::FromUtf8(html_content));
   UpdateAllLifecyclePhasesForTest();
 }
 
 class DocumentSimTest : public SimTest {};
 
 namespace {
-
-class TestSynchronousMutationObserver
-    : public GarbageCollected<TestSynchronousMutationObserver>,
-      public SynchronousMutationObserver {
- public:
-  struct MergeTextNodesRecord : GarbageCollected<MergeTextNodesRecord> {
-    Member<const Text> node_;
-    Member<Node> node_to_be_removed_;
-    unsigned offset_ = 0;
-
-    MergeTextNodesRecord(const Text* node,
-                         const NodeWithIndex& node_with_index,
-                         unsigned offset)
-        : node_(node),
-          node_to_be_removed_(node_with_index.GetNode()),
-          offset_(offset) {}
-
-    void Trace(Visitor* visitor) const {
-      visitor->Trace(node_);
-      visitor->Trace(node_to_be_removed_);
-    }
-  };
-
-  struct UpdateCharacterDataRecord
-      : GarbageCollected<UpdateCharacterDataRecord> {
-    Member<CharacterData> node_;
-    unsigned offset_ = 0;
-    unsigned old_length_ = 0;
-    unsigned new_length_ = 0;
-
-    UpdateCharacterDataRecord(CharacterData* node,
-                              unsigned offset,
-                              unsigned old_length,
-                              unsigned new_length)
-        : node_(node),
-          offset_(offset),
-          old_length_(old_length),
-          new_length_(new_length) {}
-
-    void Trace(Visitor* visitor) const { visitor->Trace(node_); }
-  };
-
-  explicit TestSynchronousMutationObserver(Document&);
-  TestSynchronousMutationObserver(const TestSynchronousMutationObserver&) =
-      delete;
-  TestSynchronousMutationObserver& operator=(
-      const TestSynchronousMutationObserver&) = delete;
-  virtual ~TestSynchronousMutationObserver() = default;
-
-  int CountContextDestroyedCalled() const {
-    return on_document_shutdown_called_counter_;
-  }
-
-  const HeapVector<Member<const ContainerNode>>& ChildrenChangedNodes() const {
-    return children_changed_nodes_;
-  }
-
-  const HeapVector<Member<MergeTextNodesRecord>>& MergeTextNodesRecords()
-      const {
-    return merge_text_nodes_records_;
-  }
-
-  const HeapVector<Member<const Node>>& MoveTreeToNewDocumentNodes() const {
-    return move_tree_to_new_document_nodes_;
-  }
-
-  const HeapVector<Member<ContainerNode>>& RemovedChildrenNodes() const {
-    return removed_children_nodes_;
-  }
-
-  const HeapVector<Member<Node>>& RemovedNodes() const {
-    return removed_nodes_;
-  }
-
-  const HeapVector<Member<const Text>>& SplitTextNodes() const {
-    return split_text_nodes_;
-  }
-
-  const HeapVector<Member<UpdateCharacterDataRecord>>&
-  UpdatedCharacterDataRecords() const {
-    return updated_character_data_records_;
-  }
-
-  void Trace(Visitor*) const override;
-
- private:
-  // Implement |SynchronousMutationObserver| member functions.
-  void ContextDestroyed() final;
-  void DidChangeChildren(const ContainerNode&,
-                         const ContainerNode::ChildrenChange&) final;
-  void DidMergeTextNodes(const Text&, const NodeWithIndex&, unsigned) final;
-  void DidMoveTreeToNewDocument(const Node& root) final;
-  void DidSplitTextNode(const Text&) final;
-  void DidUpdateCharacterData(CharacterData*,
-                              unsigned offset,
-                              unsigned old_length,
-                              unsigned new_length) final;
-  void NodeChildrenWillBeRemoved(ContainerNode&) final;
-  void NodeWillBeRemoved(Node&) final;
-
-  int on_document_shutdown_called_counter_ = 0;
-  HeapVector<Member<const ContainerNode>> children_changed_nodes_;
-  HeapVector<Member<MergeTextNodesRecord>> merge_text_nodes_records_;
-  HeapVector<Member<const Node>> move_tree_to_new_document_nodes_;
-  HeapVector<Member<ContainerNode>> removed_children_nodes_;
-  HeapVector<Member<Node>> removed_nodes_;
-  HeapVector<Member<const Text>> split_text_nodes_;
-  HeapVector<Member<UpdateCharacterDataRecord>> updated_character_data_records_;
-};
-
-TestSynchronousMutationObserver::TestSynchronousMutationObserver(
-    Document& document) {
-  SetDocument(&document);
-}
-
-void TestSynchronousMutationObserver::ContextDestroyed() {
-  ++on_document_shutdown_called_counter_;
-}
-
-void TestSynchronousMutationObserver::DidChangeChildren(
-    const ContainerNode& container,
-    const ContainerNode::ChildrenChange&) {
-  children_changed_nodes_.push_back(&container);
-}
-
-void TestSynchronousMutationObserver::DidMergeTextNodes(
-    const Text& node,
-    const NodeWithIndex& node_with_index,
-    unsigned offset) {
-  merge_text_nodes_records_.push_back(
-      MakeGarbageCollected<MergeTextNodesRecord>(&node, node_with_index,
-                                                 offset));
-}
-
-void TestSynchronousMutationObserver::DidMoveTreeToNewDocument(
-    const Node& root) {
-  move_tree_to_new_document_nodes_.push_back(&root);
-}
-
-void TestSynchronousMutationObserver::DidSplitTextNode(const Text& node) {
-  split_text_nodes_.push_back(&node);
-}
-
-void TestSynchronousMutationObserver::DidUpdateCharacterData(
-    CharacterData* character_data,
-    unsigned offset,
-    unsigned old_length,
-    unsigned new_length) {
-  updated_character_data_records_.push_back(
-      MakeGarbageCollected<UpdateCharacterDataRecord>(character_data, offset,
-                                                      old_length, new_length));
-}
-
-void TestSynchronousMutationObserver::NodeChildrenWillBeRemoved(
-    ContainerNode& container) {
-  removed_children_nodes_.push_back(&container);
-}
-
-void TestSynchronousMutationObserver::NodeWillBeRemoved(Node& node) {
-  removed_nodes_.push_back(&node);
-}
-
-void TestSynchronousMutationObserver::Trace(Visitor* visitor) const {
-  visitor->Trace(children_changed_nodes_);
-  visitor->Trace(merge_text_nodes_records_);
-  visitor->Trace(move_tree_to_new_document_nodes_);
-  visitor->Trace(removed_children_nodes_);
-  visitor->Trace(removed_nodes_);
-  visitor->Trace(split_text_nodes_);
-  visitor->Trace(updated_character_data_records_);
-  SynchronousMutationObserver::Trace(visitor);
-}
 
 class MockDocumentValidationMessageClient
     : public GarbageCollected<MockDocumentValidationMessageClient>,
@@ -429,7 +286,8 @@ bool IsDOMException(ScriptState* script_state,
 }  // anonymous namespace
 
 TEST_F(DocumentTest, CreateRangeAdjustedToTreeScopeWithPositionInShadowTree) {
-  GetDocument().body()->setInnerHTML("<div><select><option>012</option></div>");
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(
+      "<div><select><option>012</option></div>");
   Element* const select_element =
       GetDocument().QuerySelector(AtomicString("select"));
   const Position& position =
@@ -502,33 +360,6 @@ TEST_F(DocumentTest, PrintRelayout) {
   EXPECT_EQ(GetDocument().documentElement()->OffsetWidth(), 400);
   GetDocument().GetFrame()->EndPrinting();
   EXPECT_EQ(GetDocument().documentElement()->OffsetWidth(), 800);
-}
-
-// This tests whether we properly set the bits for indicating if a media feature
-// has been evaluated.
-TEST_F(DocumentTest, MediaFeatureEvaluated) {
-  GetDocument().SetMediaFeatureEvaluated(
-      static_cast<int>(IdentifiableSurface::MediaFeatureName::kForcedColors));
-  for (int i = 0; i < 64; i++) {
-    if (i == static_cast<int>(
-                 IdentifiableSurface::MediaFeatureName::kForcedColors)) {
-      EXPECT_TRUE(GetDocument().WasMediaFeatureEvaluated(i));
-    } else {
-      EXPECT_FALSE(GetDocument().WasMediaFeatureEvaluated(i));
-    }
-  }
-  GetDocument().SetMediaFeatureEvaluated(
-      static_cast<int>(IdentifiableSurface::MediaFeatureName::kAnyHover));
-  for (int i = 0; i < 64; i++) {
-    if ((i == static_cast<int>(
-                  IdentifiableSurface::MediaFeatureName::kForcedColors)) ||
-        (i ==
-         static_cast<int>(IdentifiableSurface::MediaFeatureName::kAnyHover))) {
-      EXPECT_TRUE(GetDocument().WasMediaFeatureEvaluated(i));
-    } else {
-      EXPECT_FALSE(GetDocument().WasMediaFeatureEvaluated(i));
-    }
-  }
 }
 
 // This test checks that Documunt::linkManifest() returns a value conform to the
@@ -620,7 +451,7 @@ TEST_F(DocumentTest, StyleVersion) {
     <div id='x'><span class='c'></span></div>
   )HTML");
 
-  Element* element = GetDocument().getElementById(AtomicString("x"));
+  Element* element = GetElementById("x");
   EXPECT_TRUE(element);
 
   uint64_t previous_style_version = GetDocument().StyleVersion();
@@ -641,184 +472,7 @@ TEST_F(DocumentTest, StyleVersion) {
   EXPECT_NE(previous_style_version, GetDocument().StyleVersion());
 }
 
-TEST_F(DocumentTest, SynchronousMutationNotifier) {
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-
-  EXPECT_EQ(GetDocument(), observer.GetDocument());
-  EXPECT_EQ(0, observer.CountContextDestroyedCalled());
-
-  Element* div_node = GetDocument().CreateRawElement(html_names::kDivTag);
-  GetDocument().body()->AppendChild(div_node);
-
-  Element* bold_node = GetDocument().CreateRawElement(html_names::kBTag);
-  div_node->AppendChild(bold_node);
-
-  Element* italic_node = GetDocument().CreateRawElement(html_names::kITag);
-  div_node->AppendChild(italic_node);
-
-  Node* text_node = GetDocument().createTextNode("0123456789");
-  bold_node->AppendChild(text_node);
-  EXPECT_TRUE(observer.RemovedNodes().empty());
-
-  text_node->remove();
-  ASSERT_EQ(1u, observer.RemovedNodes().size());
-  EXPECT_EQ(text_node, observer.RemovedNodes()[0]);
-
-  div_node->RemoveChildren();
-  EXPECT_EQ(1u, observer.RemovedNodes().size())
-      << "ContainerNode::removeChildren() doesn't call nodeWillBeRemoved()";
-  ASSERT_EQ(1u, observer.RemovedChildrenNodes().size());
-  EXPECT_EQ(div_node, observer.RemovedChildrenNodes()[0]);
-
-  GetDocument().Shutdown();
-  EXPECT_EQ(nullptr, observer.GetDocument());
-  EXPECT_EQ(1, observer.CountContextDestroyedCalled());
-}
-
-TEST_F(DocumentTest, SynchronousMutationNotifieAppendChild) {
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-  GetDocument().body()->AppendChild(GetDocument().createTextNode("a123456789"));
-  ASSERT_EQ(1u, observer.ChildrenChangedNodes().size());
-  EXPECT_EQ(GetDocument().body(), observer.ChildrenChangedNodes()[0]);
-}
-
-TEST_F(DocumentTest, SynchronousMutationNotifieInsertBefore) {
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-  GetDocument().documentElement()->InsertBefore(
-      GetDocument().createTextNode("a123456789"), GetDocument().body());
-  ASSERT_EQ(1u, observer.ChildrenChangedNodes().size());
-  EXPECT_EQ(GetDocument().documentElement(),
-            observer.ChildrenChangedNodes()[0]);
-}
-
-TEST_F(DocumentTest, SynchronousMutationNotifierMergeTextNodes) {
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-
-  Text* merge_sample_a = GetDocument().createTextNode("a123456789");
-  GetDocument().body()->AppendChild(merge_sample_a);
-
-  Text* merge_sample_b = GetDocument().createTextNode("b123456789");
-  GetDocument().body()->AppendChild(merge_sample_b);
-
-  EXPECT_EQ(0u, observer.MergeTextNodesRecords().size());
-  GetDocument().body()->normalize();
-
-  ASSERT_EQ(1u, observer.MergeTextNodesRecords().size());
-  EXPECT_EQ(merge_sample_a, observer.MergeTextNodesRecords()[0]->node_);
-  EXPECT_EQ(merge_sample_b,
-            observer.MergeTextNodesRecords()[0]->node_to_be_removed_);
-  EXPECT_EQ(10u, observer.MergeTextNodesRecords()[0]->offset_);
-}
-
-TEST_F(DocumentTest, SynchronousMutationNotifierMoveTreeToNewDocument) {
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-
-  Node* move_sample = GetDocument().CreateRawElement(html_names::kDivTag);
-  move_sample->appendChild(GetDocument().createTextNode("a123"));
-  move_sample->appendChild(GetDocument().createTextNode("b456"));
-  GetDocument().body()->AppendChild(move_sample);
-
-  ScopedNullExecutionContext execution_context;
-  Document& another_document =
-      *Document::CreateForTest(execution_context.GetExecutionContext());
-  another_document.AppendChild(move_sample);
-
-  EXPECT_EQ(1u, observer.MoveTreeToNewDocumentNodes().size());
-  EXPECT_EQ(move_sample, observer.MoveTreeToNewDocumentNodes()[0]);
-}
-
-TEST_F(DocumentTest, SynchronousMutationNotifieRemoveChild) {
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-  GetDocument().documentElement()->RemoveChild(GetDocument().body());
-  ASSERT_EQ(1u, observer.ChildrenChangedNodes().size());
-  EXPECT_EQ(GetDocument().documentElement(),
-            observer.ChildrenChangedNodes()[0]);
-}
-
-TEST_F(DocumentTest, SynchronousMutationNotifieReplaceChild) {
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-  Element* const replaced_node = GetDocument().body();
-  GetDocument().documentElement()->ReplaceChild(
-      GetDocument().CreateRawElement(html_names::kDivTag),
-      GetDocument().body());
-  ASSERT_EQ(2u, observer.ChildrenChangedNodes().size());
-  EXPECT_EQ(GetDocument().documentElement(),
-            observer.ChildrenChangedNodes()[0]);
-  EXPECT_EQ(GetDocument().documentElement(),
-            observer.ChildrenChangedNodes()[1]);
-
-  ASSERT_EQ(1u, observer.RemovedNodes().size());
-  EXPECT_EQ(replaced_node, observer.RemovedNodes()[0]);
-}
-
-TEST_F(DocumentTest, SynchronousMutationNotifierSplitTextNode) {
-  V8TestingScope scope;
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-
-  Text* split_sample = GetDocument().createTextNode("0123456789");
-  GetDocument().body()->AppendChild(split_sample);
-
-  split_sample->splitText(4, ASSERT_NO_EXCEPTION);
-  ASSERT_EQ(1u, observer.SplitTextNodes().size());
-  EXPECT_EQ(split_sample, observer.SplitTextNodes()[0]);
-}
-
-TEST_F(DocumentTest, SynchronousMutationNotifierUpdateCharacterData) {
-  auto& observer =
-      *MakeGarbageCollected<TestSynchronousMutationObserver>(GetDocument());
-
-  Text* append_sample = GetDocument().createTextNode("a123456789");
-  GetDocument().body()->AppendChild(append_sample);
-
-  Text* delete_sample = GetDocument().createTextNode("b123456789");
-  GetDocument().body()->AppendChild(delete_sample);
-
-  Text* insert_sample = GetDocument().createTextNode("c123456789");
-  GetDocument().body()->AppendChild(insert_sample);
-
-  Text* replace_sample = GetDocument().createTextNode("c123456789");
-  GetDocument().body()->AppendChild(replace_sample);
-
-  EXPECT_EQ(0u, observer.UpdatedCharacterDataRecords().size());
-
-  append_sample->appendData("abc");
-  ASSERT_EQ(1u, observer.UpdatedCharacterDataRecords().size());
-  EXPECT_EQ(append_sample, observer.UpdatedCharacterDataRecords()[0]->node_);
-  EXPECT_EQ(10u, observer.UpdatedCharacterDataRecords()[0]->offset_);
-  EXPECT_EQ(0u, observer.UpdatedCharacterDataRecords()[0]->old_length_);
-  EXPECT_EQ(3u, observer.UpdatedCharacterDataRecords()[0]->new_length_);
-
-  delete_sample->deleteData(3, 4, ASSERT_NO_EXCEPTION);
-  ASSERT_EQ(2u, observer.UpdatedCharacterDataRecords().size());
-  EXPECT_EQ(delete_sample, observer.UpdatedCharacterDataRecords()[1]->node_);
-  EXPECT_EQ(3u, observer.UpdatedCharacterDataRecords()[1]->offset_);
-  EXPECT_EQ(4u, observer.UpdatedCharacterDataRecords()[1]->old_length_);
-  EXPECT_EQ(0u, observer.UpdatedCharacterDataRecords()[1]->new_length_);
-
-  insert_sample->insertData(3, "def", ASSERT_NO_EXCEPTION);
-  ASSERT_EQ(3u, observer.UpdatedCharacterDataRecords().size());
-  EXPECT_EQ(insert_sample, observer.UpdatedCharacterDataRecords()[2]->node_);
-  EXPECT_EQ(3u, observer.UpdatedCharacterDataRecords()[2]->offset_);
-  EXPECT_EQ(0u, observer.UpdatedCharacterDataRecords()[2]->old_length_);
-  EXPECT_EQ(3u, observer.UpdatedCharacterDataRecords()[2]->new_length_);
-
-  replace_sample->replaceData(6, 4, "ghi", ASSERT_NO_EXCEPTION);
-  ASSERT_EQ(4u, observer.UpdatedCharacterDataRecords().size());
-  EXPECT_EQ(replace_sample, observer.UpdatedCharacterDataRecords()[3]->node_);
-  EXPECT_EQ(6u, observer.UpdatedCharacterDataRecords()[3]->offset_);
-  EXPECT_EQ(4u, observer.UpdatedCharacterDataRecords()[3]->old_length_);
-  EXPECT_EQ(3u, observer.UpdatedCharacterDataRecords()[3]->new_length_);
-}
-
-// This tests that meta-theme-color can be found correctly
+// This tests that meta-theme-color can be found correctly.
 TEST_F(DocumentTest, ThemeColor) {
   {
     SetHtmlInnerHTML(
@@ -873,58 +527,6 @@ TEST_F(DocumentTest, ValidationMessageCleanup) {
   GetPage().SetValidationMessageClientForTesting(original_client);
 }
 
-// Verifies that calling EnsurePaintLocationDataValidForNode cleans compositor
-// inputs only when necessary. We generally want to avoid cleaning the inputs,
-// as it is more expensive than just doing layout.
-TEST_F(DocumentTest,
-       EnsurePaintLocationDataValidForNodeCompositingInputsOnlyWhenNecessary) {
-  GetDocument().body()->setInnerHTML(R"HTML(
-    <div id='ancestor'>
-      <div id='sticky' style='position:sticky;'>
-        <div id='stickyChild'></div>
-      </div>
-      <div id='nonSticky'></div>
-    </div>
-  )HTML");
-  GetDocument().UpdateStyleAndLayoutTree();
-  EXPECT_EQ(DocumentLifecycle::kStyleClean,
-            GetDocument().Lifecycle().GetState());
-
-  // Asking for any element that is not affected by a sticky element should only
-  // advance the lifecycle to layout clean.
-  GetDocument().EnsurePaintLocationDataValidForNode(
-      GetDocument().getElementById(AtomicString("ancestor")),
-      DocumentUpdateReason::kTest);
-  EXPECT_EQ(DocumentLifecycle::kLayoutClean,
-            GetDocument().Lifecycle().GetState());
-
-  GetDocument().EnsurePaintLocationDataValidForNode(
-      GetDocument().getElementById(AtomicString("nonSticky")),
-      DocumentUpdateReason::kTest);
-  EXPECT_EQ(DocumentLifecycle::kLayoutClean,
-            GetDocument().Lifecycle().GetState());
-
-  // However, asking for either the sticky element or it's descendents should
-  // clean compositing inputs as well.
-  GetDocument().EnsurePaintLocationDataValidForNode(
-      GetDocument().getElementById(AtomicString("sticky")),
-      DocumentUpdateReason::kTest);
-  EXPECT_EQ(DocumentLifecycle::kLayoutClean,
-            GetDocument().Lifecycle().GetState());
-
-  // Dirty layout.
-  GetDocument().body()->setAttribute(html_names::kStyleAttr,
-                                     AtomicString("background: red;"));
-  EXPECT_EQ(DocumentLifecycle::kVisualUpdatePending,
-            GetDocument().Lifecycle().GetState());
-
-  GetDocument().EnsurePaintLocationDataValidForNode(
-      GetDocument().getElementById(AtomicString("stickyChild")),
-      DocumentUpdateReason::kTest);
-  EXPECT_EQ(DocumentLifecycle::kLayoutClean,
-            GetDocument().Lifecycle().GetState());
-}
-
 // Tests that the difference in computed style of direction on the html and body
 // elements does not trigger a style recalc for viewport style propagation when
 // the computed style for another element in the document is recalculated.
@@ -937,7 +539,7 @@ TEST_F(DocumentTest, ViewportPropagationNoRecalc) {
 
   int old_element_count = GetDocument().GetStyleEngine().StyleForElementCount();
 
-  Element* div = GetDocument().getElementById(AtomicString("recalc"));
+  Element* div = GetElementById("recalc");
   div->setAttribute(html_names::kStyleAttr, AtomicString("color:green"));
   GetDocument().UpdateStyleAndLayoutTree();
 
@@ -1041,7 +643,7 @@ TEST_F(DocumentTest, CanExecuteScriptsWithSandboxAndIsolatedWorld) {
   DOMWrapperWorld* world_with_csp =
       DOMWrapperWorld::EnsureIsolatedWorld(isolate, kIsolatedWorldWithCSPId);
   IsolatedWorldCSP::Get().SetContentSecurityPolicy(
-      kIsolatedWorldWithCSPId, String::FromUTF8("script-src *"),
+      kIsolatedWorldWithCSPId, "script-src *",
       SecurityOrigin::Create(KURL("chrome-extension://123")));
   ScriptState* isolated_world_with_csp_script_state =
       ToScriptState(frame, *world_with_csp);
@@ -1069,6 +671,52 @@ TEST_F(DocumentTest, CanExecuteScriptsWithSandboxAndIsolatedWorld) {
   }
 }
 
+TEST_F(DocumentTest, CookieAccessInIsolatedWorlds) {
+  NavigateTo(KURL("https://www.example.com/"));
+
+  LocalFrame* frame = GetDocument().GetFrame();
+  frame->GetSettings()->SetScriptEnabled(true);
+  ScriptState* main_world_script_state = ToScriptStateForMainWorld(frame);
+  v8::Isolate* isolate = main_world_script_state->GetIsolate();
+
+  constexpr int kUnrestrictedWorldId = 11;
+  ScriptState* unrestricted_world_script_state = ToScriptState(
+      frame,
+      *DOMWrapperWorld::EnsureIsolatedWorld(isolate, kUnrestrictedWorldId));
+
+  constexpr int kRestrictedWorldId = 12;
+  WebIsolatedWorldInfo info;
+  info.is_restricted = true;
+  SetIsolatedWorldInfo(kRestrictedWorldId, info);
+  ScriptState* restricted_world_script_state = ToScriptState(
+      frame,
+      *DOMWrapperWorld::EnsureIsolatedWorld(isolate, kRestrictedWorldId));
+
+  for (ScriptState* script_state :
+       {main_world_script_state, unrestricted_world_script_state}) {
+    ScriptState::Scope scope(script_state);
+    DummyExceptionStateForTesting exception_state;
+    GetDocument().cookie(script_state, exception_state);
+    EXPECT_FALSE(exception_state.HadException());
+  }
+  {
+    ScriptState::Scope scope(restricted_world_script_state);
+    DummyExceptionStateForTesting get_exception_state;
+    GetDocument().cookie(restricted_world_script_state, get_exception_state);
+    EXPECT_EQ(get_exception_state.CodeAs<DOMExceptionCode>(),
+              DOMExceptionCode::kSecurityError);
+
+    DummyExceptionStateForTesting set_exception_state;
+    GetDocument().setCookie(restricted_world_script_state, "name=value",
+                            set_exception_state);
+    EXPECT_EQ(set_exception_state.CodeAs<DOMExceptionCode>(),
+              DOMExceptionCode::kSecurityError);
+  }
+
+  // The setting is global, so restore the default for other tests.
+  DOMWrapperWorld::ClearIsolatedWorldRestrictionForTesting(kRestrictedWorldId);
+}
+
 TEST_F(DocumentTest, ElementFromPointOnScrollbar) {
   USE_NON_OVERLAY_SCROLLBARS_OR_QUIT();
 
@@ -1088,7 +736,7 @@ TEST_F(DocumentTest, ElementFromPointOnScrollbar) {
   EXPECT_EQ(GetDocument().ElementFromPoint(1, 590), GetDocument().body());
 
   // Add width which will cause a horizontal scrollbar.
-  auto* content = GetDocument().getElementById(AtomicString("content"));
+  auto* content = GetElementById("content");
   content->setAttribute(html_names::kStyleAttr, AtomicString("width: 101%;"));
 
   // A hit test on the horizontal scrollbar should not return an element because
@@ -1111,7 +759,7 @@ TEST_F(DocumentTest, ElementFromPointWithPageZoom) {
   )HTML");
 
   // A hit test on the content div should hit it.
-  auto* content = GetDocument().getElementById(AtomicString("content"));
+  auto* content = GetElementById("content");
   EXPECT_EQ(GetDocument().ElementFromPoint(1, 8), content);
   // A hit test below the content div should not hit it.
   EXPECT_EQ(GetDocument().ElementFromPoint(1, 12), GetDocument().body());
@@ -1189,11 +837,11 @@ TEST_F(DocumentTest, FindInPageUkmInFrame) {
   std::string base_url = "http://internal.test/";
 
   url_test_helpers::RegisterMockedURLLoadFromBase(
-      WebString::FromUTF8(base_url), test::CoreTestDataPath(),
-      WebString::FromUTF8("visible_iframe.html"));
+      WebString::FromUtf8(base_url), test::CoreTestDataPath(),
+      WebString("visible_iframe.html"));
   url_test_helpers::RegisterMockedURLLoadFromBase(
-      WebString::FromUTF8(base_url), test::CoreTestDataPath(),
-      WebString::FromUTF8("single_iframe.html"));
+      WebString::FromUtf8(base_url), test::CoreTestDataPath(),
+      WebString("single_iframe.html"));
 
   frame_test_helpers::WebViewHelper web_view_helper;
   WebViewImpl* web_view_impl =
@@ -1394,13 +1042,10 @@ TEST_F(DocumentTest, HasPrivateTokenSuccess) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasPrivateToken");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasPrivateToken(
       script_state, "https://issuer.example", exception_state);
@@ -1422,13 +1067,10 @@ TEST_F(DocumentTest, HasPrivateTokenSuccessWithFalseValue) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasPrivateToken");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasPrivateToken(
       script_state, "https://issuer.example", exception_state);
@@ -1450,13 +1092,10 @@ TEST_F(DocumentTest, HasPrivateTokenOperationError) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasPrivateToken");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasPrivateToken(
       script_state, "https://issuer.example", exception_state);
@@ -1480,13 +1119,10 @@ TEST_F(DocumentTest, HasPrivateTokenInvalidArgument) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasPrivateToken");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasPrivateToken(
       script_state, "https://issuer.example", exception_state);
@@ -1510,13 +1146,10 @@ TEST_F(DocumentTest, HasPrivateTokenResourceExhausted) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasPrivateToken");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasPrivateToken(
       script_state, "https://issuer.example", exception_state);
@@ -1539,13 +1172,10 @@ TEST_F(DocumentTest, HasRedemptionRecordSuccess) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasRedemptionRecord");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasRedemptionRecord(
       script_state, "https://issuer.example", exception_state);
@@ -1567,13 +1197,10 @@ TEST_F(DocumentTest, HasRedemptionRecordSuccessWithFalseValue) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasRedemptionRecord");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasRedemptionRecord(
       script_state, "https://issuer.example", exception_state);
@@ -1595,13 +1222,10 @@ TEST_F(DocumentTest, HasRedemptionRecordOperationError) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasRedemptionRecord");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasRedemptionRecord(
       script_state, "https://issuer.example", exception_state);
@@ -1625,13 +1249,10 @@ TEST_F(DocumentTest, HasRedemptionRecordInvalidArgument) {
   Document& document = scope.GetDocument();
   document.GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       network::mojom::blink::TrustTokenQueryAnswerer::Name_,
-      WTF::BindRepeating(&MockTrustTokenQueryAnswerer::Bind,
-                         WTF::Unretained(&answerer)));
+      BindRepeating(&MockTrustTokenQueryAnswerer::Bind, Unretained(&answerer)));
 
   ScriptState* script_state = scope.GetScriptState();
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kOperation, "Document",
-                                 "hasRedemptionRecord");
+  ExceptionState exception_state(script_state->GetIsolate());
 
   auto promise = document.hasRedemptionRecord(
       script_state, "https://issuer.example", exception_state);
@@ -1744,7 +1365,8 @@ class ParameterizedViewportFitDocumentTest
       html.Append("'>");
     }
 
-    GetDocument().documentElement()->setInnerHTML(html.ReleaseString());
+    GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(
+        html.ReleaseString());
     UpdateAllLifecyclePhasesForTest();
   }
 };
@@ -1771,11 +1393,20 @@ class MockReportingContext final : public ReportingContext {
  public:
   explicit MockReportingContext(ExecutionContext& ec) : ReportingContext(ec) {}
 
-  void QueueReport(Report* report, const Vector<String>& endpoint) override {
+  void QueueReport(Report* report, const Vector<String>& endpoints) override {
     report_count++;
+    last_report = report;
+    last_endpoints = endpoints;
+  }
+
+  void Trace(Visitor* visitor) const override {
+    visitor->Trace(last_report);
+    ReportingContext::Trace(visitor);
   }
 
   unsigned report_count = 0;
+  Member<Report> last_report;
+  Vector<String> last_endpoints;
 };
 
 }  // namespace
@@ -1870,19 +1501,15 @@ TEST_F(UnassociatedListedElementTest, GetUnassociatedListedElements) {
   unassociated_custom_element->SetIdAttribute(
       AtomicString("unassociated_custom_element"));
   GetDocument().body()->AppendChild(unassociated_custom_element);
-  ASSERT_TRUE(GetDocument().getElementById(
-      AtomicString("unassociated_custom_element")));
+  ASSERT_TRUE(GetElementById("unassociated_custom_element"));
 
   // Add associated form-associated custom element.
   Element* associated_custom_element =
       CreateElement(AtomicString("input")).WithIsValue(AtomicString("a-b"));
   associated_custom_element->SetIdAttribute(
       AtomicString("associated_custom_element"));
-  GetDocument()
-      .getElementById(AtomicString("form"))
-      ->AppendChild(associated_custom_element);
-  ASSERT_TRUE(
-      GetDocument().getElementById(AtomicString("associated_custom_element")));
+  GetElementById("form")->AppendChild(associated_custom_element);
+  ASSERT_TRUE(GetElementById("associated_custom_element"));
 
   auto expected_elements = [&] {
     return ElementsAre(
@@ -1950,7 +1577,7 @@ TEST_F(UnassociatedListedElementTest,
       GetDocument().UnassociatedListedElements();
   EXPECT_THAT(listed_elements, ElementsAre(GetElement("input_id")));
 
-  GetDocument().getElementById(AtomicString("input_id"))->remove();
+  GetElementById("input_id")->remove();
   listed_elements = GetDocument().UnassociatedListedElements();
   EXPECT_EQ(0u, listed_elements.size());
 }
@@ -1969,8 +1596,7 @@ TEST_F(UnassociatedListedElementTest,
       GetDocument().UnassociatedListedElements();
   EXPECT_THAT(listed_elements, ElementsAre(GetElement("input_id")));
 
-  GetDocument()
-      .getElementById(AtomicString("input_id"))
+  GetElementById("input_id")
       ->setAttribute(html_names::kFormAttr, AtomicString("form_id"));
   listed_elements = GetDocument().UnassociatedListedElements();
   EXPECT_EQ(0u, listed_elements.size());
@@ -1989,9 +1615,7 @@ TEST_F(UnassociatedListedElementTest,
       GetDocument().UnassociatedListedElements();
   EXPECT_EQ(0u, listed_elements.size());
 
-  GetDocument()
-      .getElementById(AtomicString("input_id"))
-      ->removeAttribute(html_names::kFormAttr);
+  GetElementById("input_id")->removeAttribute(html_names::kFormAttr);
   listed_elements = GetDocument().UnassociatedListedElements();
   EXPECT_THAT(listed_elements, ElementsAre(GetElement("input_id")));
 }
@@ -2008,8 +1632,7 @@ TEST_F(UnassociatedListedElementTest,
       GetDocument().UnassociatedListedElements();
   EXPECT_EQ(0u, listed_elements.size());
 
-  GetDocument()
-      .getElementById(AtomicString("input_id"))
+  GetElementById("input_id")
       ->setAttribute(html_names::kFormAttr, AtomicString("nonexistent_id"));
   listed_elements = GetDocument().UnassociatedListedElements();
   EXPECT_THAT(listed_elements, ElementsAre(GetElement("input_id")));
@@ -2062,13 +1685,13 @@ TEST_F(UnassociatedListedElementTest,
       GetDocument().UnassociatedListedElements();
   EXPECT_THAT(listed_elements, ElementsAre(GetElement("input_id")));
 
-  auto* div = GetDocument().getElementById(AtomicString("div_id"));
+  auto* div = GetElementById("div_id");
   div->remove();
   listed_elements = GetDocument().UnassociatedListedElements();
   EXPECT_EQ(0u, listed_elements.size());
 }
 
-class TopLevelFormsListTest : public DocumentTest {
+class OutermostFormsListTest : public DocumentTest {
  public:
   HTMLFormElement* GetFormElement(const char* id) {
     return DynamicTo<HTMLFormElement>(GetElementById(id));
@@ -2079,8 +1702,8 @@ class TopLevelFormsListTest : public DocumentTest {
   }
 };
 
-// Tests that `GetTopLevelForms` correctly lists forms in the light DOM.
-TEST_F(TopLevelFormsListTest, FormsInLightDom) {
+// Tests that `GetOutermostForms` correctly lists forms in the light DOM.
+TEST_F(OutermostFormsListTest, FormsInLightDom) {
   SetHtmlInnerHTML(R"HTML(
     <form id="f1">
       <input type="text">
@@ -2091,16 +1714,16 @@ TEST_F(TopLevelFormsListTest, FormsInLightDom) {
       </form>
     </div>
   )HTML");
-  EXPECT_THAT(GetDocument().GetTopLevelForms(),
+  EXPECT_THAT(GetDocument().GetOutermostForms(),
               ElementsAre(GetFormElement("f1"), GetFormElement("f2")));
   // A second call has the same result.
-  EXPECT_THAT(GetDocument().GetTopLevelForms(),
+  EXPECT_THAT(GetDocument().GetOutermostForms(),
               ElementsAre(GetFormElement("f1"), GetFormElement("f2")));
 }
 
-// Tests that `GetTopLevelForms` functions correctly after dynamic form element
+// Tests that `GetOutermostForms` functions correctly after dynamic form element
 // insertion and removal.
-TEST_F(TopLevelFormsListTest, FormsInLightDomInsertionAndRemoval) {
+TEST_F(OutermostFormsListTest, FormsInLightDomInsertionAndRemoval) {
   SetHtmlInnerHTML(R"HTML(
     <form id="f1">
       <input type="text">
@@ -2111,29 +1734,29 @@ TEST_F(TopLevelFormsListTest, FormsInLightDomInsertionAndRemoval) {
       </form>
     </div>
   )HTML");
-  EXPECT_THAT(GetDocument().GetTopLevelForms(),
+  EXPECT_THAT(GetDocument().GetOutermostForms(),
               ElementsAre(GetFormElement("f1"), GetFormElement("f2")));
 
   // Adding a new form element invalidates the cache.
   Element* new_form = CreateElement(AtomicString("form"));
   new_form->SetIdAttribute(AtomicString("f3"));
-  EXPECT_THAT(GetDocument().GetTopLevelForms(),
+  EXPECT_THAT(GetDocument().GetOutermostForms(),
               ElementsAre(GetFormElement("f1"), GetFormElement("f2")));
   GetDocument().body()->AppendChild(new_form);
-  EXPECT_THAT(GetDocument().GetTopLevelForms(),
+  EXPECT_THAT(GetDocument().GetOutermostForms(),
               ElementsAre(GetFormElement("f1"), GetFormElement("f3"),
                           GetFormElement("f2")));
 
   // Removing a form element invalidates the cache.
   GetFormElement("f2")->remove();
-  EXPECT_THAT(GetDocument().GetTopLevelForms(),
+  EXPECT_THAT(GetDocument().GetOutermostForms(),
               ElementsAre(GetFormElement("f1"), GetFormElement("f3")));
 }
 
-// Tests that top level forms inside shadow DOM are listed correctly and
+// Tests that outermost forms inside shadow DOM are listed correctly and
 // insertion and removal updates the cache.
-TEST_F(TopLevelFormsListTest, FormsInShadowDomInsertionAndRemoval) {
-  GetDocument().body()->setHTMLUnsafe(R"HTML(
+TEST_F(OutermostFormsListTest, FormsInShadowDomInsertionAndRemoval) {
+  GetDocument().body()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
     <form id="f1">
       <input type="text">
     </form>
@@ -2147,21 +1770,21 @@ TEST_F(TopLevelFormsListTest, FormsInShadowDomInsertionAndRemoval) {
   )HTML");
   HTMLFormElement* f2 =
       GetFormElement("f2", *GetElementById("d")->GetShadowRoot());
-  EXPECT_THAT(GetDocument().GetTopLevelForms(),
+  EXPECT_THAT(GetDocument().GetOutermostForms(),
               ElementsAre(GetFormElement("f1"), f2));
 
   // Removing f1 updates the cache.
   GetFormElement("f1")->remove();
-  EXPECT_THAT(GetDocument().GetTopLevelForms(), ElementsAre(f2));
+  EXPECT_THAT(GetDocument().GetOutermostForms(), ElementsAre(f2));
 
   // Removing f2 also updates the cache.
   f2->remove();
-  EXPECT_THAT(GetDocument().GetTopLevelForms(), IsEmpty());
+  EXPECT_THAT(GetDocument().GetOutermostForms(), IsEmpty());
 }
 
-// Tests that nested forms across shadow DOM are ignored by `GetTopLevelForms`.
-TEST_F(TopLevelFormsListTest, GetTopLevelFormsIgnoresNestedChildren) {
-  GetDocument().body()->setHTMLUnsafe(R"HTML(
+// Tests that nested forms across shadow DOM are ignored by `GetOutermostForms`.
+TEST_F(OutermostFormsListTest, GetOutermostFormsIgnoresNestedChildren) {
+  GetDocument().body()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
     <form id="f1">
       <input type="text">
       <div id="d">
@@ -2173,7 +1796,7 @@ TEST_F(TopLevelFormsListTest, GetTopLevelFormsIgnoresNestedChildren) {
       </div>
     </form>
   )HTML");
-  EXPECT_THAT(GetDocument().GetTopLevelForms(),
+  EXPECT_THAT(GetDocument().GetOutermostForms(),
               ElementsAre(GetFormElement("f1")));
 }
 
@@ -2202,94 +1825,81 @@ TEST_F(DocumentTest, DocumentDefiningElementWithMultipleBodies) {
   EXPECT_FALSE(body2->GetLayoutBox()->GetScrollableArea());
 }
 
-TEST_F(DocumentTest, LayoutReplacedUseCounterNoStyles) {
-  SetHtmlInnerHTML(R"HTML(
-    <img>
-  )HTML");
+class DocumentURLCacheTest : public DocumentTest {
+ public:
+  DocumentURLCacheTest() {
+    scoped_feature_list_.InitAndEnableFeatureWithParameters(
+        features::kOptimizeHTMLElementUrls, {{"cache_size", "5"}});
+    cache_ = new Document::URLCache();
+  }
 
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElement));
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElementWithObjectProp));
+  ~DocumentURLCacheTest() override { delete cache_; }
+
+  Document::URLCache* Cache() { return cache_; }
+
+ protected:
+  const KURL& BaseUrl() {
+    static const KURL base_url(AtomicString("https://example.com"));
+    return base_url;
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+  raw_ptr<Document::URLCache, UnprotectedInRelease | DanglingUntriaged> cache_ =
+      nullptr;
+};
+
+TEST_F(DocumentURLCacheTest, Get) {
+  KURL result = Cache()->Get(BaseUrl(), "hello");
+  EXPECT_TRUE(result.IsEmpty());
 }
 
-TEST_F(DocumentTest, LayoutReplacedUseCounterExplicitlyHidden) {
-  SetHtmlInnerHTML(R"HTML(
-    <style> .tag { overflow: hidden } </style>
-    <img class=tag>
-  )HTML");
-
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElement));
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElementWithObjectProp));
+TEST_F(DocumentURLCacheTest, Put) {
+  KURL resolved_url("https://example.com/hello");
+  Cache()->Put(BaseUrl(), "hello", resolved_url);
+  KURL result = Cache()->Get(BaseUrl(), "hello");
+  EXPECT_FALSE(result.IsEmpty());
+  EXPECT_EQ(result, resolved_url);
 }
 
-TEST_F(DocumentTest, LayoutReplacedUseCounterExplicitlyVisible) {
-  SetHtmlInnerHTML(R"HTML(
-    <style> .tag { overflow: visible } </style>
-    <img class=tag>
-  )HTML");
+TEST_F(DocumentURLCacheTest, ExceedsCacheSize) {
+  Cache()->Put(BaseUrl(), "hello1", KURL("https://example.com/hello1"));
+  Cache()->Put(BaseUrl(), "hello2", KURL("https://example.com/hello2"));
+  Cache()->Put(BaseUrl(), "hello3", KURL("https://example.com/hello3"));
+  Cache()->Put(BaseUrl(), "hello4", KURL("https://example.com/hello4"));
+  Cache()->Put(BaseUrl(), "hello5", KURL("https://example.com/hello5"));
+  EXPECT_EQ(Cache()->CacheSizeForTesting(), 5);
 
-  EXPECT_TRUE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElement));
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElementWithObjectProp));
+  Cache()->Put(BaseUrl(), "hello6", KURL("https://example.com/hello6"));
+  EXPECT_EQ(Cache()->CacheSizeForTesting(), 5);
+
+  EXPECT_TRUE(Cache()->Get(BaseUrl(), "hello1").IsEmpty());
+  EXPECT_FALSE(Cache()->Get(BaseUrl(), "hello6").IsEmpty());
 }
 
-TEST_F(DocumentTest, LayoutReplacedUseCounterExplicitlyVisibleWithObjectFit) {
-  SetHtmlInnerHTML(R"HTML(
-    <style> .tag { overflow: visible; object-fit: cover; } </style>
-    <img class=tag>
-  )HTML");
+TEST_F(DocumentURLCacheTest, RemoveOldEntries) {
+  const KURL base2("https://test.com");
+  Cache()->Put(BaseUrl(), "hello1", KURL("https://example.com/hello1"));
+  Cache()->Put(base2, "hello2", KURL("https://example.com/hello2"));
+  Cache()->Put(base2, "hello3", KURL("https://example.com/hello3"));
+  Cache()->Put(base2, "hello4", KURL("https://example.com/hello4"));
+  Cache()->Put(BaseUrl(), "hello5", KURL("https://example.com/hello5"));
 
-  EXPECT_TRUE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElement));
-  EXPECT_TRUE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElementWithObjectProp));
-}
+  EXPECT_EQ(Cache()->CacheSizeForTesting(), 5);
+  EXPECT_FALSE(Cache()->Get(BaseUrl(), "hello1").IsEmpty());
+  EXPECT_FALSE(Cache()->Get(base2, "hello2").IsEmpty());
+  EXPECT_FALSE(Cache()->Get(base2, "hello3").IsEmpty());
+  EXPECT_FALSE(Cache()->Get(base2, "hello4").IsEmpty());
+  EXPECT_FALSE(Cache()->Get(BaseUrl(), "hello5").IsEmpty());
 
-TEST_F(DocumentTest, LayoutReplacedUseCounterExplicitlyVisibleLaterHidden) {
-  SetHtmlInnerHTML(R"HTML(
-    <style>
-      img { overflow: visible; }
-      .tag { overflow: hidden; }
-    </style>
-    <img class=tag>
-  )HTML");
+  Cache()->RemoveOldEntries(base2);
 
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElement));
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElementWithObjectProp));
-}
-
-TEST_F(DocumentTest, LayoutReplacedUseCounterIframe) {
-  SetHtmlInnerHTML(R"HTML(
-    <style>
-      iframe { overflow: visible; }
-    </style>
-    <iframe></iframe>
-  )HTML");
-
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElement));
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElementWithObjectProp));
-}
-
-TEST_F(DocumentTest, LayoutReplacedUseCounterSvg) {
-  SetHtmlInnerHTML(R"HTML(
-    <style>
-      svg { overflow: visible; }
-    </style>
-    <svg></svg>
-  )HTML");
-
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElement));
-  EXPECT_FALSE(GetDocument().IsUseCounted(
-      WebFeature::kExplicitOverflowVisibleOnReplacedElementWithObjectProp));
+  EXPECT_EQ(Cache()->CacheSizeForTesting(), 2);
+  EXPECT_FALSE(Cache()->Get(BaseUrl(), "hello1").IsEmpty());
+  EXPECT_TRUE(Cache()->Get(base2, "hello2").IsEmpty());
+  EXPECT_TRUE(Cache()->Get(base2, "hello3").IsEmpty());
+  EXPECT_TRUE(Cache()->Get(base2, "hello4").IsEmpty());
+  EXPECT_FALSE(Cache()->Get(BaseUrl(), "hello5").IsEmpty());
 }
 
 // https://crbug.com/1311370
@@ -2333,10 +1943,10 @@ TEST_F(DocumentTest, ActiveModalDialog) {
     <dialog popover id="popover"></dialog>
   )HTML");
 
-  HTMLDialogElement* modal = DynamicTo<HTMLDialogElement>(
-      GetDocument().getElementById(AtomicString("modal")));
-  HTMLDialogElement* popover = DynamicTo<HTMLDialogElement>(
-      GetDocument().getElementById(AtomicString("popover")));
+  HTMLDialogElement* modal =
+      DynamicTo<HTMLDialogElement>(GetElementById("modal"));
+  HTMLDialogElement* popover =
+      DynamicTo<HTMLDialogElement>(GetElementById("popover"));
 
   ASSERT_TRUE(modal);
   ASSERT_TRUE(popover);
@@ -2368,6 +1978,176 @@ TEST_F(DocumentTest, LifecycleState_DirtyStyle_NoBody) {
             DocumentLifecycle::kVisualUpdatePending);
 }
 
+TEST_F(DocumentTest,
+       MetricsAreReported_WhenPotentialSyntheticSelectIsInNestedForm) {
+  SetHtmlInnerHTML(R"HTML(
+    <form id="f1">
+      <form id="nested-form">
+        <custom-element aria-haspopup="not-listbox"></custom-element>
+      </form>
+    </form>
+  )HTML");
+  Document& document = GetDocument();
+
+  document.GetOutermostForms();
+
+  EXPECT_TRUE(document.IsUseCounted(
+      blink::mojom::WebFeature::kAutofillMaybeSyntheticSelect));
+  EXPECT_FALSE(document.IsUseCounted(
+      blink::mojom::WebFeature::kAutofillSyntheticSelect));
+}
+
+TEST_F(DocumentTest,
+       MetricsAreReported_WhenSyntheticSelectIsInNestedForm) {
+  SetHtmlInnerHTML(R"HTML(
+    <form id="f1">
+      <form id="nested-form">
+        <custom-select aria-haspopup="listbox"></custom-select>
+      </form>
+    </form>
+  )HTML");
+  Document& document = GetDocument();
+
+  document.GetOutermostForms();
+
+  EXPECT_FALSE(document.IsUseCounted(
+      blink::mojom::WebFeature::kAutofillMaybeSyntheticSelect));
+  EXPECT_TRUE(document.IsUseCounted(
+      blink::mojom::WebFeature::kAutofillSyntheticSelect));
+}
+
+struct SyntheticSelectTestCase {
+  std::string_view html;
+  bool has_synthetic_select;
+  bool has_potential_synthetic_select;
+  std::string test_name;
+};
+
+class ParametrizedSyntheticSelectTest
+    : public DocumentTest,
+      public testing::WithParamInterface<SyntheticSelectTestCase> {};
+
+TEST_P(ParametrizedSyntheticSelectTest, MetricsAreReported_WhenSelectIsInForm) {
+  SyntheticSelectTestCase test_case = GetParam();
+  std::string html = R"HTML(<form id="f1">)HTML";
+  html += test_case.html;
+  html += "</form>";
+  SetHtmlInnerHTML(html);
+  Document& document = GetDocument();
+
+  document.GetOutermostForms();
+
+  EXPECT_EQ(document.IsUseCounted(
+                blink::mojom::WebFeature::kAutofillMaybeSyntheticSelect),
+            test_case.has_potential_synthetic_select);
+  EXPECT_EQ(
+      document.IsUseCounted(blink::mojom::WebFeature::kAutofillSyntheticSelect),
+      test_case.has_synthetic_select);
+}
+
+TEST_P(ParametrizedSyntheticSelectTest,
+       MetricsAreNotReported_WhenSelectIsNotInForm) {
+  SyntheticSelectTestCase test_case = GetParam();
+  SetHtmlInnerHTML(test_case.html);
+  Document& document = GetDocument();
+
+  document.GetOutermostForms();
+
+  EXPECT_FALSE(document.IsUseCounted(
+      blink::mojom::WebFeature::kAutofillMaybeSyntheticSelect));
+  EXPECT_FALSE(document.IsUseCounted(
+      blink::mojom::WebFeature::kAutofillSyntheticSelect));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    NotSyntheticSelect,
+    ParametrizedSyntheticSelectTest,
+    testing::Values(
+        SyntheticSelectTestCase{
+            R"HTML(
+            <select aria-haspopup="abcd"></select>
+            )HTML",
+            false, false, "SelectWithAriaHaspopup"},
+        SyntheticSelectTestCase{
+            R"HTML(
+            <select aria-expanded="abcd"></select>
+            )HTML",
+            false, false, "SelectWithAriaExpanded"}),
+    [](const testing::TestParamInfo<ParametrizedSyntheticSelectTest::ParamType>&
+           info) { return info.param.test_name; });
+
+INSTANTIATE_TEST_SUITE_P(
+    MaybeSyntheticSelect,
+    ParametrizedSyntheticSelectTest,
+    testing::Values(
+        SyntheticSelectTestCase{
+            R"HTML(
+              <custom-element aria-haspopup="abcd"></custom-element>
+            )HTML",
+            false, true, "AriaHaspopup"},
+        SyntheticSelectTestCase{
+            R"HTML(
+              <custom-element aria-expanded="abcd"></custom-element>
+            )HTML",
+            false, true, "AriaExpanded"}),
+    [](const testing::TestParamInfo<ParametrizedSyntheticSelectTest::ParamType>&
+           info) { return info.param.test_name; });
+
+INSTANTIATE_TEST_SUITE_P(
+    IsSyntheticSelect,
+    ParametrizedSyntheticSelectTest,
+    testing::Values(
+        SyntheticSelectTestCase{
+            R"HTML(
+              <mat-select aria-expanded="abcd"></mat-select>
+            )HTML",
+            true, false, "SelectInTagName"},
+        SyntheticSelectTestCase{
+            R"HTML(
+              <mat-SeLeCT aria-expanded="abcd"></mat-SeLeCT>
+            )HTML",
+            true, false, "MixedCaseSelectInTagName"},
+        SyntheticSelectTestCase{
+            R"HTML(
+              <custom-element class="mat-select" aria-expanded="abcd"></custom-element>
+            )HTML",
+            true, false, "SelectInClassAttribute"},
+        SyntheticSelectTestCase{
+            R"HTML(
+              <custom-element class="MaT-SELECT" aria-expanded="abcd"></custom-element>
+            )HTML",
+            true, false, "MixedCaseSelectInClassAttribute"},
+        SyntheticSelectTestCase{
+            R"HTML(
+              <custom-element name="mat-select" aria-expanded="abcd"></custom-element>
+            )HTML",
+            true, false, "SelectInNameAttribute"},
+        SyntheticSelectTestCase{
+            R"HTML(
+              <custom-element name="MaT-SELECT" aria-expanded="abcd"></custom-element>
+            )HTML",
+            true, false, "MixedCaseSelectInNameAttribute"},
+        SyntheticSelectTestCase{
+            R"HTML(
+              <custom-element role="combobox" aria-expanded="abcd"></custom-element>
+            )HTML",
+            true, false, "RoleIsCombobox"},
+        SyntheticSelectTestCase{
+            R"HTML(
+              <custom-element aria-haspopup="listbox"></custom-element>
+            )HTML",
+            true, false, "AriaHaspopupIsListbox"},
+        SyntheticSelectTestCase{
+            R"HTML(
+            <div>
+              <custom-element aria-haspopup="listbox"></custom-element>
+            </div>
+            )HTML",
+            true, false, "ElementInDiv"}),
+    [](const testing::TestParamInfo<ParametrizedSyntheticSelectTest::ParamType>&
+           info) { return info.param.test_name; });
+
+#if BUILDFLAG(IS_ANDROID)
 class TestPaymentLinkHandler
     : public payments::facilitated::mojom::blink::PaymentLinkHandler {
  public:
@@ -2402,7 +2182,30 @@ class TestPaymentLinkHandler
   base::OnceClosure on_link_handled_callback_;
 };
 
-#if BUILDFLAG(IS_ANDROID)
+TEST_F(DocumentTest, PaymentLinkNotHandled_PaymentRel) {
+  TestPaymentLinkHandler test_payment_link_handler;
+
+  GetDocument().GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
+      payments::facilitated::mojom::blink::PaymentLinkHandler::Name_,
+      base::BindRepeating(&TestPaymentLinkHandler::Bind,
+                          base::Unretained(&test_payment_link_handler)));
+
+  ScopedPaymentLinkDetectionForTest payment_link_detection(true);
+
+  // Link elements with rel='payment' won't trigger payment link handling.
+  SetHtmlInnerHTML(R"HTML(
+    <head>
+      <link rel="payment" href="upi://payment_link_1">
+    </head>
+  )HTML");
+
+  // Check that the payment link was not handled.
+  EXPECT_EQ(test_payment_link_handler.get_payment_link_handled_counter(), 0);
+
+  GetDocument().GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
+      payments::facilitated::mojom::blink::PaymentLinkHandler::Name_, {});
+}
+
 TEST_F(DocumentTest, PaymentLinkHandling_SinglePaymentLink) {
   TestPaymentLinkHandler test_payment_link_handler;
   base::RunLoop run_loop;
@@ -2418,7 +2221,7 @@ TEST_F(DocumentTest, PaymentLinkHandling_SinglePaymentLink) {
 
   SetHtmlInnerHTML(R"HTML(
     <head>
-      <link rel="payment" href="upi://payment_link_1">
+      <link rel="facilitated-payment" href="upi://payment_link_1">
     </head>
   )HTML");
 
@@ -2429,6 +2232,9 @@ TEST_F(DocumentTest, PaymentLinkHandling_SinglePaymentLink) {
   EXPECT_EQ(test_payment_link_handler.get_payment_link_handled_counter(), 1);
   EXPECT_EQ(test_payment_link_handler.get_handled_url(),
             KURL("upi://payment_link_1"));
+
+  GetDocument().GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
+      payments::facilitated::mojom::blink::PaymentLinkHandler::Name_, {});
 }
 
 TEST_F(DocumentTest, PaymentLinkHandling_MultiplePaymentLink) {
@@ -2446,8 +2252,8 @@ TEST_F(DocumentTest, PaymentLinkHandling_MultiplePaymentLink) {
 
   SetHtmlInnerHTML(R"HTML(
     <head>
-      <link rel="payment" href="upi://payment_link_1">
-      <link rel="payment" href="upi://payment_link_2">
+      <link rel="facilitated-payment" href="upi://payment_link_1">
+      <link rel="facilitated-payment" href="upi://payment_link_2">
     </head>
   )HTML");
 
@@ -2459,7 +2265,662 @@ TEST_F(DocumentTest, PaymentLinkHandling_MultiplePaymentLink) {
   EXPECT_EQ(test_payment_link_handler.get_payment_link_handled_counter(), 1);
   EXPECT_EQ(test_payment_link_handler.get_handled_url(),
             KURL("upi://payment_link_1"));
+
+  GetDocument().GetFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
+      payments::facilitated::mojom::blink::PaymentLinkHandler::Name_, {});
 }
 #endif  // BUILDFLAG(IS_ANDROID)
+
+TEST_F(DocumentTest, ParseHTMLSanitizerException) {
+  // This is a regression test for https://crbug.com/496524586.
+
+  // SanitizerConfig equivalent to: {elements: ["div"], removeElements: ["div"]}
+  SanitizerConfig* config = SanitizerConfig::Create();
+  config->setElements({MakeGarbageCollected<
+      V8UnionSanitizerElementNamespaceWithAttributesOrString>("div")});
+  config->setRemoveElements(
+      {MakeGarbageCollected<V8UnionSanitizerElementNamespaceOrString>("div")});
+
+  {
+    DummyExceptionStateForTesting exception_state;
+    SetHTMLOptions* options = MakeGarbageCollected<SetHTMLOptions>();
+    options->setSanitizer(
+        MakeGarbageCollected<
+            V8UnionSanitizerOrSanitizerConfigOrSanitizerPresets>(config));
+    Document* doc =
+        Document::parseHTML(GetDocument().GetExecutionContext(), "test string",
+                            options, exception_state);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_TRUE(exception_state.HadException());
+  }
+
+  {
+    DummyExceptionStateForTesting exception_state;
+    ParseHTMLUnsafeOptions* options =
+        MakeGarbageCollected<ParseHTMLUnsafeOptions>();
+    options->setSanitizer(
+        MakeGarbageCollected<
+            V8UnionSanitizerOrSanitizerConfigOrSanitizerPresets>(config));
+    Document* doc = Document::parseHTMLUnsafe(
+        GetDocument().GetExecutionContext(),
+        MakeGarbageCollected<V8UnionStringOrTrustedHTML>("test string"),
+        options, exception_state);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_TRUE(exception_state.HadException());
+  }
+}
+
+class DocumentFocusUseCounterTest : public DocumentSimTest {
+ protected:
+  void SetUpChildFrame(const char* allow_attribute) {
+    SetUpChildFrameWithHeader(allow_attribute, nullptr, nullptr);
+  }
+
+  void SetUpChildFrameWithHeader(
+      const char* allow_attribute,
+      const char* permissions_policy_header,
+      const char* report_only_permissions_policy_header = nullptr,
+      const char* child_origin = "https://example.com") {
+    std::string child_url = std::string(child_origin) + "/child.html";
+    std::string iframe_tag = "<iframe src=\"" + child_url + "\"";
+    if (allow_attribute) {
+      iframe_tag += " allow=\"";
+      iframe_tag += allow_attribute;
+      iframe_tag += "\"";
+    }
+    iframe_tag += "></iframe>";
+
+    SimRequest main_resource("https://example.com/test.html", "text/html");
+    SimRequestBase::Params child_params;
+    if (permissions_policy_header) {
+      child_params.response_http_headers.Set(String("Permissions-Policy"),
+                                             String(permissions_policy_header));
+    }
+    if (report_only_permissions_policy_header) {
+      child_params.response_http_headers.Set(
+          String("Permissions-Policy-Report-Only"),
+          String(report_only_permissions_policy_header));
+    }
+    SimRequest child_resource(child_url.c_str(), "text/html",
+                              std::move(child_params));
+    LoadURL("https://example.com/test.html");
+    main_resource.Complete(String("<!DOCTYPE html>") + iframe_tag.c_str());
+    child_resource.Complete(R"HTML(
+      <!DOCTYPE html>
+      <input id="target">
+    )HTML");
+    Compositor().BeginFrame();
+  }
+
+  LocalFrame* ChildFrame() {
+    return To<LocalFrame>(GetDocument().GetFrame()->FirstChild());
+  }
+
+  Document* ChildDocument() { return ChildFrame()->GetDocument(); }
+
+  Element* AddLabel() {
+    Element* container = GetDocument().CreateRawElement(html_names::kDivTag);
+    container->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+      <input id="label-target">
+      <label id="label" for="label-target">Label</label>
+    )HTML");
+    GetDocument().body()->AppendChild(container);
+    return GetElementById("label");
+  }
+};
+
+TEST_F(DocumentFocusUseCounterTest, Blocked) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationBlocked));
+
+  // Call IsFocusAllowed on the child document with the child frame as
+  // initiator. Since the main frame has focus (not a descendant of child)
+  // and policy is disabled, focus should be blocked.
+  EXPECT_FALSE(
+      ChildDocument()->IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationBlocked));
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByPolicy));
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByDescendant));
+}
+
+TEST_F(DocumentFocusUseCounterTest, AllowedByPolicy) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame("focus-without-user-activation");
+
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByPolicy));
+
+  EXPECT_TRUE(
+      ChildDocument()->IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByPolicy));
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationBlocked));
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByDescendant));
+}
+
+TEST_F(DocumentFocusUseCounterTest, AllowedByDescendant) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByDescendant));
+
+  // Set focus to the child frame so that the focused frame is the child,
+  // which is an inclusive descendant of the initiator (also the child).
+  ChildDocument()->GetPage()->GetFocusController().SetFocusedFrame(
+      ChildFrame());
+
+  EXPECT_TRUE(
+      ChildDocument()->IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByDescendant));
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByPolicy));
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationBlocked));
+}
+
+TEST_F(DocumentFocusUseCounterTest, NotFiredWithFeatureDisabled) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(false);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+
+  ChildDocument()->IsFocusAllowed(FocusTrigger::kScript, *ChildFrame());
+
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByPolicy));
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByDescendant));
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationBlocked));
+}
+
+TEST_F(DocumentFocusUseCounterTest, LabelFocusUsesInitiator) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+  Element* label = AddLabel();
+  ASSERT_TRUE(label);
+  ASSERT_FALSE(GetDocument().FocusedElement());
+
+  FocusParams params;
+  params.initiator_frame = ChildFrame();
+  label->Focus(params);
+  EXPECT_FALSE(GetDocument().FocusedElement());
+}
+
+TEST_F(DocumentFocusUseCounterTest, LabelFocusAllowedWithFeatureDisabled) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(false);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+  Element* label = AddLabel();
+  ASSERT_TRUE(label);
+  Element* target = GetElementById("label-target");
+  ASSERT_TRUE(target);
+  ASSERT_FALSE(GetDocument().FocusedElement());
+
+  FocusParams params;
+  params.initiator_frame = ChildFrame();
+  label->Focus(params);
+  EXPECT_EQ(target, GetDocument().FocusedElement());
+}
+
+TEST_F(DocumentFocusUseCounterTest, LabelClickAllowedWithFeatureDisabled) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(false);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+  ASSERT_TRUE(AddLabel());
+  Element* target = GetElementById("label-target");
+  ASSERT_TRUE(target);
+  ASSERT_FALSE(GetDocument().FocusedElement());
+
+  ChildFrame()->GetSettings()->SetScriptEnabled(true);
+  v8::HandleScope handle_scope(ChildFrame()->DomWindow()->GetIsolate());
+  ASSERT_EQ(ScriptEvaluationResult::ResultType::kSuccess,
+            ClassicScript::CreateUnspecifiedScript(
+                "parent.document.getElementById('label').click()")
+                ->RunScriptAndReturnValue(ChildFrame()->DomWindow())
+                .GetResultType());
+
+  EXPECT_EQ(target, GetDocument().FocusedElement());
+}
+
+TEST_F(DocumentFocusUseCounterTest,
+       TrustedLabelActivationIgnoresScriptContext) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+  Element* label = AddLabel();
+  ASSERT_TRUE(label);
+  Element* target = GetElementById("label-target");
+  ASSERT_TRUE(target);
+
+  ScriptState::Scope script_scope(ToScriptStateForMainWorld(ChildFrame()));
+  for (auto creation_scope :
+       {SimulatedClickCreationScope::kFromUserAgent,
+        SimulatedClickCreationScope::kFromAccessibility}) {
+    GetDocument().ClearFocusedElement();
+    ASSERT_FALSE(GetDocument().FocusedElement());
+    label->DispatchSimulatedClick(nullptr, creation_scope);
+    EXPECT_EQ(target, GetDocument().FocusedElement());
+  }
+}
+
+TEST_F(DocumentFocusUseCounterTest, PolicySetViaAllow) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationPolicySet));
+}
+
+TEST_F(DocumentFocusUseCounterTest, PolicySetViaAllowAllowed) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame("focus-without-user-activation");
+
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationPolicySet));
+}
+
+TEST_F(DocumentFocusUseCounterTest, PolicySetViaHeader) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrameWithHeader(nullptr, "focus-without-user-activation=()");
+
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationPolicySet));
+}
+
+TEST_F(DocumentFocusUseCounterTest, PolicySetViaReportOnlyHeader) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrameWithHeader(nullptr, nullptr,
+                            "focus-without-user-activation=()");
+
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationPolicySet));
+}
+
+TEST_F(DocumentFocusUseCounterTest, PolicyNotSet) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame(nullptr);
+
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationPolicySet));
+}
+
+TEST_F(DocumentFocusUseCounterTest, PolicySetNotFiredWithFeatureDisabled) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(false);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationPolicySet));
+}
+
+// Regression coverage for crbug.com/513330788:
+// `Document::IsFocusAllowed` used to short-circuit on the *target* frame
+// being a main frame, which let a restricted initiator (e.g. an iframe with
+// `allow="focus-without-user-activation 'none'"`) bypass the policy by
+// targeting the main frame.
+TEST_F(DocumentFocusUseCounterTest,
+       MainFrameTargetDoesNotBypassRestrictedInitiator) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrame("focus-without-user-activation 'none'");
+
+  // Call IsFocusAllowed on the *main* document with the restricted child
+  // frame as initiator. The main frame had focus from the load, so it is not
+  // a descendant of the initiator, and the initiator has no activation and a
+  // denied policy. Focus must be blocked.
+  EXPECT_FALSE(
+      GetDocument().IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationBlocked));
+  EXPECT_THAT(ConsoleMessages(), IsEmpty());
+}
+
+// Regression coverage for the activated-target variant of crbug.com/513330788:
+// the target frame holds transient user activation but the policy-restricted
+// initiator does not.
+TEST_F(DocumentFocusUseCounterTest,
+       ActivatedMainFrameTargetDoesNotBypassCrossOriginInitiator) {
+  ScopedBlockingFocusWithoutUserActivationForTest feature(true);
+  SetUpChildFrameWithHeader(
+      /*allow_attribute=*/"focus-without-user-activation 'none'",
+      /*permissions_policy_header=*/nullptr,
+      /*report_only_permissions_policy_header=*/nullptr,
+      /*child_origin=*/"https://other-origin.example");
+
+  // Activate only the main frame.
+  LocalFrame::NotifyUserActivation(
+      GetDocument().GetFrame(),
+      mojom::blink::UserActivationNotificationType::kTest);
+  ASSERT_TRUE(LocalFrame::HasTransientUserActivation(GetDocument().GetFrame()));
+  ASSERT_FALSE(LocalFrame::HasTransientUserActivation(ChildFrame()));
+
+  EXPECT_FALSE(
+      GetDocument().IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationBlocked));
+}
+
+class DocumentFocusReportingTest : public DocumentFocusUseCounterTest,
+                                   public testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    DocumentFocusUseCounterTest::SetUp();
+    SetUpChildFrameWithHeader(
+        nullptr,
+        IsReportOnly()
+            ? nullptr
+            : "focus-without-user-activation=();report-to=enforcing-endpoint",
+        "focus-without-user-activation=();report-to=report-only-endpoint");
+  }
+
+  bool IsReportOnly() const { return GetParam(); }
+
+  MockReportingContext* CaptureReports(LocalFrame& frame) {
+    auto* window = frame.DomWindow();
+    auto* reporting_context =
+        MakeGarbageCollected<MockReportingContext>(*window);
+    Supplement<ExecutionContext>::ProvideTo(*window, reporting_context);
+    return reporting_context;
+  }
+
+ private:
+  ScopedBlockingFocusWithoutUserActivationForTest feature_{true};
+};
+
+TEST_P(DocumentFocusReportingTest, ReportsViolationOnInitiator) {
+  auto* initiator_reports = CaptureReports(*ChildFrame());
+  auto* target_reports = CaptureReports(*GetDocument().GetFrame());
+
+  EXPECT_EQ(IsReportOnly(),
+            GetDocument().IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_EQ(initiator_reports->report_count, 1u);
+  EXPECT_EQ(target_reports->report_count, 0u);
+  ASSERT_TRUE(initiator_reports->last_report);
+  EXPECT_EQ(initiator_reports->last_report->url(),
+            ChildDocument()->Url().GetString());
+  ASSERT_EQ(initiator_reports->last_report->type(),
+            ReportType::kPermissionsPolicyViolation);
+  const auto* body = static_cast<PermissionsPolicyViolationReportBody*>(
+      initiator_reports->last_report->body());
+  EXPECT_EQ(body->featureId(), "focus-without-user-activation");
+  EXPECT_EQ(body->disposition(), IsReportOnly() ? "report" : "enforce");
+  EXPECT_THAT(initiator_reports->last_endpoints,
+              ElementsAre(IsReportOnly() ? "report-only-endpoint"
+                                         : "enforcing-endpoint"));
+}
+
+TEST_P(DocumentFocusReportingTest, FocusedFrameDoesNotReport) {
+  auto* reports = CaptureReports(*ChildFrame());
+  ChildDocument()->GetPage()->GetFocusController().SetFocusedFrame(
+      ChildFrame());
+
+  EXPECT_TRUE(
+      ChildDocument()->IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_EQ(reports->report_count, 0u);
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByPolicy));
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByDescendant));
+}
+
+TEST_P(DocumentFocusReportingTest, FocusedDescendantDoesNotReport) {
+  ChildDocument()->body()->SetInnerHTMLWithoutTrustedTypes("<iframe></iframe>");
+  auto* descendant = To<LocalFrame>(ChildFrame()->FirstChild());
+  ASSERT_TRUE(descendant);
+  auto* reports = CaptureReports(*ChildFrame());
+  ChildDocument()->GetPage()->GetFocusController().SetFocusedFrame(descendant);
+
+  EXPECT_TRUE(
+      ChildDocument()->IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_EQ(reports->report_count, 0u);
+  EXPECT_FALSE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByPolicy));
+  EXPECT_TRUE(ChildDocument()->IsUseCounted(
+      WebFeature::kFocusWithoutUserActivationAllowedByDescendant));
+}
+
+TEST_P(DocumentFocusReportingTest, UserActivationDoesNotReport) {
+  auto* reports = CaptureReports(*ChildFrame());
+  LocalFrame::NotifyUserActivation(
+      ChildFrame(), mojom::blink::UserActivationNotificationType::kTest);
+  ASSERT_TRUE(LocalFrame::HasTransientUserActivation(ChildFrame()));
+
+  EXPECT_TRUE(
+      ChildDocument()->IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_EQ(reports->report_count, 0u);
+}
+
+TEST_P(DocumentFocusReportingTest, UserGestureDoesNotReport) {
+  auto* reports = CaptureReports(*ChildFrame());
+
+  EXPECT_TRUE(ChildDocument()->IsFocusAllowed(FocusTrigger::kUserGesture,
+                                              *ChildFrame()));
+
+  EXPECT_EQ(reports->report_count, 0u);
+}
+
+TEST_P(DocumentFocusReportingTest, DisabledFeatureDoesNotReport) {
+  ScopedBlockingFocusWithoutUserActivationForTest disabled(false);
+  auto* reports = CaptureReports(*ChildFrame());
+
+  EXPECT_TRUE(
+      ChildDocument()->IsFocusAllowed(FocusTrigger::kScript, *ChildFrame()));
+
+  EXPECT_EQ(reports->report_count, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(All, DocumentFocusReportingTest, testing::Bool());
+
+TEST_F(DocumentTest, CreateElementFastPath) {
+  // 1. Standard HTML elements hit the fast path in CreateElementForBinding.
+  {
+    DummyExceptionStateForTesting exception_state;
+    Element* div = GetDocument().CreateElementForBinding(AtomicString("div"),
+                                                         exception_state);
+    EXPECT_FALSE(exception_state.HadException());
+    ASSERT_TRUE(div);
+    EXPECT_TRUE(IsA<HTMLDivElement>(div));
+    EXPECT_EQ(div->tagName(), "DIV");
+    EXPECT_EQ(div->namespaceURI(), html_names::xhtmlNamespaceURI);
+    EXPECT_EQ(div->prefix(), g_null_atom);
+  }
+
+  // 2. Uppercase names fall through to the slow path, convert to lowercase,
+  // and construct the same element type.
+  {
+    DummyExceptionStateForTesting exception_state;
+    Element* div_upper = GetDocument().CreateElementForBinding(
+        AtomicString("DIV"), exception_state);
+    EXPECT_FALSE(exception_state.HadException());
+    ASSERT_TRUE(div_upper);
+    EXPECT_TRUE(IsA<HTMLDivElement>(div_upper));
+    EXPECT_EQ(div_upper->tagName(), "DIV");
+  }
+
+  // 3. Invalid tag names fail validation in the slow path and throw.
+  {
+    DummyExceptionStateForTesting exception_state;
+    Element* invalid_element = GetDocument().CreateElementForBinding(
+        AtomicString("123 invalid"), exception_state);
+    EXPECT_TRUE(exception_state.HadException());
+    EXPECT_EQ(exception_state.CodeAs<DOMExceptionCode>(),
+              DOMExceptionCode::kInvalidCharacterError);
+    EXPECT_FALSE(invalid_element);
+  }
+
+  // 4. createElementNS fast path: prefix-less SVG elements in SVG namespace.
+  {
+    DummyExceptionStateForTesting exception_state;
+    Element* svg_path = GetDocument().createElementNS(
+        svg_names::kNamespaceURI, AtomicString("path"), exception_state);
+    EXPECT_FALSE(exception_state.HadException());
+    ASSERT_TRUE(svg_path);
+    EXPECT_EQ(svg_path->namespaceURI(), svg_names::kNamespaceURI);
+    EXPECT_EQ(svg_path->prefix(), g_null_atom);
+    EXPECT_EQ(svg_path->localName(), "path");
+  }
+
+  // 5. createElementNS slow path: prefixed SVG elements fall through to
+  // CreateQualifiedName and properly preserve the prefix.
+  {
+    DummyExceptionStateForTesting exception_state;
+    Element* svg_prefixed = GetDocument().createElementNS(
+        svg_names::kNamespaceURI, AtomicString("svg:path"), exception_state);
+    EXPECT_FALSE(exception_state.HadException());
+    ASSERT_TRUE(svg_prefixed);
+    EXPECT_EQ(svg_prefixed->namespaceURI(), svg_names::kNamespaceURI);
+    EXPECT_EQ(svg_prefixed->prefix(), "svg");
+    EXPECT_EQ(svg_prefixed->localName(), "path");
+  }
+
+  // 6. createElementNS slow path: uppercase HTML in XHTML namespace returns
+  // HTMLUnknownElement because createElementNS is case-sensitive.
+  {
+    DummyExceptionStateForTesting exception_state;
+    Element* html_upper = GetDocument().createElementNS(
+        html_names::xhtmlNamespaceURI, AtomicString("DIV"), exception_state);
+    EXPECT_FALSE(exception_state.HadException());
+    ASSERT_TRUE(html_upper);
+    EXPECT_TRUE(IsA<HTMLUnknownElement>(html_upper));
+  }
+
+  // 7. createElementNS invalid qualified name throws.
+  {
+    DummyExceptionStateForTesting exception_state;
+    Element* invalid_ns = GetDocument().createElementNS(
+        svg_names::kNamespaceURI, AtomicString("123 invalid"), exception_state);
+    EXPECT_TRUE(exception_state.HadException());
+    EXPECT_EQ(exception_state.CodeAs<DOMExceptionCode>(),
+              DOMExceptionCode::kInvalidCharacterError);
+    EXPECT_FALSE(invalid_ns);
+  }
+}
+
+namespace {
+
+class CountingEventListener final : public NativeEventListener {
+ public:
+  void Invoke(ExecutionContext*, Event*) override { ++count_; }
+  int Count() const { return count_; }
+
+ private:
+  int count_ = 0;
+};
+
+}  // namespace
+
+TEST_F(DocumentTest,
+       RemoveFocusedElementOfSubtreeOmitsBlurWhenScriptForbidden) {
+  ScopedOmitBlurEventOnElementRemovalForTest omit_blur(false);
+  GetFocusController().SetActive(true);
+  GetFocusController().SetFocused(true);
+
+  auto remove_focused_input = [&](bool should_forbid_script) {
+    SetHtmlInnerHTML("<div id='container'><input id='target' value='a'></div>");
+    auto* container = GetElementById("container");
+    auto* input = To<HTMLInputElement>(GetElementById("target"));
+    EXPECT_TRUE(container);
+    EXPECT_TRUE(input);
+
+    input->Focus();
+    input->SetValueBeforeFirstUserEditIfNotSet();
+    input->SetValue("b");
+    EXPECT_EQ(input, GetDocument().FocusedElement());
+
+    auto* listener = MakeGarbageCollected<CountingEventListener>();
+    input->addEventListener(event_type_names::kBlur, listener);
+    input->addEventListener(event_type_names::kFocusout, listener);
+    input->addEventListener(event_type_names::kDOMFocusOut, listener);
+    input->addEventListener(event_type_names::kChange, listener);
+
+    if (should_forbid_script) {
+      ScriptForbiddenScope scope;
+      container->RemoveChildren();
+    } else {
+      container->RemoveChildren();
+    }
+
+    EXPECT_EQ(nullptr, GetDocument().FocusedElement());
+    return listener->Count();
+  };
+
+  // With the killswitch enabled (default), removing a focused element while
+  // script is forbidden omits synchronous blur/focusout/DOMFocusOut/change.
+  EXPECT_EQ(0, remove_focused_input(/*should_forbid_script=*/true));
+
+  // Outside `ScriptForbiddenScope`, legacy blur/change dispatch is unchanged.
+  EXPECT_EQ(4, remove_focused_input(/*should_forbid_script=*/false));
+
+  // With the killswitch disabled, legacy behavior is preserved.
+  ScopedOmitBlurEventWhenScriptForbiddenForTest omit_when_forbidden(false);
+  EXPECT_EQ(4, remove_focused_input(/*should_forbid_script=*/true));
+}
+
+// crbug.com/591409498
+TEST_F(DocumentSimTest, DeferCheckCompletedWhenScriptForbidden) {
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  main_resource.Write("<!doctype html><div>hello</div>");
+  GetDocument().IncrementLoadEventDelayCount();
+  main_resource.Finish();
+
+  Compositor().BeginFrame();
+  ASSERT_FALSE(GetDocument().LoadEventFinished());
+
+  auto* listener = MakeGarbageCollected<CountingEventListener>();
+  Window().addEventListener(event_type_names::kLoad, listener);
+  GetDocument().body()->SetInlineStyleProperty(CSSPropertyID::kWidth, "100px");
+  ASSERT_TRUE(GetDocument().NeedsLayoutTreeUpdate());
+
+  {
+    ScriptForbiddenScope scope;
+    GetDocument().DecrementLoadEventDelayCountAndCheckLoadEvent();
+    EXPECT_FALSE(GetDocument().LoadEventFinished());
+    EXPECT_EQ(0, listener->Count());
+    // DispatchLoadEventAndFinalize() must not synchronously force layout.
+    EXPECT_TRUE(GetDocument().NeedsLayoutTreeUpdate());
+  }
+
+  test::RunPendingTasks();
+  EXPECT_TRUE(GetDocument().LoadEventFinished());
+  EXPECT_EQ(1, listener->Count());
+}
+
+// crbug.com/591409498
+TEST_F(DocumentSimTest, CheckCompletedSyncWhenKillswitchDisabled) {
+  ScopedDeferCheckCompletedWhenScriptForbiddenForTest defer_check_completed(
+      false);
+
+  SimRequest main_resource("https://example.com/", "text/html");
+  LoadURL("https://example.com/");
+  main_resource.Write("<!doctype html><div>hello</div>");
+  GetDocument().IncrementLoadEventDelayCount();
+  main_resource.Finish();
+
+  ASSERT_FALSE(GetDocument().LoadEventFinished());
+
+  auto* listener = MakeGarbageCollected<CountingEventListener>();
+  Window().addEventListener(event_type_names::kLoad, listener);
+
+  {
+    ScriptForbiddenScope scope;
+    GetDocument().DecrementLoadEventDelayCountAndCheckLoadEvent();
+    EXPECT_TRUE(GetDocument().LoadEventFinished());
+    EXPECT_EQ(1, listener->Count());
+  }
+}
 
 }  // namespace blink

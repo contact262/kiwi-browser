@@ -6,7 +6,6 @@
 #define CHROME_BROWSER_DOWNLOAD_DOWNLOAD_STATS_H_
 
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
 #include "chrome/browser/download/download_commands.h"
 #include "chrome/browser/download/download_prompt_status.h"
 #include "components/download/public/common/download_danger_type.h"
@@ -99,7 +98,9 @@ enum class DownloadCancelReason {
   kFailedPathReservation = 4,
   // Canceled due to empty local path.
   kEmptyLocalPath = 5,
-  kMaxValue = kEmptyLocalPath
+  // Blocked by the supervised user URL filter.
+  kSupervisedUserBlocked = 6,
+  kMaxValue = kSupervisedUserBlocked
 };
 
 // Record initiation of a download from a specific source.
@@ -157,8 +158,8 @@ void RecordDownloadStartPerProfileType(Profile* profile);
 void RecordDownloadPromptStatus(DownloadPromptStatus status);
 #endif  // BUILDFLAG(IS_ANDROID)
 
-enum class DownloadShelfContextMenuAction {
-  // Drop down button for download shelf context menu is visible
+enum class DownloadUiContextMenuAction {
+  // Drop down button for download UI context menu is visible
   kDropDownShown = 0,
   // Drop down button was pressed
   kDropDownPressed = 1,
@@ -197,10 +198,12 @@ enum class DownloadShelfContextMenuAction {
   // kReviewEnabled = 34,
   // kReviewClicked = 35,
   kNotReached = 36,  // Should not be possible to hit
-  kMaxValue = kNotReached
+  kOpenWithEnabled = 37,
+  kOpenWithClicked = 38,
+  kMaxValue = kOpenWithClicked
 };
 
-DownloadShelfContextMenuAction DownloadCommandToShelfAction(
+DownloadUiContextMenuAction DownloadCommandToContextMenuAction(
     DownloadCommands::Command download_command,
     bool clicked);
 

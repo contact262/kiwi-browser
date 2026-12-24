@@ -12,42 +12,45 @@
 #include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/logging.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/lifetime/application_lifetime_desktop.h"
 #include "chrome/common/chrome_features.h"
-#include "chrome/grit/branded_strings.h"
 #include "components/password_manager/core/browser/password_manager_switches.h"
 #include "content/public/browser/browser_thread.h"
 #include "device/bluetooth/dbus/bluez_dbus_manager.h"
-#include "device/bluetooth/dbus/bluez_dbus_thread_manager.h"
 #include "ui/base/l10n/l10n_util.h"
 
 #if BUILDFLAG(IS_LINUX)
+#include "base/containers/to_vector.h"
+#include "chrome/browser/profiles/profile_attributes_entry.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/shell_integration_linux.h"
+#include "chrome/browser/ui/ui_features.h"
 #include "ui/ozone/public/ozone_platform.h"
-#endif
+#if BUILDFLAG(USE_DBUS)
+#include "components/dbus/thread_linux/dbus_thread_linux.h"
+#endif  // BUILDFLAG(USE_DBUS)
+#endif  // BUILDFLAG(IS_LINUX)
 
 #if BUILDFLAG(IS_CHROMEOS)
-#include "chrome/browser/chromeos/tast_support/stack_sampling_recorder.h"
 #include "chrome/installer/util/google_update_settings.h"
+#include "components/metrics/call_stacks/stack_sampling_recorder.h"
 #endif
 
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-#include "chromeos/lacros/dbus/lacros_dbus_thread_manager.h"
-#endif
-
-#if defined(USE_DBUS) && !BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(USE_DBUS) && !BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/dbus_memory_pressure_evaluator_linux.h"
+#include "chrome/browser/lifetime/session_end_listener_linux.h"
 #endif
 
-#if !BUILDFLAG(IS_CHROMEOS_ASH)
+#if !BUILDFLAG(IS_CHROMEOS)
 #include "base/linux_util.h"
 #include "chrome/common/chrome_paths_internal.h"
 #include "chrome/common/chrome_switches.h"
-#include "components/os_crypt/sync/key_storage_config_linux.h"
-#include "components/os_crypt/sync/os_crypt.h"
 #endif
 
 ChromeBrowserMainPartsLinux::ChromeBrowserMainPartsLinux(
@@ -55,44 +58,40 @@ ChromeBrowserMainPartsLinux::ChromeBrowserMainPartsLinux(
     StartupData* startup_data)
     : ChromeBrowserMainPartsPosix(is_integration_test, startup_data) {}
 
-ChromeBrowserMainPartsLinux::~ChromeBrowserMainPartsLinux() {
+ChromeBrowserMainPartsLinux::~ChromeBrowserMainPartsLinux() = default;
+
+#if !BUILDFLAG(IS_CHROMEOS) && BUILDFLAG(USE_DBUS)
+void ChromeBrowserMainPartsLinux::PreCreateMainMessageLoop() {
+  // Before content creates the PowerMonitor, which takes the system bus. Not
+  // torn down at browser shutdown; see PostDestroyThreads(). A lost bus (the
+  // session ending, or dbus restarted underneath us) ends the session the way
+  // a lost display server connection does in ChromeBrowserMainExtraPartsOzone.
+  dbus_thread_linux::Initialize(base::BindRepeating([] {
+    chrome::SessionEnding();
+    LOG(FATAL) << "Browser failed to shutdown.";
+  }));
+  ChromeBrowserMainPartsPosix::PreCreateMainMessageLoop();
 }
+#endif  // !BUILDFLAG(IS_CHROMEOS) && BUILDFLAG(USE_DBUS)
 
 void ChromeBrowserMainPartsLinux::PostCreateMainMessageLoop() {
-  base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
 #if BUILDFLAG(IS_CHROMEOS)
-  if (command_line->HasSwitch(
-          chromeos::tast_support::kRecordStackSamplingDataSwitch)) {
+  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+          metrics::kRecordStackSamplingDataSwitch)) {
     stack_sampling_recorder_ =
-        base::MakeRefCounted<chromeos::tast_support::StackSamplingRecorder>();
+        base::MakeRefCounted<metrics::StackSamplingRecorder>();
     stack_sampling_recorder_->Start();
   }
-  // Don't initialize DBus here. Ash and Lacros Bluetooth DBusManager
-  // initialization depend on FeatureList, and is done elsewhere.
+  // Don't initialize DBus here. Bluetooth DBusManager initialization depends on
+  // FeatureList, and is done elsewhere.
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if !BUILDFLAG(IS_CHROMEOS)
-  bluez::BluezDBusManager::Initialize(nullptr /* system_bus */);
-
-  // Set up crypt config. This needs to be done before anything starts the
-  // network service, as the raw encryption key needs to be shared with the
-  // network service for encrypted cookie storage.
-  // Chrome OS does not need a crypt config as its user data directories are
-  // already encrypted and none of the true encryption backends used by desktop
-  // Linux are available on Chrome OS anyway.
-  std::unique_ptr<os_crypt::Config> config =
-      std::make_unique<os_crypt::Config>();
-  // Forward to os_crypt the flag to use a specific password store.
-  config->store =
-      command_line->GetSwitchValueASCII(password_manager::kPasswordStore);
-  // Forward the product name
-  config->product_name = l10n_util::GetStringUTF8(IDS_PRODUCT_NAME);
-  // OSCrypt can be disabled in a special settings file.
-  config->should_use_preference =
-      base::CommandLine::ForCurrentProcess()->HasSwitch(
-          password_manager::kEnableEncryptionSelection);
-  chrome::GetDefaultUserDataDirectory(&config->user_data_path);
-  OSCrypt::SetConfig(std::move(config));
+#if BUILDFLAG(USE_DBUS)
+  bluez::BluezDBusManager::Initialize(
+      dbus_thread_linux::GetSharedSystemBus().get());
+  session_end_listener_ = SessionEndListenerLinux::Create();
+#endif  // BUILDFLAG(USE_DBUS)
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
   ChromeBrowserMainPartsPosix::PostCreateMainMessageLoop();
@@ -106,7 +105,7 @@ void ChromeBrowserMainPartsLinux::PostMainMessageLoopRun() {
 #endif
 
 void ChromeBrowserMainPartsLinux::PreProfileInit() {
-#if !BUILDFLAG(IS_CHROMEOS_ASH)
+#if !BUILDFLAG(IS_CHROMEOS)
   // Needs to be called after we have chrome::DIR_USER_DATA and
   // g_browser_process.  This happens in PreCreateThreads.
   // base::GetLinuxDistro() will initialize its value if needed.
@@ -115,16 +114,26 @@ void ChromeBrowserMainPartsLinux::PreProfileInit() {
       base::BindOnce(base::IgnoreResult(&base::GetLinuxDistro)));
 #endif
 
+#if BUILDFLAG(IS_LINUX)
+  // Browser windows pick their WM_CLASS / app_id when they are created, so
+  // find out which profiles have a per-profile desktop entry before the first
+  // window is opened. This is a handful of stat() calls for profiles other
+  // than the default profile.
+  if (base::FeatureList::IsEnabled(features::kLinuxPerProfileAppId)) {
+    shell_integration_linux::DetectInstalledPerProfileDesktopEntries(
+        base::ToVector(g_browser_process->profile_manager()
+                           ->GetProfileAttributesStorage()
+                           .GetAllProfilesAttributes(),
+                       &ProfileAttributesEntry::GetPath));
+  }
+#endif
+
   ChromeBrowserMainPartsPosix::PreProfileInit();
 }
 
-#if defined(USE_DBUS) && !BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(USE_DBUS) && !BUILDFLAG(IS_CHROMEOS)
 void ChromeBrowserMainPartsLinux::PostBrowserStart() {
-  // static_cast is safe because this is the only implementation of
-  // MemoryPressureMonitor.
-  auto* monitor =
-      static_cast<memory_pressure::MultiSourceMemoryPressureMonitor*>(
-          base::MemoryPressureMonitor::Get());
+  auto* monitor = memory_pressure::MultiSourceMemoryPressureMonitor::Get();
   if (monitor &&
       base::FeatureList::IsEnabled(features::kLinuxLowMemoryMonitor)) {
     monitor->SetSystemEvaluator(
@@ -133,14 +142,21 @@ void ChromeBrowserMainPartsLinux::PostBrowserStart() {
   }
   ChromeBrowserMainPartsPosix::PostBrowserStart();
 }
-#endif  // (defined(USE_DBUS) && !BUILDFLAG(IS_CHROMEOS))
+#endif  // BUILDFLAG(USE_DBUS) && !BUILDFLAG(IS_CHROMEOS)
 
 void ChromeBrowserMainPartsLinux::PostDestroyThreads() {
 #if BUILDFLAG(IS_CHROMEOS)
   // No-op; per PostBrowserStart() comment, this is done elsewhere.
 #else
+#if BUILDFLAG(USE_DBUS)
+  session_end_listener_.reset();
+#endif
   bluez::BluezDBusManager::Shutdown();
-  bluez::BluezDBusThreadManager::Shutdown();
+  // TODO(shelley.vohr): Call dbus_thread_linux::Shutdown() here. It cannot run
+  // yet because the in-process device service (battery, wifi, wake lock) is
+  // destroyed after this last BrowserMainParts hook and still dereferences
+  // bus-owned dbus::ObjectProxy objects, so the buses are released at process
+  // exit instead.
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
   ChromeBrowserMainPartsPosix::PostDestroyThreads();

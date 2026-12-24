@@ -2,18 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/342213636): Remove this and spanify to fix the errors.
-#pragma allow_unsafe_buffers
-#endif
+#include "content/browser/find_request_manager.h"
 
 #include "base/command_line.h"
 #include "base/memory/raw_ptr.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "content/browser/find_in_page_client.h"
-#include "content/browser/find_request_manager.h"
 #include "content/browser/web_contents/web_contents_impl.h"
 #include "content/public/browser/content_browser_client.h"
 #include "content/public/common/content_client.h"
@@ -24,7 +21,6 @@
 #include "content/public/test/content_browser_test.h"
 #include "content/public/test/content_browser_test_content_browser_client.h"
 #include "content/public/test/content_browser_test_utils.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/find_test_utils.h"
 #include "content/public/test/no_renderer_crashes_assertion.h"
 #include "content/public/test/prerender_test_util.h"
@@ -78,12 +74,14 @@ class FindRequestManagerTestBase : public ContentBrowserTest {
     // Swap the WebContents's delegate for our test delegate.
     normal_delegate_ = contents()->GetDelegate();
     contents()->SetDelegate(&test_delegate_);
+    test_delegate_.Observe(contents());
   }
 
   void TearDownOnMainThread() override {
     // Swap the WebContents's delegate back to its usual delegate.
     contents()->SetDelegate(normal_delegate_);
     normal_delegate_ = nullptr;
+    test_delegate_.Observe(nullptr);
   }
 
   void SetUpCommandLine(base::CommandLine* command_line) override {
@@ -102,7 +100,7 @@ class FindRequestManagerTestBase : public ContentBrowserTest {
     // the active match is set correctly.
     ASSERT_TRUE(
         EvalJsAfterLifecycleUpdate(contents()->GetPrimaryMainFrame(), "", "")
-            .error.empty());
+            .is_ok());
   }
 
   // Loads a multi-frame page. The page will have a full binary frame tree of
@@ -117,15 +115,41 @@ class FindRequestManagerTestBase : public ContentBrowserTest {
   void MakeChildFrameCrossProcess() {
     FrameTreeNode* child = first_child();
     GURL url =
-        embedded_test_server()->GetURL("b.com", child->current_url().path());
+        embedded_test_server()->GetURL("b.com", child->current_url().GetPath());
     EXPECT_TRUE(NavigateToURLFromRenderer(child, url));
+  }
+
+  // Loads a main frame with 5 matches for "result" (find_in_simple_page.html),
+  // then appends a cross-origin subframe with 17 matches
+  // (a.com/find_in_page_frame.html) via script, and waits for it to load.
+  void LoadMainFrameAndSubframeWithMatches() {
+    LoadAndWait("/find_in_simple_page.html");
+    GURL frame_url =
+        embedded_test_server()->GetURL("a.com", "/find_in_page_frame.html");
+    EXPECT_TRUE(ExecJs(shell(), JsReplace(R"(
+      var frame = document.createElement('iframe');
+      frame.src = $1;
+      document.body.appendChild(frame);
+    )",
+                                          frame_url)));
+    ASSERT_TRUE(WaitForLoadStop(shell()->web_contents()));
+  }
+
+  // Returns a FindOptions configured to run synchronously, for tests that
+  // don't need the default async/delay-based dispatch.
+  blink::mojom::FindOptionsPtr DefaultFindOptions() {
+    auto options = blink::mojom::FindOptions::New();
+    options->run_synchronously_for_testing = true;
+    return options;
   }
 
   void Find(const std::string& search_text,
             blink::mojom::FindOptionsPtr options) {
-    delegate()->UpdateLastRequest(++last_request_id_);
-    contents()->Find(last_request_id_, base::UTF8ToUTF16(search_text),
-                     std::move(options), /*skip_delay=*/false);
+    contents()->Find(base::UTF8ToUTF16(search_text), std::move(options),
+                     /*skip_delay=*/false, [this](int request_id) {
+                       last_request_id_ = request_id;
+                       delegate()->UpdateLastRequest(request_id);
+                     });
   }
 
   WebContentsImpl* contents() const {
@@ -204,8 +228,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, MAYBE(Basic)) {
   if (test_with_oopif())
     MakeChildFrameCrossProcess();
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options->Clone());
   delegate()->WaitForFinalReply();
 
@@ -240,8 +263,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, MAYBE(Basic)) {
 IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, FindInPage_Issue615291) {
   LoadAndWait("/find_in_simple_page.html");
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   options->find_match = false;
   Find("result", options->Clone());
   delegate()->WaitForFinalReply();
@@ -258,6 +280,49 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, FindInPage_Issue615291) {
   results = delegate()->GetFindResults();
   EXPECT_EQ(5, results.number_of_matches);
   EXPECT_EQ(0, results.active_match_ordinal);
+}
+
+// Regression test: a "find next" request (new_session = false) assumed that
+// it was continuing the session that FindRequestManager was currently tracking.
+// If another caller started another find session with different text, and then
+// the first caller tried to "find next", that resulted in FindInternal()
+// hitting a DCHECK_EQ that validates the session ID. In such case the session
+// should be restarted.
+IN_PROC_BROWSER_TEST_P(FindRequestManagerTest,
+                       MAYBE(FindNextWithMismatchedSessionDoesNotCrash)) {
+  LoadAndWait("/find_in_simple_page.html");
+
+  auto options = DefaultFindOptions();
+  Find("result", options->Clone());
+  delegate()->WaitForFinalReply();
+
+  FindResults results = delegate()->GetFindResults();
+  EXPECT_EQ(5, results.number_of_matches);
+  EXPECT_EQ(1, results.active_match_ordinal);
+
+  // A second, independent caller starts its own unrelated session with
+  // different search text (e.g. DevTools' FindInPage.findFirst, while the
+  // find-in-page UI's session for "result" above is still considered
+  // active by its own caller).
+  Find("simple", options->Clone());
+  delegate()->WaitForFinalReply();
+
+  results = delegate()->GetFindResults();
+  EXPECT_EQ(1, results.number_of_matches);
+  EXPECT_EQ(1, results.active_match_ordinal);
+
+  // The first caller now issues a "find next" for its own search text,
+  // unaware that FindRequestManager's tracked session has since moved on to
+  // a different search. This must not crash, and should be treated as a
+  // fresh session for "result" rather than a continuation of either
+  // session.
+  options->new_session = false;
+  Find("result", options->Clone());
+  delegate()->WaitForFinalReply();
+
+  results = delegate()->GetFindResults();
+  EXPECT_EQ(5, results.number_of_matches);
+  EXPECT_EQ(1, results.active_match_ordinal);
 }
 
 bool ExecuteScriptAndExtractRect(FrameTreeNode* frame,
@@ -312,8 +377,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, ScrollAndZoomIntoView) {
   ASSERT_TRUE(ExecJs(root, "window.scrollTo(3500, 1500);"));
 
   // Search for a result further down in the iframe.
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result 17", options->Clone());
   delegate()->WaitForFinalReply();
 
@@ -374,8 +438,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, MAYBE(CharacterByCharacter)) {
   if (test_with_oopif())
     MakeChildFrameCrossProcess();
 
-  auto default_options = blink::mojom::FindOptions::New();
-  default_options->run_synchronously_for_testing = true;
+  auto default_options = DefaultFindOptions();
   Find("r", default_options->Clone());
   Find("re", default_options->Clone());
   Find("res", default_options->Clone());
@@ -399,8 +462,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, DISABLED_RapidFire) {
   if (test_with_oopif())
     MakeChildFrameCrossProcess();
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options.Clone());
 
   options->new_session = false;
@@ -420,8 +482,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, DISABLED_RapidFire) {
 IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, DISABLED_RemoveFrame) {
   LoadMultiFramePage(2 /* height */, test_with_oopif() /* cross_process */);
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options->Clone());
   delegate()->WaitForFinalReply();
   options->new_session = false;
@@ -451,8 +512,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, DISABLED_RemoveFrame) {
 IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, RemoveMainFrame) {
   LoadAndWait("/find_in_page.html");
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options->Clone());
   delegate()->WaitForFinalReply();
   options->new_session = false;
@@ -472,8 +532,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, RemoveMainFrame) {
 IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, DISABLED_AddFrame) {
   LoadMultiFramePage(2 /* height */, test_with_oopif() /* cross_process */);
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options.Clone());
   options->new_session = false;
   Find("result", options.Clone());
@@ -512,8 +571,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest,
                        AddInprocessHiddenFrameDuringFind) {
   LoadAndWait("/find_in_page.html");
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options.Clone());
   delegate()->WaitForFinalReply();
 
@@ -549,8 +607,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, MAYBE(AddFrameAfterNoMatches)) {
   EXPECT_TRUE(NavigateToURL(shell(), GURL("about:blank")));
   EXPECT_TRUE(navigation_observer.last_navigation_succeeded());
 
-  auto default_options = blink::mojom::FindOptions::New();
-  default_options->run_synchronously_for_testing = true;
+  auto default_options = DefaultFindOptions();
   Find("result", default_options.Clone());
   delegate()->WaitForFinalReply();
 
@@ -582,8 +639,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, MAYBE(AddFrameAfterNoMatches)) {
 IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, MAYBE(NavigateFrame)) {
   LoadMultiFramePage(2 /* height */, test_with_oopif() /* cross_process */);
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options.Clone());
   options->new_session = false;
   options->forward = false;
@@ -632,8 +688,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, MAYBE(NavigateFrame)) {
 IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, MAYBE(HiddenFrame)) {
   LoadAndWait("/find_in_hidden_frame.html");
 
-  auto default_options = blink::mojom::FindOptions::New();
-  default_options->run_synchronously_for_testing = true;
+  auto default_options = DefaultFindOptions();
   Find("hello", default_options.Clone());
   delegate()->WaitForFinalReply();
   FindResults results = delegate()->GetFindResults();
@@ -654,8 +709,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, MAYBE(HiddenFrame)) {
 IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, MAYBE_FindNewMatches) {
   LoadAndWait("/find_in_dynamic_page.html");
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options.Clone());
   options->new_session = false;
   Find("result", options.Clone());
@@ -692,8 +746,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, MAYBE_FindNewMatches) {
 IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, MAYBE_FindInPage_Issue627799) {
   LoadAndWait("/find_in_long_page.html");
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("42", options.Clone());
   delegate()->WaitForFinalReply();
 
@@ -724,8 +777,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, DetachFrameWithMatch) {
   // have matches should work and just remove the matches from the
   // removed frame.
   LoadAndWait("/find_in_page_two_frames.html");
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
 
   Find("result", options.Clone());
   delegate()->WaitForFinalReply();
@@ -750,8 +802,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, MAYBE(FindInPage_Issue644448)) {
   EXPECT_TRUE(NavigateToURL(shell(), GURL("about:blank")));
   EXPECT_TRUE(navigation_observer.last_navigation_succeeded());
 
-  auto default_options = blink::mojom::FindOptions::New();
-  default_options->run_synchronously_for_testing = true;
+  auto default_options = DefaultFindOptions();
   Find("result", default_options.Clone());
   delegate()->WaitForFinalReply();
 
@@ -780,8 +831,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, EmptyActiveMatchRect) {
   LoadAndWait("/find_in_page.html");
 
   // kWrapAround is false by default.
-  auto default_options = blink::mojom::FindOptions::New();
-  default_options->run_synchronously_for_testing = true;
+  auto default_options = DefaultFindOptions();
   Find("result 01", default_options.Clone());
   delegate()->WaitForFinalReply();
   EXPECT_EQ(1, delegate()->GetFindResults().number_of_matches);
@@ -836,8 +886,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest,
   contents()->GetNativeView()->OnPhysicalBackingSizeChanged(size);
 
   // Make a FindRequest for "result".
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options->Clone());
   delegate()->WaitForFinalReply();
   EXPECT_EQ(19, delegate()->GetFindResults().number_of_matches);
@@ -890,8 +939,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, MAYBE(FindMatchRects)) {
   if (test_with_oopif())
     MakeChildFrameCrossProcess();
 
-  auto default_options = blink::mojom::FindOptions::New();
-  default_options->run_synchronously_for_testing = true;
+  auto default_options = DefaultFindOptions();
   Find("result", default_options.Clone());
   delegate()->WaitForFinalReply();
   EXPECT_EQ(19, delegate()->GetFindResults().number_of_matches);
@@ -1037,8 +1085,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest,
             first_child()->current_frame_host()->GetRenderWidgetHost());
   }
 
-  auto default_options = blink::mojom::FindOptions::New();
-  default_options->run_synchronously_for_testing = true;
+  auto default_options = DefaultFindOptions();
   Find("result", default_options.Clone());
   delegate()->WaitForFinalReply();
   EXPECT_EQ(19, delegate()->GetFindResults().number_of_matches);
@@ -1055,15 +1102,15 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest,
   // Activate matches via points inside each of the find match rects, in an
   // arbitrary order. Check that the correct match becomes active after each
   // activation.
-  int order[19] =
-      {11, 13, 2, 0, 16, 5, 7, 10, 6, 1, 15, 14, 9, 17, 18, 3, 8, 12, 4};
-  for (int i = 0; i < 19; ++i) {
+  const std::array<int, 19> order = {11, 13, 2, 0,  16, 5, 7, 10, 6, 1,
+                                     15, 14, 9, 17, 18, 3, 8, 12, 4};
+  for (const int rect_index : order) {
     delegate()->MarkNextReply();
-    contents()->ActivateNearestFindResult(
-        rects[order[i]].CenterPoint().x(), rects[order[i]].CenterPoint().y());
+    contents()->ActivateNearestFindResult(rects[rect_index].CenterPoint().x(),
+                                          rects[rect_index].CenterPoint().y());
     delegate()->WaitForNextReply();
 
-    bool is_match_in_oopif = order[i] > 1 && test_with_oopif();
+    bool is_match_in_oopif = rect_index > 1 && test_with_oopif();
     // Check widget message rect to make sure it matches.
     if (is_match_in_oopif) {
       message_interceptor_child->WaitForWidgetHostMessage();
@@ -1075,7 +1122,8 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest,
       message_interceptor_child->Reset();
     }
 
-    EXPECT_EQ(order[i] + 1, delegate()->GetFindResults().active_match_ordinal);
+    EXPECT_EQ(rect_index + 1,
+              delegate()->GetFindResults().active_match_ordinal);
   }
 }
 #endif  // BUILDFLAG(IS_ANDROID)
@@ -1163,8 +1211,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, FindInPageDisabledForOrigin) {
   EXPECT_FALSE(browser_client.IsFindInPageDisabledForOrigin(root_origin));
   EXPECT_FALSE(browser_client.IsFindInPageDisabledForOrigin(child_origin));
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options->Clone());
   delegate()->WaitForFinalReply();
 
@@ -1175,7 +1222,7 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, FindInPageDisabledForOrigin) {
   // Navigate child frame to b.com.
   EXPECT_TRUE(NavigateToURLFromRenderer(
       first_child(), embedded_test_server()->GetURL(
-                         "b.com", first_child()->current_url().path())));
+                         "b.com", first_child()->current_url().GetPath())));
   root_origin = GetOriginForFrameTreeNode(root());
   child_origin = GetOriginForFrameTreeNode(first_child());
   EXPECT_EQ("a.com", root_origin.host());
@@ -1233,7 +1280,8 @@ class FindTestWebContentsPrerenderingDelegate
     : public FindTestWebContentsDelegate {
  public:
   PreloadingEligibility IsPrerender2Supported(
-      WebContents& web_contents) override {
+      WebContents& web_contents,
+      PreloadingTriggerType trigger_type) override {
     return PreloadingEligibility::kEligible;
   }
 };
@@ -1249,6 +1297,7 @@ class FindRequestManagerPrerenderingTest : public FindRequestManagerTest {
   void SetUpOnMainThread() override {
     FindRequestManagerTest::SetUpOnMainThread();
     contents()->SetDelegate(&delegate_);
+    delegate_.Observe(contents());
   }
 
   content::test::PrerenderTestHelper* prerender_helper() {
@@ -1266,8 +1315,7 @@ class FindRequestManagerPrerenderingTest : public FindRequestManagerTest {
 IN_PROC_BROWSER_TEST_F(FindRequestManagerPrerenderingTest, Basic) {
   EXPECT_TRUE(
       NavigateToURL(shell(), embedded_test_server()->GetURL("/empty.html")));
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
   Find("result", options->Clone());
   delegate()->WaitForFinalReply();
 
@@ -1399,142 +1447,6 @@ class WaitForFindTestWebContentsDelegate : public FindTestWebContentsDelegate {
   std::unique_ptr<base::RunLoop> run_loop_;
 };
 
-class FindRequestManagerFencedFrameTest : public FindRequestManagerTest {
- public:
-  FindRequestManagerFencedFrameTest() = default;
-  ~FindRequestManagerFencedFrameTest() override = default;
-  FindRequestManagerFencedFrameTest(const FindRequestManagerFencedFrameTest&) =
-      delete;
-
-  FindRequestManagerFencedFrameTest& operator=(
-      const FindRequestManagerFencedFrameTest&) = delete;
-
-  content::test::FencedFrameTestHelper& fenced_frame_test_helper() {
-    return fenced_frame_helper_;
-  }
-
-  content::WebContents* GetWebContents() { return shell()->web_contents(); }
-
-  int find_request_queue_size() {
-    return contents()
-        ->GetFindRequestManagerForTesting()
-        ->find_request_queue_.size();
-  }
-
-  bool CheckFrame(RenderFrameHost* render_frame_host) const {
-    return contents()->GetFindRequestManagerForTesting()->CheckFrame(
-        render_frame_host);
-  }
-
- private:
-  content::test::FencedFrameTestHelper fenced_frame_helper_;
-};
-
-// This find-in-page client will make the find-request-queue not empty so that
-// we can test a fenced frame doesn't clear the find-request-queue when it's
-// deleted. To keep the find-request-queue not empty, this class
-// intercepts the Mojo methods calls, and changes the FindMatchUpdateType to
-// kMoreUpdatesComing (including those that were marked as kFinalUpdate), so
-// that the find-request-queue won't get popped and will stay non-empty.
-class NeverFinishFencedFrameFindInPageClient : public FindInPageClient {
- public:
-  NeverFinishFencedFrameFindInPageClient(
-      FindRequestManager* find_request_manager,
-      RenderFrameHostImpl* rfh)
-      : FindInPageClient(find_request_manager, rfh) {
-    content::WebContents* web_contents =
-        content::WebContents::FromRenderFrameHost(rfh);
-    delegate_ = static_cast<WaitForFindTestWebContentsDelegate*>(
-        web_contents->GetDelegate());
-  }
-  ~NeverFinishFencedFrameFindInPageClient() override = default;
-
-  // blink::mojom::FindInPageClient overrides
-  void SetNumberOfMatches(
-      int request_id,
-      unsigned int current_number_of_matches,
-      blink::mojom::FindMatchUpdateType update_type) override {
-    update_type = blink::mojom::FindMatchUpdateType::kMoreUpdatesComing;
-    FindInPageClient::SetNumberOfMatches(request_id, current_number_of_matches,
-                                         update_type);
-  }
-
-  // Do nothing on SetActiveMatch() calls, since this can potentially trigger
-  // FindRequestManager::AdvanceQueue() and pop an item from the
-  // find-request-queue.
-  void SetActiveMatch(int request_id,
-                      const gfx::Rect& active_match_rect,
-                      int active_match_ordinal,
-                      blink::mojom::FindMatchUpdateType update_type) override {}
-
- private:
-  raw_ptr<WaitForFindTestWebContentsDelegate> delegate_;
-};
-
-static std::unique_ptr<FindInPageClient> CreateFencedFrameFindInPageClient(
-    FindRequestManager* find_request_manager,
-    RenderFrameHostImpl* rfh) {
-  return std::make_unique<NeverFinishFencedFrameFindInPageClient>(
-      find_request_manager, rfh);
-}
-
-// Tests that a main frame, a sub frame, and a fenced frame clear the
-// find-request-queue when the fenced frame is deleted.
-IN_PROC_BROWSER_TEST_F(FindRequestManagerFencedFrameTest,
-                       OnlyPrimaryMainFrameClearsFindRequestQueue) {
-  WaitForFindTestWebContentsDelegate delegate;
-  contents()->SetDelegate(&delegate);
-
-  // Override the FindInPageClient class so that we can intercept the Mojo
-  // methods calls to keep its find request queue non-empty.
-  contents()
-      ->GetFindRequestManagerForTesting()
-      ->SetCreateFindInPageClientFunctionForTesting(
-          &CreateFencedFrameFindInPageClient);
-
-  LoadAndWait("/find_in_page.html");
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
-  Find("result", options.Clone());
-  // Initial find request is pop from the queue immediately so we make a second
-  // find request.
-  options->new_session = false;
-  Find("result", options.Clone());
-
-  // Create a fenced frame.
-  GURL find_test_url =
-      embedded_test_server()->GetURL("/fenced_frames/find_in_page.html");
-  content::RenderFrameHost* fenced_frame_host =
-      fenced_frame_test_helper().CreateFencedFrame(
-          GetWebContents()->GetPrimaryMainFrame(), find_test_url);
-  EXPECT_NE(nullptr, fenced_frame_host);
-  EXPECT_TRUE(CheckFrame(fenced_frame_host));
-  EXPECT_EQ(find_request_queue_size(), 1);
-  EXPECT_EQ(last_request_id(), delegate.GetFindResults().request_id);
-
-  // Navigate the fenced frame, this won't cause the find request queue to be
-  // cleared, since it's not a primary main frame.
-  fenced_frame_host = fenced_frame_test_helper().NavigateFrameInFencedFrameTree(
-      fenced_frame_host, find_test_url);
-  EXPECT_TRUE(CheckFrame(fenced_frame_host));
-  EXPECT_EQ(find_request_queue_size(), 1);
-  EXPECT_EQ(last_request_id(), delegate.GetFindResults().request_id);
-
-  // Navigate the non-fenced frame subframe, this also won't cause the find
-  // request queue to be cleared, since it's not a primary main frame.
-  FrameTreeNode* root = contents()->GetPrimaryFrameTree().root();
-  EXPECT_TRUE(NavigateToURLFromRenderer(root->child_at(0), find_test_url));
-  EXPECT_TRUE(CheckFrame(root->child_at(0)->current_frame_host()));
-  EXPECT_EQ(find_request_queue_size(), 1);
-  EXPECT_EQ(last_request_id(), delegate.GetFindResults().request_id);
-
-  // Navigate the main frame, this causes the find request queue to be cleared,
-  // since it's the primary main frame.
-  EXPECT_TRUE(NavigateToURL(shell(), find_test_url));
-  EXPECT_TRUE(CheckFrame(GetWebContents()->GetPrimaryMainFrame()));
-  EXPECT_EQ(find_request_queue_size(), 0);
-}
-
 // This find-in-page client will make it so that we never stop listening for
 // find-in-page updates only for subframes, through modifying final updates to
 // be marked as non-final updates. It helps us to simulate various things that
@@ -1602,6 +1514,32 @@ class FindRequestManagerTestObserver : public WebContentsObserver {
   }
 };
 
+// Records every `DidReceiveFindReply()` call it observes, for tests that need
+// to inspect the exact sequence of replies, including `final_update`.
+class RecordingFindReplyObserver : public WebContentsObserver {
+ public:
+  struct Reply {
+    int request_id;
+    bool final_update;
+  };
+
+  explicit RecordingFindReplyObserver(WebContents* web_contents)
+      : WebContentsObserver(web_contents) {}
+
+  void DidReceiveFindReply(int request_id,
+                           int number_of_matches,
+                           const gfx::Rect& selection_rect,
+                           int active_match_ordinal,
+                           bool final_update) override {
+    replies_.push_back({request_id, final_update});
+  }
+
+  const std::vector<Reply>& replies() const { return replies_; }
+
+ private:
+  std::vector<Reply> replies_;
+};
+
 static std::unique_ptr<FindInPageClient> CreateFindInPageClient(
     FindRequestManager* find_request_manager,
     RenderFrameHostImpl* rfh) {
@@ -1614,42 +1552,25 @@ enum class FrameSiteType {
   kCrossOrigin,
 };
 
-enum class FrameTestType {
-  kIFrame,
-  kFencedFrame,
-};
-
 class FindRequestManagerTestWithTestConfig
     : public FindRequestManagerTestBase,
-      public testing::WithParamInterface<
-          ::testing::tuple<FrameSiteType, FrameTestType>> {
+      public testing::WithParamInterface<FrameSiteType> {
  public:
-  FrameSiteType GetFrameSiteType() const { return std::get<0>(GetParam()); }
-
-  FrameTestType GetFrameTestType() const { return std::get<1>(GetParam()); }
-
-  test::FencedFrameTestHelper& fenced_frame_test_helper() {
-    return fenced_frame_test_helper_;
-  }
-
- private:
-  test::FencedFrameTestHelper fenced_frame_test_helper_;
+  FrameSiteType GetFrameSiteType() const { return GetParam(); }
 };
 
 INSTANTIATE_TEST_SUITE_P(
     FindRequestManagers,
     FindRequestManagerTestWithTestConfig,
-    ::testing::Combine(::testing::Values(FrameSiteType::kSameOrigin,
-                                         FrameSiteType::kCrossOrigin),
-                       ::testing::Values(FrameTestType::kIFrame,
-                                         FrameTestType::kFencedFrame)));
+    ::testing::Values(FrameSiteType::kSameOrigin,
+                      FrameSiteType::kCrossOrigin));
 
 // Tests that the previous results from old document are removed and we get the
 // new results from the new document when we navigate the subframe that
 // hasn't finished the find-in-page session to the new document.
 // TODO(crbug.com/40220234): Fix flakiness and reenable the test.
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
-    BUILDFLAG(IS_ANDROID)
+    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 #define MAYBE_NavigateFrameDuringFind DISABLED_NavigateFrameDuringFind
 #else
 #define MAYBE_NavigateFrameDuringFind NavigateFrameDuringFind
@@ -1658,31 +1579,11 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTestWithTestConfig,
                        MAYBE_NavigateFrameDuringFind) {
   WaitForFindTestWebContentsDelegate delegate;
   contents()->SetDelegate(&delegate);
+  delegate.Observe(contents());
 
-  // 1) Load a main frame with 5 matches.
-  LoadAndWait("/find_in_simple_page.html");
-
-  GURL frame_url =
-      embedded_test_server()->GetURL("a.com", "/find_in_page_frame.html");
-  content::RenderFrameHost* fenced_frame_host = nullptr;
-
-  // 2) Load a subframe with 17 matches.
-  if (GetFrameTestType() == FrameTestType::kIFrame) {
-    EXPECT_TRUE(ExecJs(shell(), JsReplace(R"(
-        var frame = document.createElement('iframe');
-        frame.src = $1;
-        document.body.appendChild(frame);
-      )",
-                                          frame_url)));
-    ASSERT_TRUE(WaitForLoadStop(shell()->web_contents()));
-  } else {
-    fenced_frame_host = fenced_frame_test_helper().CreateFencedFrame(
-        shell()->web_contents()->GetPrimaryMainFrame(), frame_url);
-    EXPECT_NE(nullptr, fenced_frame_host);
-  }
-
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  // 1) Load a main frame with 5 matches and a subframe with 17 matches.
+  LoadMainFrameAndSubframeWithMatches();
+  auto options = DefaultFindOptions();
 
   // 2) First try a normal find-in-page session that finishes completely.
   Find("result", options.Clone());
@@ -1718,15 +1619,10 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTestWithTestConfig,
   GURL url(embedded_test_server()->GetURL(
       GetFrameSiteType() == FrameSiteType::kSameOrigin ? "a.com" : "b.com",
       "/find_in_simple_page.html"));
-  if (GetFrameTestType() == FrameTestType::kIFrame) {
-    FrameTreeNode* root = contents()->GetPrimaryFrameTree().root();
-    TestNavigationObserver navigation_observer(contents());
-    EXPECT_TRUE(NavigateToURLFromRenderer(root->child_at(0), url));
-    EXPECT_TRUE(navigation_observer.last_navigation_succeeded());
-  } else {
-    fenced_frame_test_helper().NavigateFrameInFencedFrameTree(fenced_frame_host,
-                                                              url);
-  }
+  FrameTreeNode* root = contents()->GetPrimaryFrameTree().root();
+  TestNavigationObserver navigation_observer(contents());
+  EXPECT_TRUE(NavigateToURLFromRenderer(root->child_at(0), url));
+  EXPECT_TRUE(navigation_observer.last_navigation_succeeded());
 
   delegate.WaitForNextReply();
 
@@ -1750,6 +1646,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTestWithBFCache,
                        NavigateFrameDuringFind) {
   WaitForFindTestWebContentsDelegate delegate;
   contents()->SetDelegate(&delegate);
+  delegate.Observe(contents());
 
   GURL url_a = embedded_test_server()->GetURL("a.com", "/find_in_page.html");
   GURL url_b =
@@ -1774,8 +1671,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTestWithBFCache,
       ->GetFindRequestManagerForTesting()
       ->SetCreateFindInPageClientFunctionForTesting(&CreateFindInPageClient);
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
 
   // 4) Try to find-in-page again, but this time the subframe won't be marked as
   // finished before it goes back in the BF cache.
@@ -1824,9 +1720,117 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTestWithBFCache,
   EXPECT_EQ(6, results.number_of_matches);
 }
 
+// Regression test for the guarantee that `DidReceiveFindReply()` is called
+// with `final_update` set to true exactly once for every request issued
+// through `Find()`, including one whose session is superseded by a concurrent
+// `Find()` call before it could finish on its own.
+IN_PROC_BROWSER_TEST_P(FindRequestManagerTestWithTestConfig,
+                       ConcurrentSessionGetsFinalReply) {
+  WaitForFindTestWebContentsDelegate delegate;
+  contents()->SetDelegate(&delegate);
+  delegate.Observe(contents());
+
+  // 1) Load a main frame with 5 matches and a subframe with 17 matches.
+  LoadMainFrameAndSubframeWithMatches();
+
+  // 2) Override the FindInPageClient class so the subframe's reply to the
+  // first find session never arrives as a final update, leaving that
+  // session's request permanently pending on its own.
+  contents()
+      ->GetFindRequestManagerForTesting()
+      ->SetCreateFindInPageClientFunctionForTesting(&CreateFindInPageClient);
+
+  // This will be used twice in two calls to `Find()`.
+  auto options = DefaultFindOptions();
+
+  // 3) Start a find session that will be left stuck: the main frame's count
+  // and active match settle, but the subframe's never do.
+  Find("result", options.Clone());
+  int first_request_id = last_request_id();
+  delegate.WaitForFramesReply(2);
+
+  // 4) A second observer records every reply delivered from this point on,
+  // so the synthesized final reply for the first, now-abandoned request can
+  // be told apart from replies belonging to the second session.
+  RecordingFindReplyObserver recorder(contents());
+
+  // 5) Restore the default FindInPageClient so the second session below is
+  // able to finish normally, then start it. This supersedes the first,
+  // still-pending session.
+  contents()
+      ->GetFindRequestManagerForTesting()
+      ->SetCreateFindInPageClientFunctionForTesting(nullptr);
+  Find("frame", options.Clone());
+  int second_request_id = last_request_id();
+  EXPECT_NE(first_request_id, second_request_id);
+
+  // The first session must have received its guaranteed final reply, as a
+  // direct, synchronous consequence of the second session superseding it.
+  // It never would have finished on its own.
+  bool found_final_reply_for_first_request = false;
+  for (const auto& reply : recorder.replies()) {
+    if (reply.request_id == first_request_id) {
+      EXPECT_TRUE(reply.final_update);
+      found_final_reply_for_first_request = true;
+    }
+  }
+  EXPECT_TRUE(found_final_reply_for_first_request);
+
+  // The second session should still complete normally on its own.
+  delegate.WaitForFinalReply();
+}
+
+// Regression test for the guarantee that DidReceiveFindReply() is called with
+// |final_update| set to true for every request issued through Find(),
+// including a find-next request that was still queued but had not reached
+// FindInternal() yet, when a new session supersedes it.
+IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, QueuedFindNextGetsFinalReply) {
+  LoadAndWait("/find_in_simple_page.html");
+
+  auto options = DefaultFindOptions();
+
+  // 1) Start a session, then immediately issue two more find-next requests
+  // for it, back to back, before any reply can come back from the renderer.
+  Find("result", options.Clone());
+
+  options->new_session = false;
+  Find("result", options.Clone());
+
+  // The find-next above is dispatched right away (the queue was empty when it
+  // was issued), so this one has nothing to do but sit queued behind it -- it
+  // never reaches FindInternal() on its own.
+  Find("result", options.Clone());
+  int queued_request_id = last_request_id();
+
+  // 2) This observer records every reply delivered from this point on, so the
+  // queued request's synthesized final reply can be identified.
+  RecordingFindReplyObserver recorder(contents());
+
+  // 3) Start a new session. This supersedes everything issued above,
+  // including the request still sitting untouched in the queue.
+  options->new_session = true;
+  Find("result", options.Clone());
+  EXPECT_NE(queued_request_id, last_request_id());
+
+  // The queued, never-dispatched request must still receive its guaranteed
+  // final reply.
+  bool found_final_reply_for_queued_request = false;
+  for (const auto& reply : recorder.replies()) {
+    if (reply.request_id == queued_request_id) {
+      EXPECT_TRUE(reply.final_update);
+      found_final_reply_for_queued_request = true;
+    }
+  }
+  EXPECT_TRUE(found_final_reply_for_queued_request);
+
+  // The new session should still complete normally on its own.
+  delegate()->WaitForFinalReply();
+}
+
 IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, CrashDuringFind) {
   WaitForFindTestWebContentsDelegate delegate;
   contents()->SetDelegate(&delegate);
+  delegate.Observe(contents());
 
   // 1) Load a main frame with 2 matches and a subframe with 17 matches.
   LoadAndWait("/find_in_page.html");
@@ -1838,8 +1842,7 @@ IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, CrashDuringFind) {
       ->GetFindRequestManagerForTesting()
       ->SetCreateFindInPageClientFunctionForTesting(&CreateFindInPageClient);
 
-  auto options = blink::mojom::FindOptions::New();
-  options->run_synchronously_for_testing = true;
+  auto options = DefaultFindOptions();
 
   // 3) Try to find-in-page again, but this time the subframe won't be marked as
   // finished before it crashed.
@@ -1888,6 +1891,110 @@ IN_PROC_BROWSER_TEST_P(FindRequestManagerTest, DelayThenStop) {
   EXPECT_FALSE(contents()
                    ->GetFindRequestManagerForTesting()
                    ->RunDelayedFindTaskForTesting());
+}
+
+// Tests that find-in-page doesn't crash when trying to find on a crashed page.
+// This test ensures that the fix for the DCHECK failure when attempting
+// find-next on a page like chrome://crash works correctly.
+IN_PROC_BROWSER_TEST_F(FindRequestManagerTest, FindNextOnCrashedPage) {
+  // 1) Start with a normal page and begin a find session.
+  LoadAndWait("/find_in_simple_page.html");
+
+  auto options = DefaultFindOptions();
+  Find("result", options->Clone());
+  delegate()->WaitForFinalReply();
+
+  // Verify the initial find session has matches.
+  FindResults results = delegate()->GetFindResults();
+  EXPECT_EQ(last_request_id(), results.request_id);
+  EXPECT_EQ(5, results.number_of_matches);
+  EXPECT_EQ(1, results.active_match_ordinal);
+
+  // 2) Navigate to chrome://crash to crash the renderer.
+  content::ScopedAllowRendererCrashes scoped_allow_renderer_crashes;
+  GURL crash_url("chrome://crash");
+  EXPECT_FALSE(NavigateToURL(shell(), crash_url));
+
+  // 3) Try to perform a find-next operation on the crashed page.
+  // This should not trigger a DCHECK failure.
+  options->new_session = false;
+  Find("result", options->Clone());
+
+  // The find operation should complete without crashing, but there should be
+  // no matches since the page is crashed.
+  results = delegate()->GetFindResults();
+  EXPECT_EQ(0, results.number_of_matches);
+  EXPECT_EQ(0, results.active_match_ordinal);
+}
+
+// Runs find sessions on an inner WebContents whose embedder also has a plain
+// child frame.
+class FindRequestManagerInnerContentsTest : public FindRequestManagerTestBase {
+ protected:
+  void TearDownOnMainThread() override {
+    inner_delegate_.Observe(nullptr);
+    inner_contents_ = nullptr;
+    FindRequestManagerTestBase::TearDownOnMainThread();
+  }
+
+  void AttachInnerContentsAt(size_t child_index) {
+    LoadAndWait("/find_in_page_multi_frame.html");
+    ASSERT_EQ(2u, root()->child_count());
+    inner_contents_ = CreateAndAttachInnerContents(
+        root()->child_at(child_index)->current_frame_host());
+    inner_contents_->SetDelegate(&inner_delegate_);
+    inner_delegate_.Observe(inner_contents_);
+    ASSERT_TRUE(NavigateToURLFromRenderer(
+        inner_contents_,
+        embedded_test_server()->GetURL("b.com", "/find_in_simple_page.html")));
+  }
+
+  FindResults FindInInnerContents(bool new_session, bool forward) {
+    auto options = blink::mojom::FindOptions::New();
+    options->run_synchronously_for_testing = true;
+    options->new_session = new_session;
+    options->forward = forward;
+    inner_contents_->Find(u"result", std::move(options), /*skip_delay=*/false,
+                          [this](int request_id) {
+                            inner_delegate_.UpdateLastRequest(request_id);
+                          });
+    inner_delegate_.WaitForFinalReply();
+    return inner_delegate_.GetFindResults();
+  }
+
+ private:
+  FindTestWebContentsDelegate inner_delegate_;
+  raw_ptr<WebContents> inner_contents_ = nullptr;
+};
+
+IN_PROC_BROWSER_TEST_F(FindRequestManagerInnerContentsTest,
+                       WrapsForwardAfterSiblingFrame) {
+  ASSERT_NO_FATAL_FAILURE(AttachInnerContentsAt(1));
+
+  FindResults results =
+      FindInInnerContents(/*new_session=*/true, /*forward=*/true);
+  EXPECT_EQ(5, results.number_of_matches);
+  EXPECT_EQ(1, results.active_match_ordinal);
+
+  for (int i = 2; i <= 5; ++i) {
+    results = FindInInnerContents(/*new_session=*/false, /*forward=*/true);
+    EXPECT_EQ(i, results.active_match_ordinal);
+  }
+  results = FindInInnerContents(/*new_session=*/false, /*forward=*/true);
+  EXPECT_EQ(1, results.active_match_ordinal);
+}
+
+IN_PROC_BROWSER_TEST_F(FindRequestManagerInnerContentsTest,
+                       WrapsBackwardBeforeSiblingFrame) {
+  ASSERT_NO_FATAL_FAILURE(AttachInnerContentsAt(0));
+
+  FindResults results =
+      FindInInnerContents(/*new_session=*/true, /*forward=*/true);
+  EXPECT_EQ(5, results.number_of_matches);
+  EXPECT_EQ(1, results.active_match_ordinal);
+
+  results = FindInInnerContents(/*new_session=*/false, /*forward=*/false);
+  EXPECT_EQ(5, results.active_match_ordinal);
 }
 
 }  // namespace content

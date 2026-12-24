@@ -8,7 +8,7 @@
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/layout/layout_box_model_object.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
-#include "third_party/blink/renderer/core/paint/fragment_data_iterator.h"
+#include "third_party/blink/renderer/core/paint/fragment_data.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
@@ -21,7 +21,7 @@ class PaintLayerClipperTest : public RenderingTest {
       : RenderingTest(MakeGarbageCollected<EmptyLocalFrameClient>()) {}
 };
 
-TEST_F(PaintLayerClipperTest, ParentBackgroundClipRectSubpixelAccumulation) {
+TEST_F(PaintLayerClipperTest, ParentBackgroundClipRect) {
   SetBodyInnerHTML(R"HTML(
     <!DOCTYPE html>
     <div style="overflow: hidden; width: 300px;">
@@ -32,19 +32,18 @@ TEST_F(PaintLayerClipperTest, ParentBackgroundClipRectSubpixelAccumulation) {
   PaintLayer* target_paint_layer = GetPaintLayerByElementId("target");
   ClipRectsContext context(GetDocument().GetLayoutView()->Layer(),
                            &GetDocument().GetLayoutView()->FirstFragment(),
-                           kIgnoreOverlayScrollbarSize, kIgnoreOverflowClip,
-                           PhysicalOffset(LayoutUnit(0.25), LayoutUnit(0.35)));
+                           kIgnoreOverlayScrollbarSize, kIgnoreOverflowClip);
 
   ClipRect background_rect_gm;
   target_paint_layer->Clipper().CalculateBackgroundClipRect(context,
                                                             background_rect_gm);
 
-  EXPECT_EQ(PhysicalRect(LayoutUnit(8.25), LayoutUnit(8.34375), LayoutUnit(300),
+  EXPECT_EQ(PhysicalRect(LayoutUnit(8), LayoutUnit(8), LayoutUnit(300),
                          LayoutUnit(300)),
             background_rect_gm.Rect());
 }
 
-TEST_F(PaintLayerClipperTest, BackgroundClipRectSubpixelAccumulation) {
+TEST_F(PaintLayerClipperTest, BackgroundClipRect) {
   SetBodyInnerHTML(R"HTML(
     <!DOCTYPE html>
     <div id=target width=200 height=300 style='position: relative'>
@@ -53,8 +52,7 @@ TEST_F(PaintLayerClipperTest, BackgroundClipRectSubpixelAccumulation) {
   PaintLayer* target_paint_layer = GetPaintLayerByElementId("target");
   ClipRectsContext context(GetDocument().GetLayoutView()->Layer(),
                            &GetDocument().GetLayoutView()->FirstFragment(),
-                           kIgnoreOverlayScrollbarSize, kIgnoreOverflowClip,
-                           PhysicalOffset(LayoutUnit(0.25), LayoutUnit(0.35)));
+                           kIgnoreOverlayScrollbarSize, kIgnoreOverflowClip);
 
   ClipRect background_rect_gm;
   target_paint_layer->Clipper().CalculateBackgroundClipRect(context,
@@ -63,7 +61,7 @@ TEST_F(PaintLayerClipperTest, BackgroundClipRectSubpixelAccumulation) {
   EXPECT_TRUE(background_rect_gm.IsInfinite()) << background_rect_gm;
 }
 
-TEST_F(PaintLayerClipperTest, SVGBackgroundClipRectSubpixelAccumulation) {
+TEST_F(PaintLayerClipperTest, SVGBackgroundClipRect) {
   SetBodyInnerHTML(R"HTML(
     <!DOCTYPE html>
     <svg id=target width=200 height=300 style='position: relative'>
@@ -74,8 +72,7 @@ TEST_F(PaintLayerClipperTest, SVGBackgroundClipRectSubpixelAccumulation) {
   PaintLayer* target_paint_layer = GetPaintLayerByElementId("target");
   ClipRectsContext context(GetDocument().GetLayoutView()->Layer(),
                            &GetDocument().GetLayoutView()->FirstFragment(),
-                           kIgnoreOverlayScrollbarSize, kIgnoreOverflowClip,
-                           PhysicalOffset(LayoutUnit(0.25), LayoutUnit(0.35)));
+                           kIgnoreOverlayScrollbarSize, kIgnoreOverflowClip);
 
   ClipRect background_rect_gm;
   target_paint_layer->Clipper().CalculateBackgroundClipRect(context,
@@ -97,8 +94,7 @@ TEST_F(PaintLayerClipperTest, LayoutSVGRoot) {
   // so don't apply an overflow clip.
   ClipRectsContext context(GetDocument().GetLayoutView()->Layer(),
                            &GetDocument().GetLayoutView()->FirstFragment(),
-                           kIgnoreOverlayScrollbarSize, kIgnoreOverflowClip,
-                           PhysicalOffset(LayoutUnit(0.25), LayoutUnit(0.35)));
+                           kIgnoreOverlayScrollbarSize, kIgnoreOverflowClip);
   PhysicalOffset layer_offset;
   ClipRect background_rect, foreground_rect;
 
@@ -106,13 +102,13 @@ TEST_F(PaintLayerClipperTest, LayoutSVGRoot) {
       context, target_paint_layer->GetLayoutObject().FirstFragment(),
       layer_offset, background_rect, foreground_rect);
 
-  EXPECT_EQ(PhysicalRect(LayoutUnit(8.25), LayoutUnit(8.35), LayoutUnit(200),
+  EXPECT_EQ(PhysicalRect(LayoutUnit(8), LayoutUnit(8), LayoutUnit(200),
                          LayoutUnit(300)),
             background_rect.Rect());
-  EXPECT_EQ(PhysicalRect(LayoutUnit(8.25), LayoutUnit(8.35), LayoutUnit(200),
+  EXPECT_EQ(PhysicalRect(LayoutUnit(8), LayoutUnit(8), LayoutUnit(200),
                          LayoutUnit(300)),
             foreground_rect.Rect());
-  EXPECT_EQ(PhysicalOffset(LayoutUnit(8.25), LayoutUnit(8.35)), layer_offset);
+  EXPECT_EQ(PhysicalOffset(LayoutUnit(8), LayoutUnit(8)), layer_offset);
 }
 
 TEST_F(PaintLayerClipperTest, ControlClip) {
@@ -509,10 +505,10 @@ TEST_F(PaintLayerClipperTest, Fragmentation) {
   ClipRect background_rect, foreground_rect;
 
   PaintLayer* target_paint_layer = GetPaintLayerByElementId("target");
-  FragmentDataIterator iterator(target_paint_layer->GetLayoutObject());
-  ASSERT_TRUE(iterator.Advance());
-  const FragmentData* second_fragment = iterator.GetFragmentData();
-  EXPECT_FALSE(iterator.Advance());
+  const FragmentDataList& fragments =
+      target_paint_layer->GetLayoutObject().FragmentList();
+  ASSERT_EQ(2u, fragments.size());
+  const FragmentData* second_fragment = &fragments.at(1);
 
   target_paint_layer->Clipper().CalculateRects(
       context, target_paint_layer->GetLayoutObject().FirstFragment(),
@@ -575,7 +571,7 @@ TEST_F(PaintLayerClipperTest, ScrollbarClipBehaviorChildScrollBetween) {
     </div>
   )HTML");
 
-  Element* parent = GetDocument().getElementById(AtomicString("parent"));
+  Element* parent = GetElementById("parent");
   PaintLayer* root_paint_layer = parent->GetLayoutObject()->View()->Layer();
   PaintLayer* child_paint_layer = GetPaintLayerByElementId("child");
   parent->GetLayoutBox()->GetScrollableArea()->SetScrollbarsHiddenIfOverlay(

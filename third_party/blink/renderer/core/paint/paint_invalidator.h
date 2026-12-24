@@ -37,10 +37,6 @@ struct CORE_EXPORT PaintInvalidatorContext {
             kSubtreeFullInvalidationForStackedContents);
   }
 
-  // TODO(pdr): Remove this accessor.
-  const PaintInvalidatorContext* ParentContext() const {
-    return parent_context;
-  }
   const PaintInvalidatorContext* parent_context = nullptr;
 
   // When adding new subtree flags, ensure |NeedsSubtreeWalk| is updated.
@@ -70,6 +66,9 @@ struct CORE_EXPORT PaintInvalidatorContext {
   PhysicalOffset old_paint_offset;
 
   const FragmentData* fragment_data = nullptr;
+
+  // Box-wide previous geometries must survive until the last fragment.
+  bool is_last_for_node = true;
 
   // Set when we have entered something that shouldn't track layout shift
   // inside (multicol container).

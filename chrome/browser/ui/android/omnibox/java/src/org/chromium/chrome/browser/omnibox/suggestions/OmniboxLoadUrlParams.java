@@ -4,36 +4,48 @@
 
 package org.chromium.chrome.browser.omnibox.suggestions;
 
-import androidx.annotation.Nullable;
-
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.omnibox.suggestions.AutocompleteDelegate.AutocompleteLoadCallback;
 import org.chromium.ui.base.PageTransition;
 
+import java.util.Map;
+
 /** Holds parameters for AutocompleteDelegate.LoadUrl. */
+@NullMarked
 public class OmniboxLoadUrlParams {
     public final String url;
     public final @PageTransition int transitionType;
     public final long inputStartTimestamp;
     public final boolean openInNewTab;
-    public final @Nullable byte[] postData;
-    public final @Nullable String postDataType;
+    public final boolean openInNewWindow;
+    public final boolean openInBackground;
+    public final byte @Nullable [] postData;
+    public final Map<String, String> extraHeaders;
     public final @Nullable AutocompleteLoadCallback callback;
+    public final boolean isRecentlyClosedTab;
 
     private OmniboxLoadUrlParams(
             String url,
             @PageTransition int transitionType,
             long inputStartTimestamp,
             boolean openInNewTab,
-            @Nullable byte[] postData,
-            @Nullable String postDataType,
-            @Nullable AutocompleteLoadCallback callback) {
+            boolean openInNewWindow,
+            boolean openInBackground,
+            byte @Nullable [] postData,
+            Map<String, String> extraHeaders,
+            @Nullable AutocompleteLoadCallback callback,
+            boolean isRecentlyClosedTab) {
         this.url = url;
         this.transitionType = transitionType;
         this.inputStartTimestamp = inputStartTimestamp;
         this.openInNewTab = openInNewTab;
+        this.openInNewWindow = openInNewWindow;
+        this.openInBackground = openInBackground;
         this.postData = postData;
-        this.postDataType = postDataType;
+        this.extraHeaders = extraHeaders;
         this.callback = callback;
+        this.isRecentlyClosedTab = isRecentlyClosedTab;
     }
 
     /** The builder class for {@link OmniboxLoadUrlParams}. */
@@ -42,9 +54,12 @@ public class OmniboxLoadUrlParams {
         public @PageTransition int transitionType;
         public long inputStartTimestamp;
         public boolean openInNewTab;
-        public @Nullable byte[] postData;
-        public @Nullable String postDataType;
+        public boolean openInNewWindow;
+        public boolean openInBackground;
+        public byte @Nullable [] postData;
+        public Map<String, String> extraHeaders = Map.of();
         public @Nullable AutocompleteLoadCallback callback;
+        public boolean isRecentlyClosedTab;
 
         /**
          * @param url the URL will be loaded.
@@ -58,6 +73,7 @@ public class OmniboxLoadUrlParams {
         /**
          * @param inputStartTimestamp the timestamp of the event in the location bar that triggered
          *     this URL load.
+         * @return This builder instance.
          */
         public Builder setInputStartTimestamp(long inputStartTimestamp) {
             this.inputStartTimestamp = inputStartTimestamp;
@@ -65,9 +81,10 @@ public class OmniboxLoadUrlParams {
         }
 
         /**
-         * Set Whether the URL will be loaded in a new tab..
+         * Set Whether the URL will be loaded in a new tab.
          *
-         * @param openInNewTab Whether the URL will be loaded in a new tab..
+         * @param openInNewTab Whether the URL will be loaded in a new tab.
+         * @return This builder instance.
          */
         public Builder setOpenInNewTab(boolean openInNewTab) {
             this.openInNewTab = openInNewTab;
@@ -75,24 +92,69 @@ public class OmniboxLoadUrlParams {
         }
 
         /**
-         * Set the post data of this load, and its type.
+         * Set Whether the URL will be loaded in a new window.
          *
-         * @param postData Post data for this http post load.
-         * @param postDataType Post data type for this http post load.
+         * @param openInNewWindow Whether the URL will be loaded in a new window.
+         * @return This builder instance.
          */
-        public Builder setpostDataAndType(byte[] postData, String postDataType) {
-            this.postData = postData;
-            this.postDataType = postDataType;
+        public Builder setOpenInNewWindow(boolean openInNewWindow) {
+            this.openInNewWindow = openInNewWindow;
             return this;
         }
 
         /**
-         * Set the callback of this loa.
+         * Sets whether the URL will be loaded in the background.
          *
-         * @param callback The callback will be called once the url is loaded.
+         * @param openInBackground Whether the URL will be loaded in the background.
+         * @return This builder instance.
+         */
+        public Builder setOpenInBackground(boolean openInBackground) {
+            this.openInBackground = openInBackground;
+            return this;
+        }
+
+        /**
+         * Set the post data of this load, and its type.
+         *
+         * @param postData Post data for this http post load.
+         * @return This builder instance.
+         */
+        public Builder setPostData(byte @Nullable [] postData) {
+            this.postData = postData;
+            return this;
+        }
+
+        /**
+         * Set the extra headers for this navigation.
+         *
+         * @param extraHeaders Extra headers to be included with the HTTP request.
+         * @return This builder instance.
+         */
+        public Builder setExtraHeaders(Map<String, String> extraHeaders) {
+            this.extraHeaders = extraHeaders;
+            return this;
+        }
+
+        /**
+         * Specify callback to be invoked once the URL is loaded.
+         *
+         * @param callback The callback to be invoked.
+         * @return This builder instance.
          */
         public Builder setAutocompleteLoadCallback(AutocompleteLoadCallback callback) {
             this.callback = callback;
+            return this;
+        }
+
+        /**
+         * Set whether the URL belongs to a recently closed tab, which the embedder may restore
+         * instead of loading the URL.
+         *
+         * @param isRecentlyClosedTab Whether the URL belongs to a recently closed tab.
+         * @return This builder instance.
+         */
+        public Builder setIsRecentlyClosedTab(boolean isRecentlyClosedTab) {
+            this.isRecentlyClosedTab = isRecentlyClosedTab;
             return this;
         }
 
@@ -103,9 +165,12 @@ public class OmniboxLoadUrlParams {
                     transitionType,
                     inputStartTimestamp,
                     openInNewTab,
+                    openInNewWindow,
+                    openInBackground,
                     postData,
-                    postDataType,
-                    callback);
+                    extraHeaders,
+                    callback,
+                    isRecentlyClosedTab);
         }
     }
 }

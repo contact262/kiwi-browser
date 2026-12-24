@@ -4,7 +4,9 @@
 
 #include "third_party/blink/renderer/core/paint/pre_paint_tree_walk.h"
 
+#include "base/debug/dump_without_crashing.h"
 #include "base/types/optional_util.h"
+#include "third_party/blink/renderer/core/animation/inherited_animations/inherited_animation_tracker.h"
 #include "third_party/blink/renderer/core/dom/document_lifecycle.h"
 #include "third_party/blink/renderer/core/editing/frame_selection.h"
 #include "third_party/blink/renderer/core/frame/event_handler_registry.h"
@@ -13,6 +15,10 @@
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/frame/pagination_state.h"
 #include "third_party/blink/renderer/core/frame/visual_viewport.h"
+#include "third_party/blink/renderer/core/frame/web_frame_widget_impl.h"
+#include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
+#include "third_party/blink/renderer/core/html/html_element.h"
+#include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/intersection_observer/intersection_observer_controller.h"
 #include "third_party/blink/renderer/core/layout/block_break_token.h"
 #include "third_party/blink/renderer/core/layout/fragmentation_utils.h"
@@ -20,7 +26,7 @@
 #include "third_party/blink/renderer/core/layout/inline/inline_cursor.h"
 #include "third_party/blink/renderer/core/layout/layout_box_model_object.h"
 #include "third_party/blink/renderer/core/layout/layout_embedded_content.h"
-#include "third_party/blink/renderer/core/layout/layout_multi_column_flow_thread.h"
+#include "third_party/blink/renderer/core/layout/layout_html_canvas.h"
 #include "third_party/blink/renderer/core/layout/layout_shift_tracker.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/layout/pagination_utils.h"
@@ -33,7 +39,12 @@
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
 #include "third_party/blink/renderer/core/paint/paint_property_tree_printer.h"
 #include "third_party/blink/renderer/core/paint/pre_paint_disable_side_effects_scope.h"
+#include "third_party/blink/renderer/core/paint/timing/container_timing.h"
+#include "third_party/blink/renderer/core/paint/timing/container_timing_paint_attribution_tracker.h"
+#include "third_party/blink/renderer/core/timing/soft_navigation_heuristics.h"
+#include "third_party/blink/renderer/core/timing/soft_navigation_paint_attribution_tracker.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+#include "ui/gfx/geometry/rect_conversions.h"
 
 namespace blink {
 
@@ -44,11 +55,30 @@ bool IsLinkHighlighted(const LayoutObject& object) {
       object);
 }
 
-}  // anonymous namespace
-
-bool PrePaintTreeWalk::ContainingFragment::IsInFragmentationContext() const {
+bool IsInFragmentationContext(const PhysicalBoxFragment* fragment) {
+  DCHECK(!RuntimeEnabledFeatures::FragmentedOofInCbEnabled());
   return fragment && fragment->IsFragmentainerBox();
 }
+
+SoftNavigationPaintAttributionTracker*
+GetSoftNavigationPaintAttrubutionTrackerIfEnabled(LocalFrameView& frame_view) {
+  if (auto* heuristics =
+          frame_view.GetFrame().DomWindow()->GetSoftNavigationHeuristics()) {
+    return heuristics->GetPaintAttributionTracker();
+  }
+  return nullptr;
+}
+
+ContainerTimingPaintAttributionTracker*
+GetContainerTimingPaintAttributionTrackerIfEnabled(LocalFrameView& frame_view) {
+  LocalDOMWindow* window = frame_view.GetFrame().DomWindow();
+  if (!window || !RuntimeEnabledFeatures::ContainerTimingEnabled(window)) {
+    return nullptr;
+  }
+  return ContainerTiming::From(*window).PaintAttributionTracker();
+}
+
+}  // anonymous namespace
 
 void PrePaintTreeWalk::WalkTree(LocalFrameView& root_frame_view) {
   if (root_frame_view.ShouldThrottleRendering()) {
@@ -117,12 +147,14 @@ void PrePaintTreeWalk::Walk(LocalFrameView& frame_view,
         layout_view->AddSubtreePaintPropertyUpdateReason(
             SubtreePaintPropertyUpdateReason::kPreviouslySkipped);
       }
-      if (parent_context.paint_invalidator_context.NeedsSubtreeWalk())
+      if (parent_context.paint_invalidator_context.NeedsSubtreeWalk()) {
         layout_view->SetSubtreeShouldDoFullPaintInvalidation();
-      if (parent_context.effective_allowed_touch_action_changed)
-        layout_view->MarkEffectiveAllowedTouchActionChanged();
-      if (parent_context.blocking_wheel_event_handler_changed)
-        layout_view->MarkBlockingWheelEventHandlerChanged();
+      }
+      PrePaintSubtreeWalkReasons reasons = CrossFramePrePaintSubtreeWalkReasons(
+          parent_context.subtree_walk_reasons);
+      if (!reasons.empty()) {
+        layout_view->SetNeedsPrePaintSubtreeWalk(reasons);
+      }
     }
     return;
   }
@@ -130,8 +162,14 @@ void PrePaintTreeWalk::Walk(LocalFrameView& frame_view,
   PrePaintTreeWalkContext context(parent_context,
                                   needs_tree_builder_context_update);
 
-  // Block fragmentation doesn't cross frame boundaries.
-  context.ResetFragmentation();
+  // Reset the context that should not cross frame boundaries.
+  context.ResetForNewFrame();
+
+  // Set the trackers for the new frame.
+  context.soft_navigation_paint_attribution_tracker =
+      GetSoftNavigationPaintAttrubutionTrackerIfEnabled(frame_view);
+  context.container_timing_paint_attribution_tracker =
+      GetContainerTimingPaintAttributionTrackerIfEnabled(frame_view);
 
   if (context.tree_builder_context) {
     PaintPropertyTreeBuilder::SetupContextForFrame(
@@ -149,9 +187,9 @@ void PrePaintTreeWalk::Walk(LocalFrameView& frame_view,
     }
 #endif
     Walk(*view, context, /* pre_paint_info */ nullptr);
-#if DCHECK_IS_ON()
+#if EXPENSIVE_DCHECKS_ARE_ON()
     view->AssertSubtreeClearedPaintInvalidationFlags();
-#endif
+#endif  // EXPENSIVE_DCHECKS_ARE_ON()
   }
 
   // Ensure the cached previous layout block in CaretDisplayItemClient is
@@ -172,8 +210,6 @@ enum class BlockingEventHandlerType {
 bool HasBlockingEventHandlerHelper(const LocalFrame& frame,
                                    EventTarget& target,
                                    BlockingEventHandlerType event_type) {
-  if (!target.HasEventListeners())
-    return false;
   const auto& registry = frame.GetEventHandlerRegistry();
   if (BlockingEventHandlerType::kTouchStartOrMoveBlockingEventHandler ==
       event_type) {
@@ -221,10 +257,8 @@ bool HasBlockingWheelEventHandler(const LayoutObject& object) {
 void PrePaintTreeWalk::UpdateEffectiveAllowedTouchAction(
     const LayoutObject& object,
     PrePaintTreeWalk::PrePaintTreeWalkContext& context) {
-  if (object.EffectiveAllowedTouchActionChanged())
-    context.effective_allowed_touch_action_changed = true;
-
-  if (context.effective_allowed_touch_action_changed) {
+  if (context.subtree_walk_reasons.Has(
+          PrePaintSubtreeWalkReason::kEffectiveAllowedTouchAction)) {
     object.GetMutableForPainting().UpdateInsideBlockingTouchEventHandler(
         context.inside_blocking_touch_event_handler ||
         HasBlockingTouchEventHandler(object));
@@ -237,10 +271,8 @@ void PrePaintTreeWalk::UpdateEffectiveAllowedTouchAction(
 void PrePaintTreeWalk::UpdateBlockingWheelEventHandler(
     const LayoutObject& object,
     PrePaintTreeWalk::PrePaintTreeWalkContext& context) {
-  if (object.BlockingWheelEventHandlerChanged())
-    context.blocking_wheel_event_handler_changed = true;
-
-  if (context.blocking_wheel_event_handler_changed) {
+  if (context.subtree_walk_reasons.Has(
+          PrePaintSubtreeWalkReason::kBlockingWheelEventHandler)) {
     object.GetMutableForPainting().UpdateInsideBlockingWheelEventHandler(
         context.inside_blocking_wheel_event_handler ||
         HasBlockingWheelEventHandler(object));
@@ -257,8 +289,9 @@ void PrePaintTreeWalk::InvalidatePaintForHitTesting(
       PaintInvalidatorContext::kSubtreeNoInvalidation)
     return;
 
-  if (!context.effective_allowed_touch_action_changed &&
-      !context.blocking_wheel_event_handler_changed &&
+  if (!context.subtree_walk_reasons.HasAny(
+          {PrePaintSubtreeWalkReason::kEffectiveAllowedTouchAction,
+           PrePaintSubtreeWalkReason::kBlockingWheelEventHandler}) &&
       !object.ShouldInvalidatePaintForHitTestOnly()) {
     return;
   }
@@ -266,9 +299,100 @@ void PrePaintTreeWalk::InvalidatePaintForHitTesting(
   context.paint_invalidator_context.painting_layer->SetNeedsRepaint();
   // We record hit test data when the painting layer repaints. No need to
   // invalidate the display item client.
-  if (!RuntimeEnabledFeatures::HitTestOpaquenessEnabled()) {
-    ObjectPaintInvalidator(object).InvalidateDisplayItemClient(
-        object, PaintInvalidationReason::kHitTest);
+}
+
+void PrePaintTreeWalk::UpdateSoftNavigationContext(
+    const LayoutObject& object,
+    PrePaintTreeWalk::PrePaintTreeWalkContext& context) {
+  if (!context.soft_navigation_paint_attribution_tracker) {
+    return;
+  }
+
+  // This node is either a new "container root" (a node having a different
+  // `SoftNavigationContext` than its parent), or will inherit the context of
+  // the container root being propagated. This is determined by
+  // `SoftNavigationPaintAttributionTracker::UpdateOnPrePaint()`, the result of
+  // which is cached in the `LayoutObject`'s ShouldInheritSoftNavigationContext
+  // bit, so that subsequent tree walks can quickly determine which node should
+  // be propagated to children.
+  if (context.subtree_walk_reasons.Has(
+          PrePaintSubtreeWalkReason::kSoftNavigationContext)) {
+    using PrePaintUpdateResult =
+        SoftNavigationPaintAttributionTracker::PrePaintUpdateResult;
+    PrePaintUpdateResult result =
+        context.soft_navigation_paint_attribution_tracker->UpdateOnPrePaint(
+            object, context.soft_navigation_context_container_root,
+            context.paint_timing_text_aggregation_node);
+    switch (result) {
+      case PrePaintUpdateResult::kPropagateCurrentNode:
+        object.GetMutableForPainting().SetShouldInheritSoftNavigationContext(
+            false);
+        context.soft_navigation_context_container_root = object.GetNode();
+        break;
+      case PrePaintUpdateResult::kPropagateAncestorNode:
+        // No need to change the source node, just continue propagating it.
+        object.GetMutableForPainting().SetShouldInheritSoftNavigationContext(
+            true);
+        break;
+    }
+  } else if (!object.ShouldInheritSoftNavigationContext()) {
+    // Anonymous nodes should always inherit the parent context, so this should
+    // not be reached.
+    CHECK(object.GetNode());
+    context.soft_navigation_context_container_root = object.GetNode();
+  }
+}
+
+void PrePaintTreeWalk::UpdateContainerTimingContext(
+    const LayoutObject& object,
+    PrePaintTreeWalk::PrePaintTreeWalkContext& context) {
+  if (!context.container_timing_paint_attribution_tracker) {
+    return;
+  }
+
+  // This node is either a container timing root (has containertiming attr),
+  // a stop node (has containertimingignore), or inherits its ancestor root.
+  // The result is cached in ShouldInheritContainerTimingRoot so that
+  // subsequent pre-paint walks skip nodes that haven't changed.
+  if (context.subtree_walk_reasons.Has(
+          PrePaintSubtreeWalkReason::kContainerTimingContext)) {
+    using Result = ContainerTimingPaintAttributionTracker::PrePaintUpdateResult;
+    const Result result =
+        context.container_timing_paint_attribution_tracker->UpdateOnPrePaint(
+            object, context.container_timing_context_root,
+            context.paint_timing_text_aggregation_node);
+    switch (result) {
+      case Result::kPropagateCurrentRoot:
+        object.GetMutableForPainting().SetShouldInheritContainerTimingRoot(
+            false);
+        context.container_timing_context_root = To<Element>(object.GetNode());
+        break;
+      case Result::kStopPropagation:
+        object.GetMutableForPainting().SetShouldInheritContainerTimingRoot(
+            false);
+        context.container_timing_context_root = nullptr;
+        break;
+      case Result::kPropagateAncestorRoot:
+        object.GetMutableForPainting().SetShouldInheritContainerTimingRoot(
+            true);
+        break;
+    }
+  } else if (!object.ShouldInheritContainerTimingRoot()) {
+    // Cached result: this node is a container root or stop node.
+    // ShouldInheritContainerTimingRoot() can only be false when
+    // kPropagateCurrentRoot or kStopPropagation was returned by
+    // UpdateOnPrePaint(), which only happens for elements (not anonymous
+    // boxes, which always return kPropagateAncestorRoot). So GetNode() is
+    // guaranteed non-null here.
+    CHECK(object.GetNode());
+    auto* element = DynamicTo<Element>(object.GetNode());
+    if (element &&
+        element->FastHasAttribute(html_names::kContainertimingAttr)) {
+      context.container_timing_context_root = element;
+    } else {
+      // Stop node (containertimingignore without containertiming).
+      context.container_timing_context_root = nullptr;
+    }
   }
 }
 
@@ -294,17 +418,14 @@ bool PrePaintTreeWalk::NeedsTreeBuilderContextUpdate(
 
 bool PrePaintTreeWalk::ObjectRequiresPrePaint(const LayoutObject& object) {
   return object.ShouldCheckForPaintInvalidation() ||
-         object.EffectiveAllowedTouchActionChanged() ||
-         object.DescendantEffectiveAllowedTouchActionChanged() ||
-         object.BlockingWheelEventHandlerChanged() ||
-         object.DescendantBlockingWheelEventHandlerChanged();
+         !object.GetPrePaintSubtreeWalkReasons().empty() ||
+         !object.GetDescendantPrePaintSubtreeWalkReasons().empty();
 }
 
 bool PrePaintTreeWalk::ContextRequiresChildPrePaint(
     const PrePaintTreeWalkContext& context) {
   return context.paint_invalidator_context.NeedsSubtreeWalk() ||
-         context.effective_allowed_touch_action_changed ||
-         context.blocking_wheel_event_handler_changed;
+         !context.subtree_walk_reasons.empty();
 }
 
 bool PrePaintTreeWalk::ObjectRequiresTreeBuilderContext(
@@ -351,11 +472,11 @@ PrePaintInfo PrePaintTreeWalk::CreatePrePaintInfo(
     const PhysicalFragmentLink& child,
     const PrePaintTreeWalkContext& context) {
   const auto* fragment = To<PhysicalBoxFragment>(child.fragment.Get());
-  return PrePaintInfo(fragment, child.offset,
-                      context.current_container.fragmentainer_idx,
-                      fragment->IsFirstForNode(), !fragment->GetBreakToken(),
+  return PrePaintInfo(fragment, child.offset, fragment->IsFirstForNode(),
+                      !fragment->GetBreakToken(),
                       /* is_inside_fragment_child */ false,
-                      context.current_container.IsInFragmentationContext());
+                      !RuntimeEnabledFeatures::FragmentedOofInCbEnabled() &&
+                          IsInFragmentationContext(context.current_container));
 }
 
 FragmentData* PrePaintTreeWalk::GetOrCreateFragmentData(
@@ -481,11 +602,9 @@ FragmentData* PrePaintTreeWalk::GetOrCreateFragmentData(
   }
 
   if (allow_update) {
-    fragment_data->SetFragmentID(pre_paint_info.fragmentainer_idx);
     if (needs_paint_properties)
       fragment_data->EnsurePaintProperties();
   } else {
-    DCHECK_EQ(fragment_data->FragmentID(), pre_paint_info.fragmentainer_idx);
     DCHECK(!needs_paint_properties || fragment_data->PaintProperties());
   }
 
@@ -496,31 +615,34 @@ void PrePaintTreeWalk::UpdateContextForOOFContainer(
     const LayoutObject& object,
     PrePaintTreeWalkContext& context,
     const PhysicalBoxFragment* fragment) {
-  // Flow threads don't exist, as far as LayoutNG is concerned. Yet, we
-  // encounter them here when performing an NG fragment accompanied LayoutObject
-  // subtree walk. Just ignore.
-  if (object.IsLayoutFlowThread())
+  // Skip fragmentainers since the LayoutObject passed is for the fragmentation
+  // context root itself (e.g. the multicol container), and we've therefore
+  // already been here and done what needs to be done for that object, and set
+  // up any containing fragments. Doing it again for the fragmentainers now
+  // would be wrong, since it might make the fragmentainers containing fragments
+  // for OOF descendants when they shouldn't.
+  if (fragment && fragment->IsFragmentainerBox()) {
     return;
+  }
 
   // If we're in a fragmentation context, the parent fragment of OOFs is the
   // fragmentainer, unless the object is monolithic, in which case nothing
   // contained by the object participates in the current block fragmentation
   // context. If we're not participating in block fragmentation, the containing
   // fragment of an OOF fragment is always simply the parent.
-  if (!context.current_container.IsInFragmentationContext() ||
+  if (RuntimeEnabledFeatures::FragmentedOofInCbEnabled() ||
+      !IsInFragmentationContext(context.current_container) ||
       (fragment && fragment->IsMonolithic())) {
     // Anonymous blocks are not allowed to be containing blocks, so we should
     // skip over any such elements.
-    if (!fragment || !fragment->IsAnonymousBlock()) {
-      context.current_container.fragment = fragment;
+    if (!fragment || !fragment->IsAnonymousBlockFlow()) {
+      context.current_container = fragment;
     }
   }
 
   if (!object.CanContainAbsolutePositionObjects())
     return;
 
-  // The OOF containing block structure is special under block fragmentation: A
-  // fragmentable OOF is always a direct child of a fragmentainer.
   context.absolute_positioned_container = context.current_container;
   if (object.CanContainFixedPositionObjects())
     context.fixed_positioned_container = context.absolute_positioned_container;
@@ -547,6 +669,13 @@ void PrePaintTreeWalk::WalkInternal(const LayoutObject& object,
     if (!pre_paint_info->fragment_data)
       return;
   } else if (object.IsFragmentLessBox()) {
+    // CC Clip-path animations expect paint property updates to go through to
+    // update the composited paint status. However, because this box doesn't
+    // paint, we can safely mark the animation as non-composited. This is done
+    // for correctness and should have no material impact, at least until off-
+    // -screen / non-visible animations are handled more appropriately.
+    ClipPathClipper::FallbackClipPathAnimationIfNecessary(
+        object, /* should_force_fallback = */ true);
     return;
   }
 
@@ -555,13 +684,72 @@ void PrePaintTreeWalk::WalkInternal(const LayoutObject& object,
     property_tree_builder.emplace(object, pre_paint_info,
                                   *context.tree_builder_context);
     property_tree_builder->UpdateForSelf();
+    InheritedAnimationTracker::DowngradeForUnsupportedInheritance(object);
   }
+  if (object.Style().IsUnboundedElementActive()) {
+    DCHECK(RuntimeEnabledFeatures::UnboundedElementEnabled());
+    auto* html_element = DynamicTo<HTMLElement>(object.GetNode());
+    DCHECK(!html_element || object.Style().IsUnboundedElementActive() ==
+                                html_element->IsUnboundedElementActive());
+    context.inside_active_unbounded = true;
+    gfx::Rect current_bounds =
+        object.AbsoluteBoundingBoxRectForUnboundedElement();
+    auto* frame = object.GetFrame();
+    if (frame) {
+      if (auto* view = frame->View()) {
+        current_bounds = view->FrameToViewport(current_bounds);
+      }
+      if (auto* widget = frame->GetWidgetForLocalRoot()) {
+        current_bounds = gfx::ToRoundedRect(
+            widget->BlinkSpaceToDIPs(gfx::RectF(current_bounds)));
+      }
+    }
+    // Unbounded elements must have a minimum size of 1x1 to prevent
+    // empty-bounds compositor and platform window issues.
+    current_bounds.set_width(std::max(1, current_bounds.width()));
+    current_bounds.set_height(std::max(1, current_bounds.height()));
+    if (html_element &&
+        current_bounds != html_element->LastSentUnboundedBounds()) {
+      const_cast<HTMLElement*>(html_element)
+          ->SetLastSentUnboundedBounds(current_bounds);
+      if (frame) {
+        if (auto* widget = static_cast<WebFrameWidgetImpl*>(
+                frame->GetWidgetForLocalRoot())) {
+          widget->UpdateUnboundedElementBounds(current_bounds);
+        }
+      }
+    }
+  }
+  object.GetMutableForPainting().UpdateIsActiveUnboundedElementOrDescendant(
+      context.inside_active_unbounded);
+
+  context.subtree_walk_reasons.PutAll(object.GetPrePaintSubtreeWalkReasons());
 
   // This must happen before paint invalidation because background painting
   // depends on the effective allowed touch action and blocking wheel event
   // handlers.
   UpdateEffectiveAllowedTouchAction(object, context);
   UpdateBlockingWheelEventHandler(object, context);
+
+  // For text nodes, text paint timing is aggregated up to the element that
+  // determines the containing block of the node
+  // (https://www.w3.org/TR/paint-timing/#sec-modifications-dom). We push such
+  // candidates down while walking the tree so that the soft navigations and
+  // container timing layers can associate text nodes with the containing box
+  // without walking up.
+  //
+  // TODO(crbug.com/423670827): Consider moving this check to
+  // TextPaintTimingDetector.
+  if ((context.soft_navigation_paint_attribution_tracker ||
+       context.container_timing_paint_attribution_tracker) &&
+      object.IsBox()) {
+    if (auto* node = object.GetNode()) {
+      context.paint_timing_text_aggregation_node = node;
+    }
+  }
+
+  UpdateSoftNavigationContext(object, context);
+  UpdateContainerTimingContext(object, context);
 
   if (paint_invalidator_.InvalidatePaint(
           object, pre_paint_info,
@@ -589,7 +777,7 @@ bool PrePaintTreeWalk::CollectMissableChildren(
       continue;
     }
     if (child->IsOutOfFlowPositioned() &&
-        (context.current_container.fragment || child->IsFixedPositioned())) {
+        (context.current_container || child->IsFixedPositioned())) {
       // Add all out-of-flow positioned fragments inside a fragmentation
       // context. If a fragment is fixed-positioned, we even need to add those
       // that aren't inside a fragmentation context, because they may have an
@@ -619,16 +807,9 @@ const PhysicalBoxFragment* PrePaintTreeWalk::RebuildContextForMissedDescendant(
       RebuildContextForMissedDescendant(ancestor, *object.Parent(),
                                         update_tree_builder_context, context);
 
-  if (object.IsLayoutFlowThread()) {
-    // A flow threads doesn't create fragments. Just ignore it.
-    return search_fragment;
-  }
-
   const PhysicalBoxFragment* box_fragment = nullptr;
   if (context.tree_builder_context && update_tree_builder_context) {
     PhysicalOffset paint_offset;
-    wtf_size_t fragmentainer_idx = context.current_container.fragmentainer_idx;
-
     // TODO(mstensho): We're doing a simplified version of what
     // WalkLayoutObjectChildren() does. Consider refactoring so that we can
     // share.
@@ -638,11 +819,9 @@ const PhysicalBoxFragment* PrePaintTreeWalk::RebuildContextForMissedDescendant(
       // follows the structure of the flat DOM tree, more or less). This means
       // that for out-of-flow positioned objects, the fragment of the parent
       // LayoutObject might not be the right place to search.
-      const ContainingFragment& oof_containing_fragment_info =
-          object.IsFixedPositioned() ? context.fixed_positioned_container
-                                     : context.absolute_positioned_container;
-      search_fragment = oof_containing_fragment_info.fragment;
-      fragmentainer_idx = oof_containing_fragment_info.fragmentainer_idx;
+      search_fragment = object.IsFixedPositioned()
+                            ? context.fixed_positioned_container
+                            : context.absolute_positioned_container;
     }
     // If we have a parent fragment to search inside, do that. If we find it, we
     // can use its paint offset and size in the paint property builder. If we
@@ -667,10 +846,10 @@ const PhysicalBoxFragment* PrePaintTreeWalk::RebuildContextForMissedDescendant(
     // PrePaintInfo into one walker part and one builder part, so that we
     // don't have to specify them as false here.
     PrePaintInfo pre_paint_info(
-        box_fragment, paint_offset, fragmentainer_idx,
-        /* is_first_for_node */ false, /* is_last_for_node */ false,
-        /* is_inside_fragment_child */ false,
-        context.current_container.IsInFragmentationContext());
+        box_fragment, paint_offset, /*is_first_for_node=*/false,
+        /*is_last_for_node=*/false, /*is_inside_fragment_child=*/false,
+        !RuntimeEnabledFeatures::FragmentedOofInCbEnabled() &&
+            IsInFragmentationContext(context.current_container));
 
     // We're going to set up paint properties for the missing ancestors, and
     // update the context, but it should have no side-effects. That is, the
@@ -799,17 +978,13 @@ void PrePaintTreeWalk::WalkFragmentationContextRootChildren(
   DCHECK(fragment.IsFragmentationContextRoot());
 
   if (fragment.IsPaginatedRoot()) {
-    wtf_size_t fragmentainer_idx = 0;
     for (PhysicalFragmentLink child : fragment.Children()) {
       const auto* box_fragment = To<PhysicalBoxFragment>(child.fragment.Get());
       DCHECK_EQ(box_fragment->GetBoxType(), PhysicalFragment::kPageContainer);
-      WalkPageContainer(child, object, parent_context, fragmentainer_idx);
-      fragmentainer_idx++;
+      WalkPageContainer(child, object, parent_context);
     }
     return;
   }
-
-  std::optional<wtf_size_t> inner_fragmentainer_idx;
 
   for (PhysicalFragmentLink child : fragment.Children()) {
     const auto* box_fragment = To<PhysicalBoxFragment>(child.fragment.Get());
@@ -840,37 +1015,14 @@ void PrePaintTreeWalk::WalkFragmentationContextRootChildren(
     // |OwnerLayoutBox()| has a few DCHECKs for this purpose.
     DCHECK(box_fragment->OwnerLayoutBox());
 
-    // Set up |inner_fragmentainer_idx| lazily, as it's O(n) (n == number of
-    // multicol container fragments).
-    if (!inner_fragmentainer_idx)
-      inner_fragmentainer_idx = PreviousInnerFragmentainerIndex(fragment);
-
-    WalkFragmentainer(object, child, parent_context, *inner_fragmentainer_idx);
-
-    (*inner_fragmentainer_idx)++;
-  }
-
-  if (!To<LayoutBlockFlow>(&object)->MultiColumnFlowThread()) {
-    return;
-  }
-  // Multicol containers only contain special legacy children invisible to
-  // LayoutNG, so we need to clean them manually.
-  if (fragment.GetBreakToken()) {
-    return;  // Wait until we've reached the end.
-  }
-  for (const LayoutObject* child = object.SlowFirstChild(); child;
-       child = child->NextSibling()) {
-    DCHECK(child->IsLayoutFlowThread() || child->IsLayoutMultiColumnSet() ||
-           child->IsLayoutMultiColumnSpannerPlaceholder());
-    child->GetMutableForPainting().ClearPaintFlags();
+    WalkFragmentainer(object, child, parent_context);
   }
 }
 
 void PrePaintTreeWalk::WalkPageContainer(
     const PhysicalFragmentLink& page_container_link,
     const LayoutObject& parent_object,
-    const PrePaintTreeWalkContext& parent_context,
-    wtf_size_t fragmentainer_idx) {
+    const PrePaintTreeWalkContext& parent_context) {
   // In paginated layout, each fragmentainer (page area) is wrapped inside a
   // page box and a page border box.
   DCHECK_EQ(page_container_link->GetBoxType(),
@@ -923,7 +1075,8 @@ void PrePaintTreeWalk::WalkPageContainer(
     }
 
     // A page border box fragment should only have one child: the page area.
-    const PhysicalFragmentLink& page_area = grandchild->Children()[0];
+    const PhysicalFragmentLink& page_area =
+        To<PhysicalBoxFragment>(grandchild.get())->Children()[0];
     DCHECK_EQ(page_area->GetBoxType(), PhysicalFragment::kPageArea);
 
     PrePaintTreeWalkContext page_area_context(
@@ -952,8 +1105,7 @@ void PrePaintTreeWalk::WalkPageContainer(
           pagination_paint_properties.OverflowClip();
     }
 
-    WalkFragmentainer(parent_object, page_area, page_area_context,
-                      fragmentainer_idx);
+    WalkFragmentainer(parent_object, page_area, page_area_context);
 
     if (containing_block_context) {
       containing_block_context->paint_offset -= pagination_adjustment;
@@ -964,23 +1116,18 @@ void PrePaintTreeWalk::WalkPageContainer(
 void PrePaintTreeWalk::WalkFragmentainer(
     const LayoutObject& parent_object,
     const PhysicalFragmentLink& child_link,
-    const PrePaintTreeWalkContext& parent_context,
-    wtf_size_t fragmentainer_idx) {
+    const PrePaintTreeWalkContext& parent_context) {
   DCHECK(child_link->IsFragmentainerBox());
   const auto& fragmentainer = To<PhysicalBoxFragment>(*child_link.get());
 
   PrePaintTreeWalkContext fragmentainer_context(
       parent_context, parent_context.NeedsTreeBuilderContext());
 
-  fragmentainer_context.current_container.fragmentation_nesting_level++;
-  fragmentainer_context.is_parent_first_for_node =
-      fragmentainer.IsFirstForNode();
-
-  // Always keep track of the current innermost fragmentainer we're handling, as
-  // they may serve as containing blocks for OOF descendants.
-  fragmentainer_context.current_container.fragment = &fragmentainer;
-
-  fragmentainer_context.current_container.fragmentainer_idx = fragmentainer_idx;
+  if (!RuntimeEnabledFeatures::FragmentedOofInCbEnabled()) {
+    // Always keep track of the current innermost fragmentainer we're handling,
+    // as they may serve as containing blocks for OOF descendants.
+    fragmentainer_context.current_container = &fragmentainer;
+  }
 
   PaintPropertyTreeBuilderFragmentContext::ContainingBlockContext*
       containing_block_context = nullptr;
@@ -1005,12 +1152,7 @@ void PrePaintTreeWalk::WalkFragmentainer(
     }
   }
 
-  // If this is a multicol container, the actual children are inside the flow
-  // thread child of |parent_object|.
-  const auto* flow_thread =
-      To<LayoutBlockFlow>(&parent_object)->MultiColumnFlowThread();
-  const auto& actual_parent = flow_thread ? *flow_thread : parent_object;
-  WalkChildren(actual_parent, &fragmentainer, fragmentainer_context);
+  WalkChildren(parent_object, &fragmentainer, fragmentainer_context);
 
   if (containing_block_context) {
     containing_block_context->paint_offset -= child_link.offset;
@@ -1031,12 +1173,6 @@ void PrePaintTreeWalk::WalkLayoutObjectChildren(
       // fragmentation, and it also works fine if there's no block fragmentation
       // involved at all (in such cases we can either to do this, or perform the
       // PhysicalBoxFragment-accompanied walk that we do further down).
-
-      if (child->IsLayoutMultiColumnSpannerPlaceholder()) {
-        child->GetMutableForPainting().ClearPaintFlags();
-        continue;
-      }
-
       Walk(*child, context, /* pre_paint_info */ nullptr);
       continue;
     }
@@ -1059,8 +1195,6 @@ void PrePaintTreeWalk::WalkLayoutObjectChildren(
     // chain). Furthermore, culled inlines have no fragments, but they still
     // need to be visited, since the invalidation code marks them for pre-paint.
     const PhysicalBoxFragment* box_fragment = nullptr;
-    wtf_size_t fragmentainer_idx = context.current_container.fragmentainer_idx;
-    const ContainingFragment* oof_containing_fragment_info = nullptr;
     PhysicalOffset paint_offset;
     const auto* child_box = DynamicTo<LayoutBox>(child);
     bool is_first_for_node = true;
@@ -1133,46 +1267,26 @@ void PrePaintTreeWalk::WalkLayoutObjectChildren(
       const auto* layout_inline_child = DynamicTo<LayoutInline>(child);
 
       if (!layout_inline_child) {
-        // We end up here for collapsed text nodes. Just clear the paint flags.
+        // We end up here for collapsed text nodes, and also SVG subtrees that
+        // have forcefully been fragment-traversed due to repeated content. Just
+        // clear the paint flags.
         for (const LayoutObject* fragmentless = child; fragmentless;
              fragmentless = fragmentless->NextInPreOrder(child)) {
-          DCHECK(fragmentless->IsText());
           DCHECK(!fragmentless->HasInlineFragments());
           fragmentless->GetMutableForPainting().ClearPaintFlags();
         }
         continue;
       }
 
-      if (layout_inline_child->FirstChild()) {
-        // We have to enter culled inlines for every block fragment where any of
-        // their children has a representation.
-        if (!parent_fragment->HasItems())
-          continue;
+      // We have to enter culled inlines for every block fragment where any of
+      // their children has a representation.
+      if (!parent_fragment->HasItems()) {
+        continue;
+      }
 
-        bool child_has_any_items;
-        if (!parent_fragment->Items()->IsContainerForCulledInline(
-                *layout_inline_child, &is_first_for_node, &is_last_for_node,
-                &child_has_any_items)) {
-          if (child_has_any_items) {
-            continue;
-          }
-          // The inline has no fragment items inside, although it does have
-          // child objects. This may happen for an AREA elements with
-          // out-of-flow positioned children.
-          //
-          // Set the first/last flags, since they may have been messed up above.
-          // This means that we're going to visit the descendants for every
-          // container fragment that has items, but this harmless, and rare.
-          is_first_for_node = true;
-          is_last_for_node = true;
-        }
-      } else {
-        // Childless and culled. This can happen for AREA elements, if nothing
-        // else. Enter them when visiting the parent for the first time.
-        if (!context.is_parent_first_for_node)
-          continue;
-        is_first_for_node = true;
-        is_last_for_node = true;
+      if (!parent_fragment->Items()->IsContainerForCulledInline(
+              *layout_inline_child, &is_first_for_node, &is_last_for_node)) {
+        continue;
       }
 
       // Inlines will pass their containing block fragment (and its incoming
@@ -1188,20 +1302,9 @@ void PrePaintTreeWalk::WalkLayoutObjectChildren(
       // be the right place to search.
       const PhysicalBoxFragment* search_fragment = parent_fragment;
       if (child_box->IsOutOfFlowPositioned()) {
-        oof_containing_fragment_info =
-            child_box->IsFixedPositioned()
-                ? &context.fixed_positioned_container
-                : &context.absolute_positioned_container;
-        if (context.current_container.fragmentation_nesting_level !=
-            oof_containing_fragment_info->fragmentation_nesting_level) {
-          // Only walk OOFs once if they aren't contained within the current
-          // fragmentation context.
-          if (!context.is_parent_first_for_node)
-            continue;
-        }
-
-        search_fragment = oof_containing_fragment_info->fragment;
-        fragmentainer_idx = oof_containing_fragment_info->fragmentainer_idx;
+        search_fragment = child_box->IsFixedPositioned()
+                              ? context.fixed_positioned_container
+                              : context.absolute_positioned_container;
       }
 
       if (search_fragment) {
@@ -1224,31 +1327,14 @@ void PrePaintTreeWalk::WalkLayoutObjectChildren(
     }
 
     if (box_fragment) {
-      const ContainingFragment* container_for_child =
-          &context.current_container;
-      bool is_in_different_fragmentation_context = false;
-      if (oof_containing_fragment_info &&
-          context.current_container.fragmentation_nesting_level !=
-              oof_containing_fragment_info->fragmentation_nesting_level) {
-        // We're walking an out-of-flow positioned descendant that isn't in the
-        // same fragmentation context as parent_object. We need to update the
-        // context, so that we create FragmentData objects correctly both for
-        // the descendant and all its descendants.
-        container_for_child = oof_containing_fragment_info;
-        is_in_different_fragmentation_context = true;
-      }
+      const PhysicalBoxFragment* container_for_child =
+          context.current_container;
       PrePaintInfo pre_paint_info(
-          box_fragment, paint_offset, fragmentainer_idx, is_first_for_node,
-          is_last_for_node, is_inside_fragment_child,
-          container_for_child->IsInFragmentationContext());
-      if (is_in_different_fragmentation_context) {
-        PrePaintTreeWalkContext oof_context(
-            context, NeedsTreeBuilderContextUpdate(*child, context));
-        oof_context.current_container = *container_for_child;
-        Walk(*child, oof_context, &pre_paint_info);
-      } else {
-        Walk(*child, context, &pre_paint_info);
-      }
+          box_fragment, paint_offset, is_first_for_node, is_last_for_node,
+          is_inside_fragment_child,
+          !RuntimeEnabledFeatures::FragmentedOofInCbEnabled() &&
+              IsInFragmentationContext(container_for_child));
+      Walk(*child, context, &pre_paint_info);
     } else {
       Walk(*child, context, /* pre_paint_info */ nullptr);
     }
@@ -1263,23 +1349,30 @@ void PrePaintTreeWalk::WalkChildren(
   const LayoutBox* box = DynamicTo<LayoutBox>(&object);
   if (box) {
     if (traversable_fragment) {
-      if (!box->IsLayoutFlowThread() &&
-          (!box->IsLayoutNGObject() || !box->PhysicalFragmentCount())) {
-        // We can traverse PhysicalFragments in LayoutMedia though it's not
-        // a LayoutNGObject.
-        if (!box->IsMedia()) {
-          // Leave LayoutNGBoxFragment-accompanied child LayoutObject
-          // traversal, since this object doesn't support that (or has no
-          // fragments (happens for table columns)). We need to switch back to
-          // legacy LayoutObject traversal for its children. We're then also
-          // assuming that we're either not block-fragmenting, or that this is
-          // monolithic content. We may re-enter
-          // LayoutNGBoxFragment-accompanied traversal if we get to a
-          // descendant that supports that.
-          DCHECK(!box->FlowThreadContainingBlock() || box->IsMonolithic());
-
-          traversable_fragment = nullptr;
-        }
+      // Check if we are allowed to traverse child fragments.
+      // CanTraversePhysicalFragments() essentially has the answer, but make an
+      // exception if there are multiple fragments. This happens inside repeated
+      // content, such as repeated table headers and footers. Creating multiple
+      // fragments for something that isn't fragment-traversable isn't great.
+      //
+      // TODO(crbug.com/434108536): Ideally, we should make everything
+      // fragment-traversable, but we're still not ready for that.
+      //
+      // Note that when we forcefully fragment-traverse something that has
+      // custom stuff on the LayoutObject side of things, there may be
+      // correctness issues, such as e.g. event handling in repeated text input
+      // fields (but how's that supposed to work anyway...).
+      if (!box->CanTraversePhysicalFragments() &&
+          box->PhysicalFragmentCount() <= 1) {
+        // Leave PhysicalBoxFragment-accompanied child LayoutObject traversal,
+        // since this object doesn't support that. We need to switch back to
+        // plain LayoutObject traversal for its children. We're then also
+        // assuming that we're either not block-fragmenting, or that this is
+        // monolithic content. We may re-enter PhysicalBoxFragment-accompanied
+        // traversal if we get to a descendant that supports that.
+        DCHECK(!box->ContainingFragmentationContextRoot() ||
+               box->IsMonolithic());
+        traversable_fragment = nullptr;
       }
     } else if (box->PhysicalFragmentCount()) {
       // Enter LayoutNGBoxFragment-accompanied child LayoutObject traversal if
@@ -1297,9 +1390,10 @@ void PrePaintTreeWalk::WalkChildren(
       const auto* first_fragment =
           To<PhysicalBoxFragment>(box->GetPhysicalFragment(0));
       DCHECK(!first_fragment->GetBreakToken());
-      if (first_fragment->IsFragmentationContextRoot() &&
-          box->CanTraversePhysicalFragments())
+      if (first_fragment->IsFragmentationContextRoot()) {
+        DCHECK(box->CanTraversePhysicalFragments());
         traversable_fragment = first_fragment;
+      }
     }
   }
 
@@ -1317,10 +1411,19 @@ void PrePaintTreeWalk::WalkChildren(
     // box-tree-wise. This is only an issue for OOF descendants, though, so only
     // examine OOF containing blocks.
     if (box && box->CanContainAbsolutePositionObjects() &&
-        box->IsLayoutNGObject() && box->PhysicalFragmentCount()) {
+        box->CanTraversePhysicalFragments() && box->PhysicalFragmentCount()) {
       DCHECK_EQ(box->PhysicalFragmentCount(), 1u);
       fragment = box->GetPhysicalFragment(0);
     }
+
+    // Checking above if we have physical fragments even when the box is
+    // fragment-traversable seems nonsensical, but the web test runner always
+    // ends up with a document only containing a fragment-less LayoutView
+    // (before loading the actual test). No idea why, but let's assert that
+    // we're dealing with a LayoutView in such cases.
+    DCHECK(!box || !box->CanTraversePhysicalFragments() ||
+           box->PhysicalFragmentCount() ||
+           (box->IsLayoutView() && !box->SlowFirstChild()));
   }
   if (fragment) {
     // If we are at a block fragment, collect any missable children.
@@ -1379,10 +1482,8 @@ void PrePaintTreeWalk::Walk(const LayoutObject& object,
   // Early out from the tree walk if possible.
   if (!needs_tree_builder_context_update && !ObjectRequiresPrePaint(object) &&
       !ContextRequiresChildPrePaint(parent_context)) {
-    if (!ClipPathClipper::ClipPathStatusResolved(object)) {
-      // crbug.com/374656290: Convert to CHECK or DCHECK when fix is confirmed.
-      base::debug::DumpWithoutCrashing();
-    }
+    // The only time this should occur is if the object is a fragmentless box.
+    DCHECK(ClipPathClipper::ClipPathStatusResolved(object));
     return;
   }
 
@@ -1397,19 +1498,22 @@ void PrePaintTreeWalk::Walk(const LayoutObject& object,
   // same bits on the context.
   if (child_walk_blocked && (ContextRequiresChildTreeBuilderContext(context) ||
                              ContextRequiresChildPrePaint(context))) {
-    // Note that |effective_allowed_touch_action_changed| and
-    // |blocking_wheel_event_handler_changed| are special in that they requires
-    // us to specifically recalculate this value on each subtree element. Other
-    // flags simply need a subtree walk.
+    // Note that the reasons in `subtree_walk_reasons` are special in that they
+    // requires us to specifically recalculate the values on each subtree
+    // element. Other flags simply need a subtree walk, even if
+    // `subtree_walk_reasons` is empty.
     object.GetDisplayLockContext()->SetNeedsPrePaintSubtreeWalk(
-        context.effective_allowed_touch_action_changed,
-        context.blocking_wheel_event_handler_changed);
+        context.subtree_walk_reasons);
+    // Remember that we need to force subtree paint property update when we
+    // become un-display-locked.
+    if (context.tree_builder_context &&
+        context.tree_builder_context->force_subtree_update_reasons) {
+      object.GetMutableForPainting().AddSubtreePaintPropertyUpdateReason(
+          SubtreePaintPropertyUpdateReason::kPreviouslySkipped);
+    }
   }
 
   if (!child_walk_blocked) {
-    if (pre_paint_info)
-      context.is_parent_first_for_node = pre_paint_info->is_first_for_node;
-
     WalkChildren(object, physical_fragment, context, is_inside_fragment_child);
 
     if (const auto* layout_embedded_content =
@@ -1429,10 +1533,18 @@ void PrePaintTreeWalk::Walk(const LayoutObject& object,
           if (context.tree_builder_context) {
             auto& current =
                 context.tree_builder_context->fragment_context.current;
-            current.paint_offset = PhysicalOffset(ToRoundedPoint(
-                current.paint_offset +
-                layout_embedded_content->ReplacedContentRect().offset -
-                PhysicalOffset(embedded_view->FrameRect().origin())));
+            current.paint_offset +=
+                layout_embedded_content->ReplacedContentRect().offset;
+            if (!RuntimeEnabledFeatures::
+                    AvoidEmbeddedContentViewLocationEnabled()) {
+              current.paint_offset -=
+                  PhysicalOffset(embedded_view->DeprecatedLocation());
+            }
+            // LINT.IfChange(FramePixelSnapping)
+            current.paint_offset =
+                PhysicalOffset(ToRoundedPoint(current.paint_offset));
+            // LINT.ThenChange(embedded_content_painter.cc:FramePixelSnapping)
+
             // Subpixel accumulation doesn't propagate across embedded view.
             current.directly_composited_container_paint_offset_subpixel_delta =
                 PhysicalOffset();

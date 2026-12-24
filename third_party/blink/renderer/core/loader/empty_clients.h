@@ -31,12 +31,14 @@
 
 #include <memory>
 
+#include "base/memory/raw_ptr.h"
 #include "base/notreached.h"
+#include "base/time/time.h"
 #include "cc/paint/paint_canvas.h"
 #include "cc/trees/paint_holding_reason.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
-#include "mojo/public/cpp/bindings/remote.h"
-#include "third_party/blink/public/common/input/web_menu_source_type.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
+#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/blink/public/common/scheduler/task_attribution_id.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/mojom/blob/blob_url_store.mojom-forward.h"
@@ -98,36 +100,44 @@ class CORE_EXPORT EmptyChromeClient : public ChromeClient {
   WebViewImpl* GetWebView() const override { return nullptr; }
   void ChromeDestroyed() override {}
   void SetWindowRect(const gfx::Rect&, LocalFrame&) override {}
-  void Minimize(LocalFrame&) override {}
-  void Maximize(LocalFrame&) override {}
-  void Restore(LocalFrame&) override {}
-  void SetResizable(bool resizable, LocalFrame&) override {}
+  void MoveWindowTo(const gfx::Point&, LocalFrame&) override {}
+  void ResizeWindowTo(const gfx::Size&, LocalFrame&) override {}
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+  void Minimize(LocalFrame&, WindowingControlsChangeCallback) override {}
+  void Maximize(LocalFrame&, WindowingControlsChangeCallback) override {}
+  void Restore(LocalFrame&, WindowingControlsChangeCallback) override {}
+  void SetResizable(bool resizable,
+                    LocalFrame&,
+                    WindowingControlsChangeCallback) override {}
+#endif
   gfx::Rect RootWindowRect(LocalFrame&) override { return gfx::Rect(); }
   void DidAccessInitialMainDocument() override {}
+  void DidChangeThemeColor(std::optional<SkColor> theme_color) override {}
+  void DidChangeBackgroundColor(SkColor4f background_color,
+                                bool color_adjust) override {}
   void FocusPage() override {}
   void DidFocusPage() override {}
   bool CanTakeFocus(mojom::blink::FocusType) override { return false; }
   void TakeFocus(mojom::blink::FocusType) override {}
   bool SupportsDraggableRegions() override { return false; }
   void DraggableRegionsChanged() override {}
-  void Show(LocalFrame& frame,
-            LocalFrame& opener_frame,
-            NavigationPolicy navigation_policy,
-            bool consumed_user_gesture) override {}
   void SetOverscrollBehavior(LocalFrame& frame,
                              const cc::OverscrollBehavior&) override {}
   void BeginLifecycleUpdates(LocalFrame& main_frame) override {}
   void RegisterForCommitObservation(CommitObserver*) override {}
   void UnregisterFromCommitObservation(CommitObserver*) override {}
-  void WillCommitCompositorFrame() override {}
+  void WillSnapshotCommitState() override {}
   std::unique_ptr<cc::ScopedPauseRendering> PauseRendering(
       LocalFrame&) override;
   std::optional<int> GetMaxRenderBufferBounds(LocalFrame& frame) const override;
   bool StartDeferringCommits(LocalFrame& main_frame,
                              base::TimeDelta timeout,
                              cc::PaintHoldingReason reason) override;
-  void StopDeferringCommits(LocalFrame& main_frame,
-                            cc::PaintHoldingCommitTrigger) override {}
+  void StopDeferringCommits(LocalFrame& main_frame) override {}
+  void RequestMainFrameOnCompositorAnimation(
+      LocalFrame&,
+      cc::PropertyChangeForcesCommitCriteria criteria,
+      bool force_propagation) override {}
   void StartDragging(LocalFrame*,
                      const WebDragData&,
                      DragOperationsMask,
@@ -184,7 +194,9 @@ class CORE_EXPORT EmptyChromeClient : public ChromeClient {
 
   void InvalidateContainer() override {}
   void ScheduleAnimation(const LocalFrameView*,
-                         base::TimeDelta delay) override {}
+                         cc::BeginMainFrameReason reason,
+                         base::TimeDelta delay,
+                         bool urgent) override {}
   gfx::Rect LocalRootToScreenDIPs(const gfx::Rect& r,
                                   const LocalFrameView*) const override {
     return r;
@@ -197,6 +209,9 @@ class CORE_EXPORT EmptyChromeClient : public ChromeClient {
   }
   const display::ScreenInfos& GetScreenInfos(LocalFrame&) const override {
     return empty_screen_infos_;
+  }
+  float GetOriginalDeviceScaleFactor(LocalFrame&) const override {
+    return empty_screen_infos_.current().device_scale_factor;
   }
   void ContentsSizeChanged(LocalFrame*, const gfx::Size&) const override {}
   void ShowMouseOverURL(const HitTestResult&) override {}
@@ -245,13 +260,9 @@ class CORE_EXPORT EmptyChromeClient : public ChromeClient {
       LocalFrame*,
       HTMLElement*,
       WebFormRelatedChangeType) override {}
-  String AcceptLanguages() override;
   void RegisterPopupOpeningObserver(PopupOpeningObserver*) override {}
   void UnregisterPopupOpeningObserver(PopupOpeningObserver*) override {}
   void NotifyPopupOpeningObservers() const override {}
-
-  void RequestBeginMainFrameNotExpected(LocalFrame& frame,
-                                        bool request) override {}
   int GetLayerTreeId(LocalFrame& frame) override { return 0; }
   void SetCursorForPlugin(const ui::Cursor&, LocalFrame*) override {}
   void InstallSupplements(LocalFrame&) override {}
@@ -263,6 +274,9 @@ class CORE_EXPORT EmptyChromeClient : public ChromeClient {
 
 class EmptyWebWorkerFetchContext : public WebWorkerFetchContext {
  public:
+  explicit EmptyWebWorkerFetchContext()
+      : WebWorkerFetchContext(RendererPreferences()) {}
+
   void SetTerminateSyncLoadEvent(base::WaitableEvent*) override {}
   void InitializeOnWorkerThread(AcceptLanguagesWatcher*) override {}
   URLLoaderFactory* GetURLLoaderFactory() override { return nullptr; }
@@ -272,7 +286,7 @@ class EmptyWebWorkerFetchContext : public WebWorkerFetchContext {
     return nullptr;
   }
   void FinalizeRequest(WebURLRequest&) override {}
-  WebVector<std::unique_ptr<URLLoaderThrottle>> CreateThrottles(
+  std::vector<std::unique_ptr<URLLoaderThrottle>> CreateThrottles(
       const network::ResourceRequest&) override {
     return {};
   }
@@ -287,7 +301,6 @@ class EmptyWebWorkerFetchContext : public WebWorkerFetchContext {
     return std::nullopt;
   }
   blink::WebString GetAcceptLanguages() const override { return ""; }
-  void SetIsOfflineMode(bool is_offline_mode) override {}
   bool IsDedicatedWorkerOrSharedWorkerFetchContext() const override {
     return true;
   }
@@ -326,7 +339,7 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
       HistoryItem* item,
       WebHistoryCommitType commit_type,
       bool should_reset_browser_interface_broker,
-      const blink::ParsedPermissionsPolicy& permissions_policy_header,
+      const network::ParsedPermissionsPolicy& permissions_policy_header,
       const blink::DocumentPolicyFeatureState& document_policy_header)
       override {}
   void DispatchDidFailLoad(const ResourceError&,
@@ -352,13 +365,19 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
       network::mojom::CSPDisposition,
       mojo::PendingRemote<mojom::blink::BlobURLToken>,
       base::TimeTicks,
+      base::TimeTicks,
       const String&,
-      const std::optional<Impression>&,
       const LocalFrameToken* initiator_frame_token,
-      std::unique_ptr<SourceLocation>,
+      const InitiatorStateToken& initiator_state_token,
+      const DocumentToken& initiator_document_token,
+      SourceLocation*,
       mojo::PendingRemote<mojom::blink::NavigationStateKeepAliveHandle>,
       bool is_container_initiated,
-      bool has_rel_opener) override;
+      bool has_rel_opener,
+      mojo::PendingReceiver<
+          mojom::blink::NavigationResumeDeferredCommitListener>,
+      std::optional<ToolInvocationToken> script_tool_invocation_id,
+      const String& script_injector_host) override;
 
   void DispatchWillSendSubmitEvent(HTMLFormElement*) override;
 
@@ -379,6 +398,7 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
 
   bool NavigateBackForward(
       int offset,
+      base::TimeTicks,
       std::optional<scheduler::TaskAttributionId>) const override {
     return false;
   }
@@ -386,11 +406,6 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
   void SelectorMatchChanged(const Vector<String>&,
                             const Vector<String>&) override {}
   LocalFrame* CreateFrame(const AtomicString&, HTMLFrameOwnerElement*) override;
-
-  RemoteFrame* CreateFencedFrame(
-      HTMLFencedFrameElement*,
-      mojo::PendingAssociatedReceiver<mojom::blink::FencedFrameOwnerHost>)
-      override;
 
   WebPluginContainerImpl* CreatePlugin(HTMLPlugInElement&,
                                        const KURL&,
@@ -405,9 +420,7 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
   RemotePlaybackClient* CreateRemotePlaybackClient(HTMLMediaElement&) override;
 
   void DidCommitDocumentReplacementNavigation(DocumentLoader*) override {}
-  void DispatchDidClearWindowObjectInMainWorld(
-      v8::Isolate* isolate,
-      v8::MicrotaskQueue* microtask_queue) override {}
+  void DispatchDidClearWindowObjectInMainWorld(LocalDOMWindow*) override {}
   void DocumentElementAvailable() override {}
   void RunScriptsAtDocumentElementAvailable() override {}
   void RunScriptsAtDocumentReady(bool) override {}
@@ -417,7 +430,6 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
                               int32_t world_id) override {}
   void WillReleaseScriptContext(v8::Local<v8::Context>,
                                 int32_t world_id) override {}
-  bool AllowScriptExtensions() override { return false; }
 
   AssociatedInterfaceProvider* GetRemoteNavigationAssociatedInterfaces()
       override;
@@ -442,10 +454,7 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
     // should define their own subclass of LocalFrameClient or
     // EmptyLocalFrameClient and override the CreateURLLoaderForTesting method.
     // See also https://crbug.com/891872.
-    // We use CHECK(false) instead of NOTREACHED() here to catch errors on
-    // clusterfuzz and production.
-    CHECK(false);
-    return nullptr;
+    NOTREACHED();
   }
 
   std::unique_ptr<URLLoader> CreateURLLoaderForTesting() override {
@@ -466,12 +475,11 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
 
   Frame* FindFrame(const AtomicString& name) const override;
 
-  scoped_refptr<WebWorkerFetchContext> CreateWorkerFetchContext() override {
+  scoped_refptr<WebWorkerFetchContext> CreateWorkletFetchContext() override {
     return base::MakeRefCounted<EmptyWebWorkerFetchContext>();
   }
 
-  scoped_refptr<WebWorkerFetchContext>
-  CreateWorkerFetchContextForPlzDedicatedWorker(
+  scoped_refptr<WebWorkerFetchContext> CreateWorkerFetchContext(
       WebDedicatedWorkerHostFactoryClient*) override {
     return base::MakeRefCounted<EmptyWebWorkerFetchContext>();
   }
@@ -481,10 +489,12 @@ class CORE_EXPORT EmptyLocalFrameClient : public LocalFrameClient {
   }
 
   bool IsDomStorageDisabled() const override { return false; }
+  bool AreDedicatedWorkersDisabled() const override { return false; }
 
  protected:
   // Not owned
-  WebTextCheckClient* text_check_client_;
+  raw_ptr<WebTextCheckClient, UnprotectedInRelease | DanglingUntriaged>
+      text_check_client_;
 
   std::unique_ptr<AssociatedInterfaceProvider> associated_interface_provider_;
 };

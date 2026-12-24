@@ -8,9 +8,9 @@
 #include "third_party/blink/renderer/core/css/properties/longhands.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/dom_token_list.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/html/html_body_element.h"
+#include "third_party/blink/renderer/core/layout/layout_object_inlines.h"
 #include "third_party/blink/renderer/core/style/computed_style.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
 
@@ -28,7 +28,7 @@ TEST_F(StyleRecalcChangeTest, SuppressRecalc) {
     <div id=element></div>
   )HTML");
 
-  Element* element = GetDocument().getElementById(AtomicString("element"));
+  Element* element = GetElementById("element");
   ASSERT_TRUE(element);
   element->classList().Add(AtomicString("foo"));
 
@@ -47,7 +47,7 @@ TEST_F(StyleRecalcChangeTestCQ, SkipStyleRecalcForContainer) {
 
   ASSERT_TRUE(GetDocument().body());
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #outer { width: 300px; }
       #outer.narrow { width: 200px; }
@@ -68,12 +68,12 @@ TEST_F(StyleRecalcChangeTestCQ, SkipStyleRecalcForContainer) {
       </div>
     </div>
   )HTML",
-                                     ASSERT_NO_EXCEPTION);
+                                                        ASSERT_NO_EXCEPTION);
 
-  Element* outer = GetDocument().getElementById(AtomicString("outer"));
-  Element* container = GetDocument().getElementById(AtomicString("container"));
-  Element* affected = GetDocument().getElementById(AtomicString("affected"));
-  Element* flip = GetDocument().getElementById(AtomicString("flip"));
+  Element* outer = GetElementById("outer");
+  Element* container = GetElementById("container");
+  Element* affected = GetElementById("affected");
+  Element* flip = GetElementById("flip");
 
   ASSERT_TRUE(outer);
   ASSERT_TRUE(container);
@@ -179,7 +179,7 @@ TEST_F(StyleRecalcChangeTestCQ, SkipStyleRecalcForContainerCleanSubtree) {
 
   ASSERT_TRUE(GetDocument().body());
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #container { container-type: inline-size; }
       #container.narrow { width: 100px; }
@@ -191,11 +191,11 @@ TEST_F(StyleRecalcChangeTestCQ, SkipStyleRecalcForContainerCleanSubtree) {
       <span id="affected"></span>
     </div>
   )HTML",
-                                     ASSERT_NO_EXCEPTION);
+                                                        ASSERT_NO_EXCEPTION);
 
   UpdateAllLifecyclePhasesForTest();
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
+  Element* container = GetElementById("container");
   ASSERT_TRUE(container);
   container->classList().Add(AtomicString("narrow"));
   GetDocument().UpdateStyleAndLayoutTreeForThisDocument();
@@ -205,7 +205,7 @@ TEST_F(StyleRecalcChangeTestCQ, SkipStyleRecalcForContainerCleanSubtree) {
 }
 
 TEST_F(StyleRecalcChangeTestCQ, SkipAttachLayoutTreeForContainer) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #container { container-type: inline-size; }
       #container.narrow {
@@ -221,12 +221,12 @@ TEST_F(StyleRecalcChangeTestCQ, SkipAttachLayoutTreeForContainer) {
       <span id="affected"></span>
     </div>
   )HTML",
-                                     ASSERT_NO_EXCEPTION);
+                                                        ASSERT_NO_EXCEPTION);
 
   UpdateAllLifecyclePhasesForTest();
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
-  Element* affected = GetDocument().getElementById(AtomicString("affected"));
+  Element* container = GetElementById("container");
+  Element* affected = GetElementById("affected");
   ASSERT_TRUE(container);
   ASSERT_TRUE(affected);
   EXPECT_TRUE(container->GetLayoutObject());
@@ -243,7 +243,7 @@ TEST_F(StyleRecalcChangeTestCQ, SkipAttachLayoutTreeForContainer) {
 }
 
 TEST_F(StyleRecalcChangeTestCQ, DontSkipLayoutRoot) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #outer, #inner { container-type: size; contain: layout; }
     </style>
@@ -254,16 +254,14 @@ TEST_F(StyleRecalcChangeTestCQ, DontSkipLayoutRoot) {
       <span id="outer_child"></span>
     </div>
   )HTML",
-                                     ASSERT_NO_EXCEPTION);
+                                                        ASSERT_NO_EXCEPTION);
 
   UpdateAllLifecyclePhasesForTest();
 
-  Element* outer = GetDocument().getElementById(AtomicString("outer"));
-  Element* inner = GetDocument().getElementById(AtomicString("inner"));
-  Element* outer_child =
-      GetDocument().getElementById(AtomicString("outer_child"));
-  Element* inner_child =
-      GetDocument().getElementById(AtomicString("inner_child"));
+  Element* outer = GetElementById("outer");
+  Element* inner = GetElementById("inner");
+  Element* outer_child = GetElementById("outer_child");
+  Element* inner_child = GetElementById("inner_child");
 
   inner_child->GetLayoutObject()->SetNeedsLayout("test");
   outer_child->GetLayoutObject()->SetNeedsLayout("test");

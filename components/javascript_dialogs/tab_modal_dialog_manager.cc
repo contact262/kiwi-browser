@@ -10,7 +10,6 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/memory/ptr_util.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/strings/stringprintf.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/javascript_dialogs/tab_modal_dialog_view.h"
@@ -46,6 +45,10 @@ void TabModalDialogManager::BrowserActiveStateChanged() {
 
 void TabModalDialogManager::CloseDialogWithReason(DismissalCause reason) {
   CloseDialog(reason, false, std::u16string());
+}
+
+bool TabModalDialogManager::HasDialogOrPendingDialog() const {
+  return dialog_ || pending_dialog_;
 }
 
 void TabModalDialogManager::SetDialogShownCallbackForTesting(
@@ -171,6 +174,7 @@ void TabModalDialogManager::RunJavaScriptDialog(
 
   std::u16string title = GetAppModalDialogManager()->GetTitle(
       alerting_web_contents, render_frame_host->GetLastCommittedOrigin());
+  dialog_title_ = title;
   dialog_callback_ = std::move(callback);
   dialog_type_ = dialog_type;
   if (make_pending) {
@@ -362,6 +366,7 @@ void TabModalDialogManager::CloseDialog(DismissalCause cause,
   }
 
   dialog_.reset();
+  dialog_title_.clear();
   pending_dialog_.Reset();
   dialog_callback_.Reset();
 

@@ -12,6 +12,7 @@
 #include "third_party/blink/public/mojom/frame/viewport_intersection_state.mojom-blink-forward.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/frame/embedded_content_view.h"
+#include "third_party/blink/renderer/core/intersection_observer/intersection_observation.h"
 #include "third_party/blink/renderer/core/layout/geometry/physical_rect.h"
 #include "third_party/blink/renderer/platform/wtf/casting.h"
 
@@ -19,24 +20,26 @@ namespace blink {
 
 class Frame;
 class ComputeIntersectionsContext;
-struct IntrinsicSizingInfo;
+struct NaturalSizingInfo;
 
 class CORE_EXPORT FrameView : public EmbeddedContentView {
  public:
   explicit FrameView(const gfx::Rect& frame_rect);
   ~FrameView() override = default;
 
+  virtual void UpdateIntersectionObserverStatus() = 0;
+  virtual bool HasActiveIntersectionObservations() const = 0;
+  virtual bool NeedsOcclusionTracking() const = 0;
+
   // parent_flags is the result of calling GetIntersectionObservationFlags on
   // the LocalFrameView parent of this FrameView (if any). It contains dirty
   // bits based on whether geometry may have changed in the parent frame.
-  // Returns true if the frame needs occlusion tracking (i.e. trackVisibility()
-  // is true for any tracked observer in the frame subtree).
-  virtual bool UpdateViewportIntersectionsForSubtree(
-      unsigned parent_flags,
+  virtual void UpdateViewportIntersectionsForSubtree(
+      IntersectionObservation::ComputeFlags parent_flags,
       ComputeIntersectionsContext&) = 0;
 
-  virtual bool GetIntrinsicSizingInfo(IntrinsicSizingInfo&) const = 0;
-  virtual bool HasIntrinsicSizingInfo() const = 0;
+  virtual std::optional<NaturalSizingInfo> GetNaturalDimensions() const = 0;
+  virtual void ClearNaturalDimensions() = 0;
 
   // Returns true if this frame could potentially skip rendering and avoid
   // scheduling visual updates.
@@ -48,7 +51,6 @@ class CORE_EXPORT FrameView : public EmbeddedContentView {
   bool CanThrottleRenderingForPropagation() const;
 
   bool IsFrameView() const override { return true; }
-  virtual bool ShouldReportMainFrameIntersection() const { return false; }
 
   Frame& GetFrame() const;
   std::optional<mojom::blink::FrameVisibility> GetFrameVisibility() const {
@@ -76,12 +78,11 @@ class CORE_EXPORT FrameView : public EmbeddedContentView {
   bool RectInParentIsStableForIOv2(const base::TimeTicks& timestamp) const;
 
  protected:
-  virtual bool NeedsViewportOffset() const { return false; }
   virtual void SetViewportIntersection(
       const mojom::blink::ViewportIntersectionState& intersection_state) = 0;
   virtual void VisibilityForThrottlingChanged() = 0;
   virtual bool LifecycleUpdatesThrottled() const { return false; }
-  void UpdateViewportIntersection(unsigned flags,
+  void UpdateViewportIntersection(IntersectionObservation::ComputeFlags flags,
                                   bool needs_occlusion_tracking);
 
   // FrameVisibility is tracked by the browser process, which may suppress

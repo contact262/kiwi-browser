@@ -118,9 +118,9 @@ class TopSitesImplTest : public HistoryUnitTestBase {
     TopSitesImpl::RegisterPrefs(
         search_engines_test_environment_.pref_service().registry());
     history_service_ = std::make_unique<HistoryService>(
-        nullptr, std::unique_ptr<VisitDelegate>());
-    ASSERT_TRUE(history_service_->Init(
-        TestHistoryDatabaseParamsForPath(scoped_temp_dir_.GetPath())));
+        nullptr, std::unique_ptr<VisitDelegate>(), nullptr, nullptr);
+    history_service_->Init(
+        TestHistoryDatabaseParamsForPath(scoped_temp_dir_.GetPath()));
 
     // Add the fallback default search provider to the TemplateURLService as the
     // user selected default provider so that it gets a valid unique identifier.
@@ -189,9 +189,10 @@ class TopSitesImplTest : public HistoryUnitTestBase {
                         RedirectList redirects = RedirectList()) {
     if (redirects.empty())
       redirects.emplace_back(url);
-    history_service()->AddPage(url, time, 1, 0, GURL(), redirects,
-                               ui::PAGE_TRANSITION_TYPED,
-                               history::SOURCE_BROWSED, false);
+    history_service()->AddPage(
+        url, time, 1, 0, GURL(), redirects, ui::PAGE_TRANSITION_TYPED,
+        history::SOURCE_BROWSED, history::VisitResponseCodeCategory::kNot404,
+        false);
     if (!title.empty())
       history_service()->SetPageTitle(url, title);
   }
@@ -597,7 +598,6 @@ TEST_F(TopSitesImplTest, SaveToDB) {
   GURL google_url("http://google.com");
   std::u16string google_title(u"Google");
   GURL news_url("http://news.google.com");
-  std::u16string news_title(u"Google News");
 
   // Add asdf_url to history.
   AddPageToHistory(asdf_url, asdf_title);
@@ -645,7 +645,6 @@ TEST_F(TopSitesImplTest, RealDatabase) {
   GURL google3_url("http://www.google.com");
   std::u16string google_title(u"Google");
   GURL news_url("http://news.google.com");
-  std::u16string news_title(u"Google News");
 
   url.url = asdf_url;
   url.title = asdf_title;

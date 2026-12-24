@@ -9,49 +9,73 @@
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
+#include "base/synchronization/waitable_event.h"
 #include "base/test/bind.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/actor/actor_keyed_service.h"
+#include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/history/history_tab_helper.h"
 #include "chrome/browser/history/history_test_utils.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/renderer_host/chrome_navigation_ui_data.h"
 #include "chrome/browser/search_engines/template_url_service_factory.h"
-#include "chrome/browser/sync/test/integration/sync_test.h"
-#include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_commands.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
-#include "chrome/common/chrome_features.h"
-#include "chrome/common/url_constants.h"
+#include "chrome/common/webui_url_constants.h"
+#include "chrome/test/base/chrome_test_path_utils.h"
+#include "chrome/test/base/chrome_test_utils.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/search_test_utils.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/history/core/browser/history_backend.h"
+#include "components/history/core/browser/history_database.h"
+#include "components/history/core/browser/history_db_task.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/history/core/browser/history_service_observer.h"
+#include "components/history/core/browser/history_types.h"
 #include "components/history/core/common/pref_names.h"
 #include "components/history/core/test/history_service_test_util.h"
 #include "components/prefs/pref_service.h"
 #include "components/search_engines/template_url_service.h"
+#include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/webui_config_map.h"
+#include "content/public/common/referrer.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/prerender_test_util.h"
 #include "content/public/test/test_frame_navigation_observer.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "third_party/blink/public/common/features.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
+#include "ui/base/page_transition_types.h"
 #include "ui/webui/untrusted_web_ui_browsertest_util.h"
 #include "url/gurl.h"
+#include "url/origin.h"
+
+#if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/actor/ui/actor_task_unload_handler.h"
+#endif
 
 using content::BrowserThread;
 using ::testing::_;
 
 namespace {
+
+class MockOnUpdatedHistoryForNavigationObserver {
+ public:
+  MOCK_METHOD(void,
+              OnUpdatedHistoryForNavigation,
+              (int64_t, bool, base::Time, const GURL&));
+};
 
 // Used to test if the History Service Observer gets called for both
 // `OnURLVisited()` and `OnURLVisitedWithNavigationId()`.
@@ -62,17 +86,38 @@ class MockHistoryServiceObserver : public history::HistoryServiceObserver {
   MOCK_METHOD(void,
               OnURLVisited,
               (history::HistoryService*,
-               const history::URLRow&,
-               const history::VisitRow&),
+               const history::VisitedURLInfo& visited_url_info),
               (override));
 
   MOCK_METHOD(void,
               OnURLVisitedWithNavigationId,
               (history::HistoryService*,
-               const history::URLRow&,
-               const history::VisitRow&,
-               std::optional<int64_t>),
+               const history::VisitedURLInfo& visited_url_info),
               (override));
+};
+
+// Custom WebContentsObserver that saves ChromeNavigationUIData.
+class TestNavigationUIDataObserver : public content::WebContentsObserver {
+ public:
+  explicit TestNavigationUIDataObserver(content::WebContents* web_contents)
+      : WebContentsObserver(web_contents) {}
+  TestNavigationUIDataObserver(const TestNavigationUIDataObserver&) = delete;
+  TestNavigationUIDataObserver& operator=(const TestNavigationUIDataObserver&) =
+      delete;
+
+  content::NavigationUIData* last_navigation_ui_data() const {
+    return static_cast<content::NavigationUIData*>(
+        last_navigation_ui_data_.get());
+  }
+
+ private:
+  void DidFinishNavigation(
+      content::NavigationHandle* navigation_handle) override {
+    last_navigation_ui_data_ =
+        navigation_handle->GetNavigationUIData()->Clone();
+  }
+
+  std::unique_ptr<content::NavigationUIData> last_navigation_ui_data_;
 };
 
 // This helper class obtains, at ready-to-commit time,  the `visited_link_state`
@@ -123,6 +168,40 @@ void VisitedLinkNavigationThrottleObserver::ReadyToCommitNavigation(
       content::GetVisitedLinkSaltForNavigation(navigation_handle);
 }
 
+// Task to check for a row in the VisitedLink database.
+class GetVisitedLinkTask : public history::HistoryDBTask {
+ public:
+  GetVisitedLinkTask(history::URLID link_url_id,
+                     const GURL& top_level_url,
+                     const GURL& frame_url,
+                     history::VisitedLinkID* visited_link_id,
+                     base::WaitableEvent* event)
+      : link_url_id_(link_url_id),
+        top_level_url_(top_level_url),
+        frame_url_(frame_url),
+        visited_link_id_(visited_link_id),
+        wait_event_(event) {}
+  ~GetVisitedLinkTask() override = default;
+
+  bool RunOnDBThread(history::HistoryBackend* backend,
+                     history::HistoryDatabase* db) override {
+    history::VisitedLinkRow row;
+    *visited_link_id_ =
+        db->GetRowForVisitedLink(link_url_id_, top_level_url_, frame_url_, row);
+    wait_event_->Signal();
+    return true;
+  }
+
+  void DoneRunOnMainThread() override {}
+
+ private:
+  history::URLID link_url_id_;
+  GURL top_level_url_;
+  GURL frame_url_;
+  raw_ptr<history::VisitedLinkID> visited_link_id_;
+  raw_ptr<base::WaitableEvent> wait_event_;
+};
+
 }  // namespace
 
 class HistoryBrowserTest : public InProcessBrowserTest {
@@ -134,13 +213,9 @@ class HistoryBrowserTest : public InProcessBrowserTest {
     ASSERT_TRUE(embedded_https_test_server().Start());
   }
 
-  PrefService* GetPrefs() {
-    return GetProfile()->GetPrefs();
-  }
+  PrefService* GetPrefs() { return GetProfile()->GetPrefs(); }
 
-  Profile* GetProfile() {
-    return browser()->profile();
-  }
+  Profile* GetProfile() { return browser()->GetProfile(); }
 
   std::vector<GURL> GetHistoryContents() {
     ui_test_utils::HistoryEnumerator enumerator(GetProfile());
@@ -148,7 +223,7 @@ class HistoryBrowserTest : public InProcessBrowserTest {
   }
 
   GURL GetTestUrl() {
-    return ui_test_utils::GetTestUrl(
+    return chrome_test_utils::GetTestUrl(
         base::FilePath(base::FilePath::kCurrentDirectory),
         base::FilePath(FILE_PATH_LITERAL("title2.html")));
   }
@@ -176,29 +251,52 @@ class HistoryBrowserTest : public InProcessBrowserTest {
     LoadAndWaitForURL(GetTestFileURL(filename));
   }
 
-  bool HistoryContainsURL(const GURL& url) { return QueryURL(url).success; }
-
-  history::URLRow LookUpURLInHistory(const GURL& url) {
-    return QueryURL(url).row;
+  bool HistoryContainsURL(const GURL& url) {
+    return QueryURLAndVisits(url).success;
   }
 
-  history::QueryURLResult QueryURL(const GURL& url) {
-    history::QueryURLResult query_url_result;
+  history::URLRow LookUpURLInHistory(const GURL& url) {
+    return QueryURLAndVisits(url).row;
+  }
+
+  history::QueryURLAndVisitsResult QueryURLAndVisits(const GURL& url) {
+    history::QueryURLAndVisitsResult query_url_result;
 
     base::RunLoop run_loop;
     base::CancelableTaskTracker tracker;
-    HistoryServiceFactory::GetForProfile(browser()->profile(),
+    HistoryServiceFactory::GetForProfile(browser()->GetProfile(),
                                          ServiceAccessType::EXPLICIT_ACCESS)
-        ->QueryURL(
-            url, true,
-            base::BindLambdaForTesting([&](history::QueryURLResult result) {
-              query_url_result = std::move(result);
+        ->QueryURLAndVisits(url, history::VisitQuery404sPolicy::kInclude404s,
+                            base::BindLambdaForTesting(
+                                [&](history::QueryURLAndVisitsResult result) {
+                                  query_url_result = std::move(result);
+                                  run_loop.Quit();
+                                }),
+                            &tracker);
+    run_loop.Run();
+
+    return query_url_result;
+  }
+
+  history::QueryResults QueryHistory() {
+    history::QueryResults query_results;
+
+    base::RunLoop run_loop;
+    base::CancelableTaskTracker tracker;
+    history::QueryOptions options;
+    options.include_actor_visits = true;
+    HistoryServiceFactory::GetForProfile(browser()->GetProfile(),
+                                         ServiceAccessType::EXPLICIT_ACCESS)
+        ->QueryHistory(
+            std::u16string(), options,
+            base::BindLambdaForTesting([&](history::QueryResults results) {
+              query_results = std::move(results);
               run_loop.Quit();
             }),
             &tracker);
     run_loop.Run();
 
-    return query_url_result;
+    return query_results;
   }
 
   std::vector<history::AnnotatedVisit> GetAllAnnotatedVisits() {
@@ -206,7 +304,7 @@ class HistoryBrowserTest : public InProcessBrowserTest {
 
     history::HistoryService* history_service =
         HistoryServiceFactory::GetForProfile(
-            browser()->profile(), ServiceAccessType::EXPLICIT_ACCESS);
+            browser()->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS);
 
     base::CancelableTaskTracker tracker;
 
@@ -237,10 +335,12 @@ class HistoryBrowserTest : public InProcessBrowserTest {
                          bool success,
                          const history::URLRow& url_row,
                          const history::VisitVector& visit_vector) {
-    if (success_out)
+    if (success_out) {
       *success_out = success;
-    if (url_row_out)
+    }
+    if (url_row_out) {
       *url_row_out = url_row;
+    }
     std::move(closure).Run();
   }
 };
@@ -255,7 +355,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, SavingHistoryEnabled) {
       GetProfile(), ServiceAccessType::IMPLICIT_ACCESS));
 
   ui_test_utils::WaitForHistoryToLoad(HistoryServiceFactory::GetForProfile(
-      browser()->profile(), ServiceAccessType::EXPLICIT_ACCESS));
+      browser()->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS));
   ExpectEmptyHistory();
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetTestUrl()));
@@ -278,7 +378,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, SavingHistoryDisabled) {
       GetProfile(), ServiceAccessType::IMPLICIT_ACCESS));
 
   ui_test_utils::WaitForHistoryToLoad(HistoryServiceFactory::GetForProfile(
-      browser()->profile(), ServiceAccessType::EXPLICIT_ACCESS));
+      browser()->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS));
   ExpectEmptyHistory();
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetTestUrl()));
@@ -292,7 +392,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, SavingHistoryEnabledThenDisabled) {
   EXPECT_FALSE(GetPrefs()->GetBoolean(prefs::kSavingBrowserHistoryDisabled));
 
   ui_test_utils::WaitForHistoryToLoad(HistoryServiceFactory::GetForProfile(
-      browser()->profile(), ServiceAccessType::EXPLICIT_ACCESS));
+      browser()->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS));
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetTestUrl()));
   WaitForHistoryBackendToRun(GetProfile());
@@ -322,7 +422,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, SavingHistoryDisabledThenEnabled) {
   GetPrefs()->SetBoolean(prefs::kSavingBrowserHistoryDisabled, true);
 
   ui_test_utils::WaitForHistoryToLoad(HistoryServiceFactory::GetForProfile(
-      browser()->profile(), ServiceAccessType::EXPLICIT_ACCESS));
+      browser()->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS));
   ExpectEmptyHistory();
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetTestUrl()));
@@ -394,13 +494,14 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest,
 
 // TODO(crbug.com/41000594): Disabled because of flakiness and because for a
 // while history didn't support #q=searchTerm. Now that it does support these
-// type of URLs (crbug.com/619799), this test could be re-enabled if somebody
+// type of URLs (crbug.com/41258710), this test could be re-enabled if somebody
 // goes through the effort to wait for the various stages of the page loading.
 // The loading strategy of the new, Polymer version of chrome://history is
 // sophisticated and multi-part, so we'd need to wait on or ensure a few things
 // are happening before running the test.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, DISABLED_HistorySearchXSS) {
-  GURL url(std::string(chrome::kChromeUIHistoryURL) +
+  GURL url(
+      std::string(chrome::kChromeUIHistoryURL) +
       "#q=%3Cimg%20src%3Dx%3Ax%20onerror%3D%22document.title%3D'XSS'%22%3E");
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
   // Mainly, this is to ensure we send a synchronous message to the renderer
@@ -430,7 +531,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, HistoryPersists) {
 
 // Invalid URLs should not go in history.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, InvalidURLNoHistory) {
-  GURL non_existant = ui_test_utils::GetTestUrl(
+  GURL non_existant = chrome_test_utils::GetTestUrl(
       base::FilePath().AppendASCII("History"),
       base::FilePath().AppendASCII("non_existant_file.html"));
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), non_existant));
@@ -459,7 +560,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, InvalidSchemeNoHistory) {
 // New tab page should not show up in history.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, NewTabNoHistory) {
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(),
-                                           GURL(chrome::kChromeUINewTabURL)));
+                                           chrome::ChromeUINewTabURLAsGURL()));
   ExpectEmptyHistory();
 }
 
@@ -482,21 +583,21 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, NavigateMultiTimes) {
 // Verify history with multiple windows and tabs.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, MultiTabsWindowsHistory) {
   GURL url1 = GetTestUrl();
-  GURL url2  = ui_test_utils::GetTestUrl(
+  GURL url2 = chrome_test_utils::GetTestUrl(
       base::FilePath(), base::FilePath(FILE_PATH_LITERAL("title1.html")));
-  GURL url3  = ui_test_utils::GetTestUrl(
+  GURL url3 = chrome_test_utils::GetTestUrl(
       base::FilePath(), base::FilePath(FILE_PATH_LITERAL("title3.html")));
-  GURL url4  = ui_test_utils::GetTestUrl(
+  GURL url4 = chrome_test_utils::GetTestUrl(
       base::FilePath(), base::FilePath(FILE_PATH_LITERAL("simple.html")));
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url1));
-  Browser* browser2 = CreateBrowser(browser()->profile());
+  BrowserWindowInterface* browser2 = CreateBrowser(browser()->GetProfile());
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser2, url2));
   ui_test_utils::NavigateToURLWithDisposition(
-      browser2, url3, WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      browser2, url3, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
   ui_test_utils::NavigateToURLWithDisposition(
-      browser2, url4, WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      browser2, url4, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
 
   std::vector<GURL> urls(GetHistoryContents());
@@ -509,7 +610,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, MultiTabsWindowsHistory) {
 
 // Downloaded URLs should not show up in history.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, DownloadNoHistory) {
-  GURL download_url = ui_test_utils::GetTestUrl(
+  GURL download_url = chrome_test_utils::GetTestUrl(
       base::FilePath().AppendASCII("downloads"),
       base::FilePath().AppendASCII("a_zip_file.zip"));
   ui_test_utils::DownloadURL(browser(), download_url);
@@ -537,7 +638,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, HistoryRemovalRemovesTemplateURL) {
 
   // Adding the keyword in the template URL.
   TemplateURLService* model =
-      TemplateURLServiceFactory::GetForProfile(browser()->profile());
+      TemplateURLServiceFactory::GetForProfile(browser()->GetProfile());
 
   // Waiting for the model to load.
   search_test_utils::WaitForTemplateURLServiceToLoad(model);
@@ -547,7 +648,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, HistoryRemovalRemovesTemplateURL) {
   EXPECT_EQ(t_url, model->GetTemplateURLForHost(kOrigin));
 
   auto* history_service = HistoryServiceFactory::GetForProfile(
-      browser()->profile(), ServiceAccessType::EXPLICIT_ACCESS);
+      browser()->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS);
 
   history_service->DeleteURLs({url});
 
@@ -585,12 +686,12 @@ void NavigateFrameToURL(content::RenderFrameHost* rfh, const GURL& url) {
 
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, Subframe) {
   // Initial subframe requests should not show up in history.
-  GURL main_page = ui_test_utils::GetTestUrl(
+  GURL main_page = chrome_test_utils::GetTestUrl(
       base::FilePath().AppendASCII("History"),
       base::FilePath().AppendASCII("page_with_iframe.html"));
-  GURL initial_subframe =
-      ui_test_utils::GetTestUrl(base::FilePath().AppendASCII("History"),
-                                base::FilePath().AppendASCII("target.html"));
+  GURL initial_subframe = chrome_test_utils::GetTestUrl(
+      base::FilePath().AppendASCII("History"),
+      base::FilePath().AppendASCII("target.html"));
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), main_page));
   content::RenderFrameHost* frame = ChildFrameAt(browser()
@@ -603,9 +704,9 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, Subframe) {
   ASSERT_FALSE(HistoryContainsURL(initial_subframe));
 
   // User-initiated subframe navigations should show up in history.
-  GURL manual_subframe =
-      ui_test_utils::GetTestUrl(base::FilePath().AppendASCII("History"),
-                                base::FilePath().AppendASCII("landing.html"));
+  GURL manual_subframe = chrome_test_utils::GetTestUrl(
+      base::FilePath().AppendASCII("History"),
+      base::FilePath().AppendASCII("landing.html"));
   NavigateFrameToURL(frame, manual_subframe);
   ASSERT_TRUE(HistoryContainsURL(manual_subframe));
 
@@ -622,21 +723,21 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, Subframe) {
   EXPECT_TRUE(ExecJs(frame, script));
   observer.Wait();
   GURL auto_subframe =
-      ui_test_utils::GetTestUrl(base::FilePath().AppendASCII("History"),
-                                base::FilePath().AppendASCII("form.html"));
+      chrome_test_utils::GetTestUrl(base::FilePath().AppendASCII("History"),
+                                    base::FilePath().AppendASCII("form.html"));
   ASSERT_FALSE(HistoryContainsURL(auto_subframe));
 }
 
 // HTTP meta-refresh redirects should only have an entry for the landing page.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, RedirectHistory) {
-  GURL redirector = ui_test_utils::GetTestUrl(
+  GURL redirector = chrome_test_utils::GetTestUrl(
       base::FilePath().AppendASCII("History"),
       base::FilePath().AppendASCII("redirector.html"));
-  GURL landing_url = ui_test_utils::GetTestUrl(
+  GURL landing_url = chrome_test_utils::GetTestUrl(
       base::FilePath().AppendASCII("History"),
       base::FilePath().AppendASCII("landing.html"));
-  ui_test_utils::NavigateToURLBlockUntilNavigationsComplete(
-      browser(), redirector, 2);
+  ui_test_utils::NavigateToURLBlockUntilNavigationsComplete(browser(),
+                                                            redirector, 2);
   ASSERT_EQ(
       landing_url,
       browser()->tab_strip_model()->GetActiveWebContents()->GetVisibleURL());
@@ -667,7 +768,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, CrossSiteRedirectHistory) {
 // Verify that navigation brings current page to top of history list.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, NavigateBringPageToTop) {
   GURL url1 = GetTestUrl();
-  GURL url2  = ui_test_utils::GetTestUrl(
+  GURL url2 = chrome_test_utils::GetTestUrl(
       base::FilePath(), base::FilePath(FILE_PATH_LITERAL("title3.html")));
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url1));
@@ -682,12 +783,12 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, NavigateBringPageToTop) {
 // Verify that reloading a page brings it to top of history list.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, ReloadBringPageToTop) {
   GURL url1 = GetTestUrl();
-  GURL url2  = ui_test_utils::GetTestUrl(
+  GURL url2 = chrome_test_utils::GetTestUrl(
       base::FilePath(), base::FilePath(FILE_PATH_LITERAL("title3.html")));
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url1));
   ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, WindowOpenDisposition::NEW_BACKGROUND_TAB,
+      browser(), url2, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
 
   std::vector<GURL> urls(GetHistoryContents());
@@ -709,7 +810,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, ReloadBringPageToTop) {
 // Verify that back/forward brings current page to top of history list.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, BackForwardBringPageToTop) {
   GURL url1 = GetTestUrl();
-  GURL url2  = ui_test_utils::GetTestUrl(
+  GURL url2 = chrome_test_utils::GetTestUrl(
       base::FilePath(), base::FilePath(FILE_PATH_LITERAL("title3.html")));
 
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url1));
@@ -717,7 +818,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, BackForwardBringPageToTop) {
 
   content::WebContents* tab =
       browser()->tab_strip_model()->GetActiveWebContents();
-  chrome::GoBack(browser(), WindowOpenDisposition::CURRENT_TAB);
+  chrome::GoBack(browser(), ui::mojom::WindowOpenDisposition::kCurrentTab);
   EXPECT_TRUE(content::WaitForLoadStop(tab));
 
   std::vector<GURL> urls(GetHistoryContents());
@@ -725,7 +826,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, BackForwardBringPageToTop) {
   ASSERT_EQ(url1, urls[0]);
   ASSERT_EQ(url2, urls[1]);
 
-  chrome::GoForward(browser(), WindowOpenDisposition::CURRENT_TAB);
+  chrome::GoForward(browser(), ui::mojom::WindowOpenDisposition::kCurrentTab);
   EXPECT_TRUE(content::WaitForLoadStop(tab));
   urls = GetHistoryContents();
   ASSERT_EQ(2u, urls.size());
@@ -789,7 +890,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, BeforeUnloadCommitDuringPending) {
 
   // The beforeunload commit should happen before request start, which should
   // result in two history entries, with the newest in index 0. urls[0] was
-  // incorrectly url3 in https://crbug.com/956208.
+  // incorrectly url3 in https://crbug.com/41454894.
   {
     std::vector<GURL> urls(GetHistoryContents());
     ASSERT_EQ(2u, urls.size());
@@ -822,10 +923,10 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, BeforeUnloadCommitDuringPending) {
 
 // Verify that submitting form adds target page to history list.
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, SubmitFormAddsTargetPage) {
-  GURL form = ui_test_utils::GetTestUrl(
-      base::FilePath().AppendASCII("History"),
-      base::FilePath().AppendASCII("form.html"));
-  GURL target = ui_test_utils::GetTestUrl(
+  GURL form =
+      chrome_test_utils::GetTestUrl(base::FilePath().AppendASCII("History"),
+                                    base::FilePath().AppendASCII("form.html"));
+  GURL target = chrome_test_utils::GetTestUrl(
       base::FilePath().AppendASCII("History"),
       base::FilePath().AppendASCII("target.html"));
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), form));
@@ -861,7 +962,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, OneHistoryTabPerWindow) {
 
   ui_test_utils::NavigateToURLWithDisposition(
       browser(), GURL(url::kAboutBlankURL),
-      WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
   chrome::ExecuteCommand(browser(), IDC_SHOW_HISTORY);
 
@@ -889,7 +990,8 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, ReplaceStateSamePageIsNotRecorded) {
 
   // Do a replaceState() to create a new navigation entry.
   ASSERT_TRUE(
-      content::ExecJs(web_contents, "history.replaceState({foo: 'bar'},'')"));
+      content::ExecJs(web_contents, "history.replaceState({foo: 'bar'},'')",
+                      content::EvalJsOptions::EXECUTE_SCRIPT_NO_USER_GESTURE));
   content::WaitForLoadStop(web_contents);
 
   // Because there was no user gesture and the url did not change, there should
@@ -897,13 +999,38 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, ReplaceStateSamePageIsNotRecorded) {
   std::vector<GURL> urls(GetHistoryContents());
   ASSERT_EQ(1u, urls.size());
   EXPECT_EQ(url, urls[0]);
-  history::QueryURLResult url_result = QueryURL(url);
+  history::QueryURLAndVisitsResult url_result = QueryURLAndVisits(url);
   EXPECT_EQ(1u, url_result.visits.size());
+}
+
+// Verifies history.replaceState() to the same url with a user gesture logs
+// a visit.
+IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, ReplaceStateSamePageVisitsRecorded) {
+  // Use the default embedded_https_test_server() for this test because
+  // replaceState requires a real, non-file URL.
+  GURL url(embedded_https_test_server().GetURL("foo.com", "/title3.html"));
+  NavigateParams params(browser(), url, ui::PAGE_TRANSITION_TYPED);
+  params.user_gesture = false;
+  ui_test_utils::NavigateToURL(&params);
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+
+  // Do a replaceState() to create a new navigation entry.
+  ASSERT_TRUE(
+      content::ExecJs(web_contents, "history.replaceState({foo: 'bar'},'')"));
+  content::WaitForLoadStop(web_contents);
+
+  // The same url should have 2 visits given the user gesture.
+  std::vector<GURL> urls(GetHistoryContents());
+  ASSERT_EQ(1u, urls.size());
+  EXPECT_EQ(url, urls[0]);
+  history::QueryURLAndVisitsResult url_result = QueryURLAndVisits(url);
+  EXPECT_EQ(2u, url_result.visits.size());
 }
 
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, VisitAnnotations) {
   ui_test_utils::WaitForHistoryToLoad(HistoryServiceFactory::GetForProfile(
-      browser()->profile(), ServiceAccessType::EXPLICIT_ACCESS));
+      browser()->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS));
 
   // Navigate to some arbitrary page.
   GURL url = GetTestFileURL("landing.html");
@@ -953,7 +1080,7 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, VisitAnnotations) {
 IN_PROC_BROWSER_TEST_F(HistoryBrowserTest,
                        MAYBE_ObserversCallBothOnURLVisitedForLocalVisits) {
   history::HistoryService* history_service =
-      HistoryServiceFactory::GetForProfile(browser()->profile(),
+      HistoryServiceFactory::GetForProfile(browser()->GetProfile(),
                                            ServiceAccessType::EXPLICIT_ACCESS);
   ui_test_utils::WaitForHistoryToLoad(history_service);
 
@@ -970,12 +1097,16 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest,
   // visit.
   history::URLRow url_row;
   history::URLRow url_row2;
-  EXPECT_CALL(observer, OnURLVisited(history_service, _, _))
-      .WillOnce(testing::SaveArg<1>(&url_row));
-  EXPECT_CALL(observer, OnURLVisitedWithNavigationId(
-                            history_service, _, _,
-                            testing::Not(testing::Eq(std::nullopt))))
-      .WillOnce(testing::SaveArg<1>(&url_row2));
+  EXPECT_CALL(observer, OnURLVisited(history_service, _))
+      .WillOnce(
+          [&](history::HistoryService*, const history::VisitedURLInfo& info) {
+            url_row = info.url_row;
+          });
+  EXPECT_CALL(observer, OnURLVisitedWithNavigationId(history_service, _))
+      .WillOnce(
+          [&](history::HistoryService*, const history::VisitedURLInfo& info) {
+            url_row2 = info.url_row;
+          });
 
   GURL url = GetTestFileURL("landing.html");
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
@@ -984,12 +1115,16 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest,
   EXPECT_EQ(url_row.url(), url);
   EXPECT_EQ(url_row2.url(), url);
 
-  EXPECT_CALL(observer, OnURLVisited(history_service, _, _))
-      .WillOnce(testing::SaveArg<1>(&url_row));
-  EXPECT_CALL(observer, OnURLVisitedWithNavigationId(
-                            history_service, _, _,
-                            testing::Not(testing::Eq(std::nullopt))))
-      .WillOnce(testing::SaveArg<1>(&url_row2));
+  EXPECT_CALL(observer, OnURLVisited(history_service, _))
+      .WillOnce(
+          [&](history::HistoryService*, const history::VisitedURLInfo& info) {
+            url_row = info.url_row;
+          });
+  EXPECT_CALL(observer, OnURLVisitedWithNavigationId(history_service, _))
+      .WillOnce(
+          [&](history::HistoryService*, const history::VisitedURLInfo& info) {
+            url_row2 = info.url_row;
+          });
 
   GURL url2 = GetTestFileURL("target.html");
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url2));
@@ -998,6 +1133,304 @@ IN_PROC_BROWSER_TEST_F(HistoryBrowserTest,
   EXPECT_EQ(url_row2.url(), url2);
 
   history_service->RemoveObserver(&observer);
+}
+
+class HistoryTaskTagBrowserTest : public HistoryBrowserTest {
+ public:
+  HistoryTaskTagBrowserTest() = default;
+
+ protected:
+  actor::TaskId LatestTaskIdFromNavigationData(
+      const TestNavigationUIDataObserver& observer) {
+    return static_cast<ChromeNavigationUIData*>(
+               observer.last_navigation_ui_data())
+        ->actor_task_id();
+  }
+
+  bool IsHistoryEntryTaggedWithActorId() {
+    history::QueryResults results = QueryHistory();
+    return results.begin()->has_actor_source();
+  }
+
+  Profile* profile() { return browser()->GetProfile(); }
+
+  actor::TaskId CreateActingTask(content::WebContents* web_contents) {
+    auto* actor_service = actor::ActorKeyedService::Get(profile());
+    actor::TaskId id = actor_service->CreateTask(
+        actor::TestTaskSourceInfo(), actor::NoEnterprisePolicyChecker());
+    std::unique_ptr<actor::ToolRequest> action = actor::MakeClickRequest(
+        *tabs::TabInterface::GetFromContents(web_contents), gfx::Point(0, 0));
+
+    // Ensure the actor is in an acting state on the current tab.
+    actor::ActResultFuture result;
+    actor_service->GetTask(id)->Act(ToRequestList(action),
+                                    result.GetCallback());
+    actor::ExpectOkResult(result);
+
+    return id;
+  }
+
+  GURL GetActorInitialUrl() {
+    return embedded_https_test_server().GetURL("example.com", "/empty.html");
+  }
+
+  GURL GetActorUrl1() {
+    return embedded_https_test_server().GetURL("example.com", "/title1.html");
+  }
+
+  GURL GetActorUrl2() {
+    return embedded_https_test_server().GetURL("example.com", "/title2.html");
+  }
+
+  actor::ActorKeyedService* actor_service() {
+    return actor::ActorKeyedService::Get(profile());
+  }
+
+  void SetUpOnMainThread() override {
+    HistoryBrowserTest::SetUpOnMainThread();
+#if !BUILDFLAG(IS_ANDROID)
+    // These tests navigate via browser initiated navigations while an Actor
+    // task is active to verify history tagging. Suppress the leave site dialog
+    // so the test scaffolding is not intercepted, and restore at teardown.
+    previous_suppress_confirm_dialog_ =
+        actor::ActorTaskTabCloseConfirmDialog::ShouldSuppressForTesting();
+    actor::ActorTaskTabCloseConfirmDialog::SetSuppressForTesting(true);
+#endif
+  }
+
+  void TearDownOnMainThread() override {
+#if !BUILDFLAG(IS_ANDROID)
+    actor::ActorTaskTabCloseConfirmDialog::SetSuppressForTesting(
+        previous_suppress_confirm_dialog_);
+#endif
+    HistoryBrowserTest::TearDownOnMainThread();
+  }
+
+ private:
+#if !BUILDFLAG(IS_ANDROID)
+  bool previous_suppress_confirm_dialog_ = false;
+#endif
+};
+
+// Test that history entry is correctly tagged when actor is active.
+IN_PROC_BROWSER_TEST_F(HistoryTaskTagBrowserTest, ActingTask) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorInitialUrl()));
+
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  TestNavigationUIDataObserver observer(web_contents);
+  actor::TaskId test_actor_task_id = CreateActingTask(web_contents);
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorUrl1()));
+
+  ASSERT_TRUE(LatestTaskIdFromNavigationData(observer));
+  EXPECT_EQ(test_actor_task_id, LatestTaskIdFromNavigationData(observer));
+  EXPECT_TRUE(IsHistoryEntryTaggedWithActorId());
+}
+
+// Test that history entry is correctly tagged when actor is active, but not
+// acting/reflecting.
+IN_PROC_BROWSER_TEST_F(HistoryTaskTagBrowserTest, PauseTask) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorInitialUrl()));
+
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  TestNavigationUIDataObserver observer(web_contents);
+
+  actor::TaskId test_actor_task_id = CreateActingTask(web_contents);
+  actor_service()->GetTask(test_actor_task_id)->Pause(/*from_actor=*/true);
+
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorUrl1()));
+
+  // Since the actor was paused when the navigation happened, it should *not* be
+  // tagged with the task id.
+  EXPECT_FALSE(LatestTaskIdFromNavigationData(observer));
+  EXPECT_FALSE(IsHistoryEntryTaggedWithActorId());
+}
+
+// Test that history entry is correctly tagged when actor is inactive.
+IN_PROC_BROWSER_TEST_F(HistoryTaskTagBrowserTest, NoActiveTask) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorInitialUrl()));
+
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  TestNavigationUIDataObserver observer(web_contents);
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorUrl1()));
+
+  EXPECT_FALSE(LatestTaskIdFromNavigationData(observer));
+  EXPECT_FALSE(IsHistoryEntryTaggedWithActorId());
+}
+
+// Test that history entry is correctly tagged when actor goes through multiple
+// states.
+IN_PROC_BROWSER_TEST_F(HistoryTaskTagBrowserTest, PauseThenResumeTask) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorInitialUrl()));
+
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  TestNavigationUIDataObserver observer(web_contents);
+
+  actor::TaskId test_actor_task_id = CreateActingTask(web_contents);
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorUrl1()));
+  EXPECT_EQ(test_actor_task_id, LatestTaskIdFromNavigationData(observer));
+  EXPECT_TRUE(IsHistoryEntryTaggedWithActorId());
+
+  actor_service()->GetTask(test_actor_task_id)->Pause(/*from_actor=*/true);
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorUrl2()));
+  EXPECT_FALSE(LatestTaskIdFromNavigationData(observer));
+  EXPECT_FALSE(IsHistoryEntryTaggedWithActorId());
+
+  actor_service()->GetTask(test_actor_task_id)->Resume();
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorUrl1()));
+  EXPECT_EQ(test_actor_task_id, LatestTaskIdFromNavigationData(observer));
+  EXPECT_TRUE(IsHistoryEntryTaggedWithActorId());
+}
+
+// Test that history entry is correctly tagged only on active tab.
+IN_PROC_BROWSER_TEST_F(HistoryTaskTagBrowserTest, TwoTabs) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorInitialUrl()));
+
+  content::WebContents* web_contents_tab1 =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  TestNavigationUIDataObserver observer_tab1(web_contents_tab1);
+
+  // Navigate on first tab.
+  actor::TaskId test_actor_task_id = CreateActingTask(web_contents_tab1);
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorUrl1()));
+  EXPECT_EQ(test_actor_task_id, LatestTaskIdFromNavigationData(observer_tab1));
+  EXPECT_TRUE(IsHistoryEntryTaggedWithActorId());
+
+  // Open a new tab and navigate on it so it becomes active.
+  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
+      browser(), GetActorInitialUrl(),
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
+      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
+
+  // Set up the test observer for this new tab.
+  content::WebContents* web_contents_tab2 =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  TestNavigationUIDataObserver observer_tab2(web_contents_tab2);
+
+  // Navigate and check bit.
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorUrl2()));
+  EXPECT_FALSE(LatestTaskIdFromNavigationData(observer_tab2));
+  EXPECT_FALSE(IsHistoryEntryTaggedWithActorId());
+}
+
+// Test that history entry is correctly tagged on renderer-initiated
+// navigations.
+IN_PROC_BROWSER_TEST_F(HistoryTaskTagBrowserTest, RendererInitiated) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetActorInitialUrl()));
+
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  TestNavigationUIDataObserver data_observer(web_contents);
+  actor::TaskId test_actor_task_id = CreateActingTask(web_contents);
+
+  // Page-initiated navigation.
+  content::TestFrameNavigationObserver observer(web_contents);
+  EXPECT_TRUE(ExecJs(web_contents,
+                     content::JsReplace("location = $1;", GetActorUrl1())));
+  observer.Wait();
+
+  EXPECT_EQ(test_actor_task_id, LatestTaskIdFromNavigationData(data_observer));
+  EXPECT_TRUE(IsHistoryEntryTaggedWithActorId());
+}
+
+IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, NavigationTo404) {
+  history::HistoryService* history_service =
+      HistoryServiceFactory::GetForProfile(browser()->GetProfile(),
+                                           ServiceAccessType::EXPLICIT_ACCESS);
+  ui_test_utils::WaitForHistoryToLoad(history_service);
+
+  GURL initial_url = embedded_https_test_server().GetURL("/title1.html");
+  GURL url404 = embedded_https_test_server().GetURL("/page404.html");
+
+  // Initial navigation for top_level_url and frame_url usage
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), initial_url));
+
+  NavigateParams params(browser(), url404, ui::PAGE_TRANSITION_LINK);
+  // Specify a referrer so that it is used as the frame_url
+  params.referrer = content::Referrer(
+      initial_url,
+      network::mojom::ReferrerPolicy::kStrictOriginWhenCrossOrigin);
+  ui_test_utils::NavigateToURL(&params);
+  history::BlockUntilHistoryProcessesPendingRequests(history_service);
+
+  history::QueryURLAndVisitsResult result = QueryURLAndVisits(url404);
+  // 404 visits should be added to History DB.
+  EXPECT_TRUE(result.success);
+  EXPECT_EQ(1u, result.visits.size());
+
+  // 404 visits should be added to VisitedLink DB.
+  base::CancelableTaskTracker tracker;
+  history::VisitedLinkRow row;
+  history::VisitedLinkID visited_link_id = 0;
+  base::WaitableEvent wait_event(
+      base::WaitableEvent::ResetPolicy::MANUAL,
+      base::WaitableEvent::InitialState::NOT_SIGNALED);
+  auto task = std::make_unique<GetVisitedLinkTask>(
+      result.row.id(), initial_url, initial_url, &visited_link_id, &wait_event);
+  history_service->ScheduleDBTask(FROM_HERE, std::move(task), &tracker);
+  wait_event.Wait();
+
+  EXPECT_NE(history::VisitedLinkID(0), visited_link_id);
+}
+
+IN_PROC_BROWSER_TEST_F(HistoryBrowserTest, HistoryRemovalRemoves404Url) {
+  history::HistoryService* history_service =
+      HistoryServiceFactory::GetForProfile(browser()->GetProfile(),
+                                           ServiceAccessType::EXPLICIT_ACCESS);
+
+  GURL url(embedded_https_test_server().GetURL("/page404.html"));
+
+  // Add url to the history.
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
+  history::BlockUntilHistoryProcessesPendingRequests(history_service);
+
+  // 404 navigations should be in history.
+  EXPECT_TRUE(HistoryContainsURL(url));
+
+  // Delete url from history
+  history_service->DeleteURLs({url});
+
+  // Wait for the asynchronous delete to complete
+  base::RunLoop run_loop;
+  history_service->FlushForTest(run_loop.QuitClosure());
+  run_loop.Run();
+
+  // Expect url to successfully be deleted from history
+  EXPECT_FALSE(HistoryContainsURL(url));
+}
+
+IN_PROC_BROWSER_TEST_F(HistoryBrowserTest,
+                       NoOnUpdatedHistoryForNavigationOn404) {
+  history::HistoryService* history_service =
+      HistoryServiceFactory::GetForProfile(browser()->GetProfile(),
+                                           ServiceAccessType::EXPLICIT_ACCESS);
+  HistoryTabHelper* history_tab_helper = HistoryTabHelper::FromWebContents(
+      browser()->tab_strip_model()->GetActiveWebContents());
+
+  testing::NiceMock<MockOnUpdatedHistoryForNavigationObserver> mock_observer;
+  base::CallbackListSubscription subscription =
+      history_tab_helper->RegisterOnUpdatedHistoryForNavigationCallback(
+          base::BindRepeating(&MockOnUpdatedHistoryForNavigationObserver::
+                                  OnUpdatedHistoryForNavigation,
+                              base::Unretained(&mock_observer)));
+
+  ui_test_utils::WaitForHistoryToLoad(history_service);
+
+  // The callback shouldn't be invoked on a 404 visit...
+  GURL url404 = embedded_https_test_server().GetURL("/page404.html");
+  EXPECT_CALL(mock_observer, OnUpdatedHistoryForNavigation(_, _, _, url404))
+      .Times(0);
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url404));
+
+  // ... but a non-404 visit should invoke it.
+  GURL url_non_404 = embedded_https_test_server().GetURL("/title1.html");
+  EXPECT_CALL(mock_observer,
+              OnUpdatedHistoryForNavigation(_, _, _, url_non_404))
+      .Times(1);
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url_non_404));
 }
 
 // MPArch means Multiple Page Architecture, each WebContents may have additional
@@ -1052,7 +1485,7 @@ IN_PROC_BROWSER_TEST_F(HistoryPrerenderBrowserTest,
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kInitialUrl));
 
   // Start a prerender, but we don't activate it.
-  const content::FrameTreeNodeId kHostId =
+  const content::PrerenderHostId kHostId =
       prerender_helper().AddPrerender(kPrerenderingUrl);
   ASSERT_TRUE(kHostId);
 
@@ -1071,7 +1504,7 @@ IN_PROC_BROWSER_TEST_F(HistoryPrerenderBrowserTest,
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kInitialUrl));
 
   // Start a prerender.
-  const content::FrameTreeNodeId kHostId =
+  const content::PrerenderHostId kHostId =
       prerender_helper().AddPrerender(kPrerenderingUrl);
   ASSERT_TRUE(kHostId);
 
@@ -1097,7 +1530,7 @@ IN_PROC_BROWSER_TEST_F(HistoryPrerenderBrowserTest,
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kInitialUrl));
 
   // Start a prerender.
-  const content::FrameTreeNodeId kHostId =
+  const content::PrerenderHostId kHostId =
       prerender_helper().AddPrerender(kPrerenderingUrl);
   ASSERT_TRUE(kHostId);
 
@@ -1143,114 +1576,45 @@ IN_PROC_BROWSER_TEST_F(HistoryPrerenderBrowserTest,
               testing::ElementsAre(kRedirectedUrl, kInitialUrl));
 }
 
-// For tests which use fenced frame.
-class HistoryFencedFrameBrowserTest : public HistoryMPArchBrowserTest {
- public:
-  HistoryFencedFrameBrowserTest() = default;
-  ~HistoryFencedFrameBrowserTest() override = default;
-  HistoryFencedFrameBrowserTest(const HistoryFencedFrameBrowserTest&) = delete;
-
-  HistoryFencedFrameBrowserTest& operator=(
-      const HistoryFencedFrameBrowserTest&) = delete;
-
-  content::test::FencedFrameTestHelper& fenced_frame_test_helper() {
-    return fenced_frame_helper_;
-  }
-
-  content::WebContents* web_contents() {
-    return browser()->tab_strip_model()->GetActiveWebContents();
-  }
-
- private:
-  content::test::FencedFrameTestHelper fenced_frame_helper_;
-};
-
-IN_PROC_BROWSER_TEST_F(HistoryFencedFrameBrowserTest,
-                       FencedFrameDoesNotAffectLoadingState) {
-  HistoryTabHelper* history_tab_helper =
-      HistoryTabHelper::FromWebContents(web_contents());
-  ASSERT_TRUE(history_tab_helper);
-  base::TimeTicks last_load_completion_before_navigation =
-      history_tab_helper->last_load_completion_;
-
-  auto initial_url = embedded_https_test_server().GetURL("/empty.html");
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), initial_url));
-  // |last_load_completion_| should be updated after finishing the normal
-  // navigation.
-  EXPECT_NE(last_load_completion_before_navigation,
-            history_tab_helper->last_load_completion_);
-
-  // Create a fenced frame.
-  GURL fenced_frame_url =
-      embedded_https_test_server().GetURL("/fenced_frames/title1.html");
-  content::RenderFrameHost* fenced_frame_host =
-      fenced_frame_test_helper().CreateFencedFrame(
-          web_contents()->GetPrimaryMainFrame(), fenced_frame_url);
-
-  // Navigate the fenced frame.
-  last_load_completion_before_navigation =
-      history_tab_helper->last_load_completion_;
-  fenced_frame_test_helper().NavigateFrameInFencedFrameTree(fenced_frame_host,
-                                                            fenced_frame_url);
-  // |last_load_completion_| should not be updated after finishing the
-  // navigation of the fenced frame.
-  EXPECT_EQ(last_load_completion_before_navigation,
-            history_tab_helper->last_load_completion_);
-}
-
-enum TestMode {
-  kPartitionedNoSelfLinks,
-  kPartitionedWithSelfLinks,
-  kPartitionedBothEnabled
-};
-
 // For tests which enable :visited links partitioning.
-class HistoryVisitedLinksBrowserTest
-    : public HistoryBrowserTest,
-      public ::testing::WithParamInterface<TestMode> {
+class HistoryVisitedLinksBrowserTest : public HistoryBrowserTest {
  public:
   HistoryVisitedLinksBrowserTest() {
-    switch (GetParam()) {
-      case TestMode::kPartitionedNoSelfLinks:
-        scoped_feature_list_.InitWithFeatures(
-            {blink::features::kPartitionVisitedLinkDatabase},
-            {blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks});
-        break;
-      case TestMode::kPartitionedWithSelfLinks:
-        scoped_feature_list_.InitWithFeatures(
-            {blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks},
-            {blink::features::kPartitionVisitedLinkDatabase});
-        break;
-      case TestMode::kPartitionedBothEnabled:
-        scoped_feature_list_.InitWithFeatures(
-            {blink::features::kPartitionVisitedLinkDatabase,
-             blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks},
-            {});
-        break;
-    }
+    scoped_feature_list_.InitAndEnableFeature(
+        blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks);
   }
   content::WebContents* web_contents() {
     return browser()->tab_strip_model()->GetActiveWebContents();
   }
 
- private:
   base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-INSTANTIATE_TEST_SUITE_P(All,
-                         HistoryVisitedLinksBrowserTest,
-                         testing::Values(TestMode::kPartitionedNoSelfLinks,
-                                         TestMode::kPartitionedWithSelfLinks,
-                                         TestMode::kPartitionedBothEnabled));
-
-IN_PROC_BROWSER_TEST_P(HistoryVisitedLinksBrowserTest, GetSaltForSameOrigin) {
+IN_PROC_BROWSER_TEST_F(HistoryVisitedLinksBrowserTest,
+                       PartitionedGetSaltForSameOrigin) {
   constexpr char kOrigin[] = "foo.com";
   const GURL kUrl(embedded_https_test_server().GetURL(kOrigin, "/empty.html"));
+  int roundtrips = 5;
 
   // Obtain our expected salt value from the history service.
   history::HistoryService* history_service =
-      HistoryServiceFactory::GetForProfile(browser()->profile(),
+      HistoryServiceFactory::GetForProfile(browser()->GetProfile(),
                                            ServiceAccessType::EXPLICIT_ACCESS);
+
+  // crbug.com/391985597: To obtain a salt from the `HistoryService`, the
+  // :visited links hashtable must have completed loading in data from the
+  // `HistoryDatabase`. Even though the `HistoryDatabase` is empty, on Windows
+  // and MacOS trybots, this test was flaky due to delays in switching from
+  // the DB to UI thread. To ensure that we can obtain our expected salt, we
+  // will run a few navigations which the test must wait for their completion
+  // to buy these trybots some more time to finish loading the table. (NOTE:
+  // this would traditionally be done with a waiter, but due to layering
+  // constraints, we cannot directly access the `(Partitioned)VisitedLink::
+  // TableBuilder` to be signaled once loading is complete.)
+  for (int i = 0; i < roundtrips; i++) {
+    ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kUrl));
+  }
+
   std::optional<uint64_t> expected_salt =
       history_service->GetOrAddOriginSalt(url::Origin::Create(kUrl));
   ASSERT_TRUE(expected_salt.has_value());
@@ -1258,7 +1622,8 @@ IN_PROC_BROWSER_TEST_P(HistoryVisitedLinksBrowserTest, GetSaltForSameOrigin) {
   // Perform a navigation and assert that we obtain our expected salt value.
   VisitedLinkNavigationThrottleObserver observer(web_contents(), kUrl);
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kUrl));
-  EXPECT_EQ(observer.GetVisitedLinkSalt(), expected_salt.value());
+  ASSERT_TRUE(observer.GetVisitedLinkSalt().has_value());
+  EXPECT_EQ(observer.GetVisitedLinkSalt().value(), expected_salt.value());
 
   // Navigate to a same-origin URL. We should receive the same salt as our
   // previous navigation.
@@ -1266,17 +1631,36 @@ IN_PROC_BROWSER_TEST_P(HistoryVisitedLinksBrowserTest, GetSaltForSameOrigin) {
       embedded_https_test_server().GetURL(kOrigin, "/title1.html"));
   VisitedLinkNavigationThrottleObserver observer2(web_contents(), kUrl2);
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kUrl2));
-  EXPECT_EQ(observer.GetVisitedLinkSalt(), observer2.GetVisitedLinkSalt());
+  ASSERT_TRUE(observer2.GetVisitedLinkSalt().has_value());
+  EXPECT_EQ(observer.GetVisitedLinkSalt().value(),
+            observer2.GetVisitedLinkSalt().value());
 }
 
-IN_PROC_BROWSER_TEST_P(HistoryVisitedLinksBrowserTest, AddSaltForCrossOrigin) {
+IN_PROC_BROWSER_TEST_F(HistoryVisitedLinksBrowserTest,
+                       PartitionedAddSaltForCrossOrigin) {
   constexpr char kOrigin[] = "foo.com";
   const GURL kUrl(embedded_https_test_server().GetURL(kOrigin, "/empty.html"));
+  int roundtrips = 5;
 
   // Obtain our expected salt value for kOrigin from the history service.
   history::HistoryService* history_service =
-      HistoryServiceFactory::GetForProfile(browser()->profile(),
+      HistoryServiceFactory::GetForProfile(browser()->GetProfile(),
                                            ServiceAccessType::EXPLICIT_ACCESS);
+
+  // crbug.com/391985597: To obtain a salt from the `HistoryService`, the
+  // :visited links hashtable must have completed loading in data from the
+  // `HistoryDatabase`. Even though the `HistoryDatabase` is empty, on Windows
+  // and MacOS trybots, this test was flaky due to delays in switching from
+  // the DB to UI thread. To ensure that we can obtain our expected salt, we
+  // will run a few navigations which the test must wait for their completion
+  // to buy these trybots some more time to finish loading the table. (NOTE:
+  // this would traditionally be done with a waiter, but due to layering
+  // constraints, we cannot directly access the `(Partitioned)VisitedLink::
+  // TableBuilder` to be signaled once loading is complete.)
+  for (int i = 0; i < roundtrips; i++) {
+    ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kUrl));
+  }
+
   std::optional<uint64_t> expected_salt =
       history_service->GetOrAddOriginSalt(url::Origin::Create(kUrl));
   ASSERT_TRUE(expected_salt.has_value());
@@ -1285,7 +1669,8 @@ IN_PROC_BROWSER_TEST_P(HistoryVisitedLinksBrowserTest, AddSaltForCrossOrigin) {
   // kOrigin.
   VisitedLinkNavigationThrottleObserver observer(web_contents(), kUrl);
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kUrl));
-  EXPECT_EQ(observer.GetVisitedLinkSalt(), expected_salt.value());
+  ASSERT_TRUE(observer.GetVisitedLinkSalt().has_value());
+  EXPECT_EQ(observer.GetVisitedLinkSalt().value(), expected_salt.value());
 
   // Navigate to a cross-origin URL. We should receive a different salt from our
   // previous navigation.
@@ -1294,6 +1679,7 @@ IN_PROC_BROWSER_TEST_P(HistoryVisitedLinksBrowserTest, AddSaltForCrossOrigin) {
       embedded_https_test_server().GetURL(kOrigin2, "/title1.html"));
   VisitedLinkNavigationThrottleObserver observer2(web_contents(), kUrl2);
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), kUrl2));
-  EXPECT_NE(observer2.GetVisitedLinkSalt(), std::nullopt);
-  EXPECT_NE(observer.GetVisitedLinkSalt(), observer2.GetVisitedLinkSalt());
+  ASSERT_TRUE(observer2.GetVisitedLinkSalt().has_value());
+  EXPECT_NE(observer.GetVisitedLinkSalt().value(),
+            observer2.GetVisitedLinkSalt().value());
 }

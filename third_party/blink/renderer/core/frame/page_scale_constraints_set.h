@@ -62,8 +62,9 @@ class CORE_EXPORT PageScaleConstraintsSet
   const PageScaleConstraints& PageDefinedConstraints() const {
     return page_defined_constraints_;
   }
-  void UpdatePageDefinedConstraints(const ViewportDescription&,
-                                    const Length& legacy_fallback_width);
+  void UpdatePageDefinedConstraints(
+      const ViewportDescription&,
+      const ViewportLength& legacy_fallback_width);
   void AdjustForAndroidWebViewQuirks(const ViewportDescription&,
                                      int layout_fallback_width,
                                      bool support_target_density_dpi,
@@ -79,6 +80,11 @@ class CORE_EXPORT PageScaleConstraintsSet
     return user_agent_constraints_;
   }
   void SetUserAgentConstraints(const PageScaleConstraints&);
+
+  const PageScaleConstraints& AutoResizeConstraints() const {
+    return auto_resize_constraints_;
+  }
+  void SetAutoResizeConstraints(const PageScaleConstraints&);
 
   const PageScaleConstraints& FullscreenConstraints() const {
     return fullscreen_constraints_;
@@ -115,6 +121,7 @@ class CORE_EXPORT PageScaleConstraintsSet
   PageScaleConstraints default_constraints_;
   PageScaleConstraints page_defined_constraints_;
   PageScaleConstraints user_agent_constraints_;
+  PageScaleConstraints auto_resize_constraints_;
   PageScaleConstraints fullscreen_constraints_;
   PageScaleConstraints final_constraints_;
 

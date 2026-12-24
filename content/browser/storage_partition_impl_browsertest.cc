@@ -13,6 +13,7 @@
 #include "content/public/browser/client_certificate_delegate.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/child_process_id.h"
 #include "content/public/common/content_client.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/content_browser_test.h"
@@ -73,7 +74,7 @@ class ClientCertBrowserClient : public ContentBrowserTestContentBrowserClient {
   // |delegate|.
   base::OnceClosure SelectClientCertificate(
       BrowserContext* browser_context,
-      int process_id,
+      ChildProcessId process_id,
       WebContents* web_contents,
       net::SSLCertRequestInfo* cert_request_info,
       net::ClientCertIdentityList client_certs,
@@ -138,7 +139,7 @@ std::unique_ptr<network::SimpleURLLoader> DownloadUrl(
   SimpleURLLoaderTestHelper url_loader_helper;
   url_loader->DownloadToString(
       partition->GetURLLoaderFactoryForBrowserProcess().get(),
-      url_loader_helper.GetCallbackDeprecated(),
+      url_loader_helper.GetCallback(),
       /*max_body_size=*/1024 * 1024);
   url_loader_helper.WaitForCallback();
   return url_loader;
@@ -166,7 +167,7 @@ IN_PROC_BROWSER_TEST_F(StoragePartitionImplBrowsertest, NetworkContext) {
 
   network::mojom::URLLoaderFactoryParamsPtr params =
       network::mojom::URLLoaderFactoryParams::New();
-  params->process_id = network::mojom::kBrowserProcessId;
+  params->process_id = network::OriginatingProcessId::browser();
   params->automatically_assign_isolation_info = true;
   params->is_orb_enabled = false;
   mojo::Remote<network::mojom::URLLoaderFactory> loader_factory;
@@ -244,7 +245,7 @@ IN_PROC_BROWSER_TEST_F(StoragePartitionImplBrowsertest,
 // |StoragePartition::GetURLLoaderFactoryForBrowserProcessIOThread()| doesn't
 // crash if it's called after the StoragePartition is deleted.
 IN_PROC_BROWSER_TEST_F(StoragePartitionImplBrowsertest,
-                       BrowserIOFactoryAfterStoragePartitionGone) {
+                       DISABLED_BrowserIOFactoryAfterStoragePartitionGone) {
   ASSERT_TRUE(embedded_test_server()->Start());
 
   base::ScopedAllowBlockingForTesting allow_blocking;

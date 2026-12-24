@@ -8,12 +8,15 @@
 #include <jni.h>
 
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "base/android/scoped_java_ref.h"
 #include "base/base_export.h"
 #include "base/files/file.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_path.h"
+#include "base/types/expected.h"
 
 namespace base {
 namespace internal {
@@ -28,18 +31,40 @@ BASE_EXPORT bool ContentUriExists(const FilePath& content_uri);
 BASE_EXPORT std::optional<std::string> TranslateOpenFlagsToJavaMode(
     uint32_t open_flags);
 
-// Opens a content URI and returns the file descriptor to the caller.
+// Opens a content URI and returns the Java ParcelFileDescriptor to the caller
+// which will own the object.  Callers should call ContentUriGetFd() to get the
+// platform file descriptor, and call ContentUriClose() when the file is closed.
 // `open_flags` is a bitmap of File::FLAG_* values.
-// Returns -1 if the URI is invalid.
-int OpenContentUri(const FilePath& content_uri, uint32_t open_flags);
+// Returns null if the URI is invalid.
+base::android::ScopedJavaLocalRef<jobject> OpenContentUri(
+    const FilePath& content_uri,
+    uint32_t open_flags);
+
+// Opens `content_uri` with a ParcelFileDescriptor mode ("r", "rw", "wt", "rwt"
+// or "wa") and returns the Java ParcelFileDescriptor, which the caller owns.
+// Other modes, including "w", fail with FILE_ERROR_INVALID_OPERATION.
+base::expected<base::android::ScopedJavaLocalRef<jobject>, File::Error>
+OpenContentUriWithExplicitMode(const FilePath& content_uri,
+                               std::string_view mode);
+
+// Returns the platform FD or -1 if `java_parcel_file_descriptor` is invalid.
+int ContentUriGetFd(
+    const base::android::JavaRef<jobject>& java_parcel_file_descriptor);
+
+// Closes `java_parcel_file_descriptor`.
+void ContentUriClose(
+    const base::android::JavaRef<jobject>& java_parcel_file_descriptor);
 
 // Returns true if file exists and results are populated, else returns false.
 bool ContentUriGetFileInfo(const FilePath& content_uri,
                            FileEnumerator::FileInfo* results);
 
-// Returns list of files in `content_uri` directory.
+// Returns list of files in `content_uri` directory. `file_type` is the
+// FileEnumerator::FileType flag that specifies the type of files to be
+// enumerated.
 std::vector<FileEnumerator::FileInfo> ListContentUriDirectory(
-    const FilePath& content_uri);
+    const FilePath& content_uri,
+    int file_type);
 
 // Deletes a content URI.
 bool DeleteContentUri(const FilePath& content_uri);
@@ -48,6 +73,24 @@ bool DeleteContentUri(const FilePath& content_uri);
 bool IsDocumentUri(const FilePath& content_uri);
 
 }  // namespace internal
+
+// The owner of the ContentProvider that serves a content URI.
+// GENERATED_JAVA_ENUM_PACKAGE: org.chromium.base
+enum class ContentUriOwner {
+  // The URI does not resolve to any ContentProvider.
+  kUnresolved,
+  // The provider belongs to an app with a different Android UID.
+  kOtherApp,
+  // The provider has the same Android UID as the current process and is
+  // android:exported="true".
+  kExportedFromCurrentApp,
+  // The provider has the same Android UID as the current process and is
+  // android:exported="false". Only the current app can access it.
+  kNonExportedFromCurrentApp,
+};
+
+// Resolves the owner of the ContentProvider that serves `content_uri`.
+BASE_EXPORT ContentUriOwner ResolveContentUriOwner(const FilePath& content_uri);
 
 // Gets MIME type from a content URI. Returns an empty string if the URI is
 // invalid.

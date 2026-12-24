@@ -16,15 +16,25 @@
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_writer.h"
 #include "base/location.h"
+#include "base/metrics/statistics_recorder.h"
 #include "base/run_loop.h"
 #include "base/scoped_observation.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/task/bind_post_task.h"
+#include "base/task/current_thread.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
+#include "base/test/metrics/histogram_tester.h"
+#include "base/test/run_until.h"
+#include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/test/test_mock_time_task_runner.h"
 #include "base/time/time.h"
+#include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/apps/platform_apps/shortcut_manager.h"
 #include "chrome/browser/autofill/personal_data_manager_factory.h"
@@ -32,43 +42,56 @@
 #include "chrome/browser/content_settings/cookie_settings_factory.h"
 #include "chrome/browser/enterprise/util/managed_browser_utils.h"
 #include "chrome/browser/extensions/api/identity/web_auth_flow.h"
-#include "chrome/browser/policy/cloud/user_policy_signin_service_internal.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_attributes_init_params.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/signin/account_consistency_mode_manager.h"
+#include "chrome/browser/signin/account_preview_data_service_factory.h"
 #include "chrome/browser/signin/account_reconcilor_factory.h"
 #include "chrome/browser/signin/chrome_device_id_helper.h"
 #include "chrome/browser/signin/chrome_signin_client_test_util.h"
 #include "chrome/browser/signin/chrome_signin_helper.h"
 #include "chrome/browser/signin/dice_response_handler.h"
 #include "chrome/browser/signin/dice_response_handler_factory.h"
+#include "chrome/browser/signin/dice_tab_helper.h"
 #include "chrome/browser/signin/dice_web_signin_interceptor.h"
+#include "chrome/browser/signin/dice_web_signin_interceptor_factory.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
+#include "chrome/browser/signin/signin_ui_util.h"
 #include "chrome/browser/signin/signin_util.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/sync/user_event_service_factory.h"
-#include "chrome/browser/ui/browser.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+#include "chrome/browser/ui/signin/signin_view_controller.h"
 #include "chrome/browser/ui/simple_message_box_internal.h"
-#include "chrome/browser/ui/webui/signin/login_ui_service.h"
-#include "chrome/browser/ui/webui/signin/login_ui_service_factory.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/views/profiles/dice_web_signin_interception_bubble_view.h"
+#include "chrome/browser/ui/webui/signin/history_sync_optin_service.h"
+#include "chrome/browser/ui/webui/signin/history_sync_optin_service_factory.h"
 #include "chrome/browser/ui/webui/signin/login_ui_test_utils.h"
-#include "chrome/common/chrome_features.h"
+#include "chrome/browser/ui/webui/signin/signin_ui_error.h"
+#include "chrome/common/chrome_switches.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/common/url_constants.h"
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "chrome/test/user_education/interactive_feature_promo_test.h"
-#include "components/autofill/core/browser/personal_data_manager.h"
+#include "components/autofill/core/browser/data_manager/personal_data_manager.h"
 #include "components/content_settings/core/browser/cookie_settings.h"
 #include "components/content_settings/core/common/content_settings.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "components/feature_engagement/public/feature_list.h"
+#include "components/keyed_service/content/browser_context_dependency_manager.h"
 #include "components/prefs/pref_service.h"
 #include "components/search/ntp_features.h"
 #include "components/signin/core/browser/account_reconcilor.h"
 #include "components/signin/core/browser/dice_header_helper.h"
 #include "components/signin/core/browser/signin_header_helper.h"
+#include "components/signin/core/browser/test_account_preview_data_service.h"
 #include "components/signin/public/base/account_consistency_method.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/base/signin_buildflags.h"
@@ -82,7 +105,7 @@
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "components/signin/public/identity_manager/primary_account_mutator.h"
-#include "components/sync/base/features.h"
+#include "components/sync/base/pref_names.h"
 #include "components/sync/base/user_selectable_type.h"
 #include "components/sync/service/sync_prefs.h"
 #include "components/sync/service/sync_service.h"
@@ -97,6 +120,7 @@
 #include "content/public/test/test_launcher.h"
 #include "content/public/test/test_navigation_observer.h"
 #include "google_apis/gaia/gaia_constants.h"
+#include "google_apis/gaia/gaia_id.h"
 #include "google_apis/gaia/gaia_switches.h"
 #include "google_apis/gaia/gaia_urls.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
@@ -104,10 +128,15 @@
 #include "net/test/embedded_test_server/http_response.h"
 #include "net/test/embedded_test_server/request_handler_util.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/base/interaction/state_observer.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "url/gurl.h"
 
 #if BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
-#include "crypto/scoped_mock_unexportable_key_provider.h"
+#include "components/signin/public/identity_manager/access_token_fetcher.h"
+#include "components/signin/public/identity_manager/access_token_info.h"
+#include "crypto/scoped_fake_unexportable_key_provider.h"
+#include "crypto/sign.h"
 #endif  // BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
 
 using net::test_server::BasicHttpResponse;
@@ -142,8 +171,9 @@ const char kOAuth2TokenExchangeURL[] = "/oauth2/v4/token";
 const char kOAuth2TokenRevokeURL[] = "/o/oauth2/revoke";
 const char kSecondaryEmail[] = "secondary_email@example.com";
 const char kSigninURL[] = "/signin";
-const char kSigninWithOutageInDiceURL[] = "/signin/outage";
+const char kSyncDuringOAuthOutageURL[] = "/sync/outage";
 const char kSignoutURL[] = "/signout";
+const char kAddAccountURL[] = "/AddSession";
 
 // Test response that does not complete synchronously. It must be unblocked by
 // calling the completion closure.
@@ -193,7 +223,7 @@ void AddCanShowHistorySyncOptInsWithoutMinorModeCapability(
   // present minor-safe screen; but the sync button is present on the screen
   // for the duration of that load (just invisible and not clickable), which
   // is difficult to be expressed in those tests without examining CSS.
-  AccountCapabilitiesTestMutator mutator(&account_info.capabilities);
+  AccountCapabilitiesTestMutator mutator(&account_info);
   mutator.set_can_show_history_sync_opt_ins_without_minor_mode_restrictions(
       true);
   signin::UpdateAccountInfoForAccount(identity_manager, account_info);
@@ -213,7 +243,7 @@ std::unique_ptr<HttpResponse> HandleSigninURL(
     const HttpRequest& request) {
   if (!net::test_server::ShouldHandle(request, kSigninURL) &&
       !net::test_server::ShouldHandle(request, kChromeSyncEndpointURL) &&
-      !net::test_server::ShouldHandle(request, kSigninWithOutageInDiceURL)) {
+      !net::test_server::ShouldHandle(request, kAddAccountURL)) {
     return nullptr;
   }
 
@@ -230,22 +260,27 @@ std::unique_ptr<HttpResponse> HandleSigninURL(
   // Add the SIGNIN dice header.
   std::unique_ptr<BasicHttpResponse> http_response(new BasicHttpResponse);
   if (header_value != kNoDiceRequestHeader) {
-    if (net::test_server::ShouldHandle(request, kSigninWithOutageInDiceURL)) {
-      http_response->AddCustomHeader(
-          kDiceResponseHeader,
-          base::StringPrintf("action=SIGNIN,authuser=1,id=%s,email=%s,"
-                             "no_authorization_code=true",
-                             signin::GetTestGaiaIdForEmail(main_email).c_str(),
-                             main_email.c_str()));
+    GURL url = request.GetURL();
+    std::string_view query = url.query();
+    bool is_outage = (query.find("outage=true") != std::string::npos);
+
+    std::string header_value_to_add;
+    if (is_outage) {
+      header_value_to_add = base::StringPrintf(
+          "action=SIGNIN,authuser=1,id=%s,email=%s,no_authorization_code=true",
+          signin::GetTestGaiaIdForEmail(main_email).ToString().c_str(),
+          main_email.c_str());
     } else {
-      http_response->AddCustomHeader(
-          kDiceResponseHeader,
-          base::StringPrintf(
-              "action=SIGNIN,authuser=1,id=%s,email=%s,authorization_code=%s,"
-              "eligible_for_token_binding=ES256 RS256",
-              signin::GetTestGaiaIdForEmail(main_email).c_str(),
-              main_email.c_str(), kAuthorizationCode));
+      header_value_to_add = base::StringPrintf(
+          "action=SIGNIN,authuser=1,id=%s,email=%s,authorization_code=%s,"
+          "eligible_for_token_binding=ES256 RS256",
+          signin::GetTestGaiaIdForEmail(main_email).ToString().c_str(),
+          main_email.c_str(), kAuthorizationCode);
     }
+    http_response->AddCustomHeader(kDiceResponseHeader, header_value_to_add);
+    // Like Gaia, set the Gaia cookies on sign-in.
+    http_response->AddCustomHeader(
+        "Set-Cookie", "SAPISID=fake; Path=/; Secure; Max-Age=86400");
   }
 
   // When hitting the Chrome Sync endpoint, redirect to kEnableSyncURL, which
@@ -272,9 +307,28 @@ std::unique_ptr<HttpResponse> HandleEnableSyncURL(
       std::make_unique<BlockedHttpResponse>(callback);
   http_response->AddCustomHeader(
       kDiceResponseHeader,
-      base::StringPrintf("action=ENABLE_SYNC,authuser=1,id=%s,email=%s",
-                         signin::GetTestGaiaIdForEmail(main_email).c_str(),
-                         main_email.c_str()));
+      base::StringPrintf(
+          "action=ENABLE_SYNC,authuser=1,id=%s,email=%s",
+          signin::GetTestGaiaIdForEmail(main_email).ToString().c_str(),
+          main_email.c_str()));
+  http_response->AddCustomHeader("Cache-Control", "no-store");
+  return std::move(http_response);
+}
+
+std::unique_ptr<HttpResponse> HandleEnableSyncDuringOAuthOutage(
+    const std::string& main_email,
+    const HttpRequest& request) {
+  if (!net::test_server::ShouldHandle(request, kSyncDuringOAuthOutageURL)) {
+    return nullptr;
+  }
+
+  auto http_response = std::make_unique<BasicHttpResponse>();
+  http_response->AddCustomHeader(
+      kDiceResponseHeader,
+      base::StringPrintf(
+          "action=ENABLE_SYNC,authuser=1,id=%s,email=%s",
+          signin::GetTestGaiaIdForEmail(main_email).ToString().c_str(),
+          main_email.c_str()));
   http_response->AddCustomHeader("Cache-Control", "no-store");
   return std::move(http_response);
 }
@@ -291,26 +345,25 @@ std::unique_ptr<HttpResponse> HandleSignoutURL(const std::string& main_email,
 
   // Build signout header.
   int query_value;
-  EXPECT_TRUE(base::StringToInt(request.GetURL().query(), &query_value));
+  EXPECT_TRUE(base::StringToInt(request.GetURL().GetQuery(), &query_value));
   SignoutType signout_type = static_cast<SignoutType>(query_value);
   EXPECT_GE(signout_type, kSignoutTypeFirst);
   EXPECT_LT(signout_type, kSignoutTypeLast);
   std::string signout_header_value;
   if (signout_type == kAllAccounts || signout_type == kMainAccount) {
-    std::string main_gaia_id = signin::GetTestGaiaIdForEmail(main_email);
+    GaiaId main_gaia_id = signin::GetTestGaiaIdForEmail(main_email);
     signout_header_value =
         base::StringPrintf("email=\"%s\", obfuscatedid=\"%s\", sessionindex=1",
-                           main_email.c_str(), main_gaia_id.c_str());
+                           main_email.c_str(), main_gaia_id.ToString().c_str());
   }
   if (signout_type == kAllAccounts || signout_type == kSecondaryAccount) {
     if (!signout_header_value.empty()) {
       signout_header_value += ", ";
     }
-    std::string secondary_gaia_id =
-        signin::GetTestGaiaIdForEmail(kSecondaryEmail);
-    signout_header_value +=
-        base::StringPrintf("email=\"%s\", obfuscatedid=\"%s\", sessionindex=2",
-                           kSecondaryEmail, secondary_gaia_id.c_str());
+    GaiaId secondary_gaia_id = signin::GetTestGaiaIdForEmail(kSecondaryEmail);
+    signout_header_value += base::StringPrintf(
+        "email=\"%s\", obfuscatedid=\"%s\", sessionindex=2", kSecondaryEmail,
+        secondary_gaia_id.ToString().c_str());
   }
 
   std::unique_ptr<BasicHttpResponse> http_response(new BasicHttpResponse);
@@ -341,10 +394,10 @@ std::unique_ptr<HttpResponse> HandleOAuth2TokenExchangeURL(
   std::unique_ptr<BlockedHttpResponse> http_response =
       std::make_unique<BlockedHttpResponse>(callback);
 
-  base::Value::Dict response = base::Value::Dict()
-                                   .Set("access_token", "access_token")
-                                   .Set("refresh_token", "new_refresh_token")
-                                   .Set("expires_in", 9999);
+  base::DictValue response = base::DictValue()
+                                 .Set("access_token", "access_token")
+                                 .Set("refresh_token", "new_refresh_token")
+                                 .Set("expires_in", 9999);
 
   // If the request contains binding registration token, include successful
   // binding result in the response and verify that the client passed the
@@ -352,12 +405,19 @@ std::unique_ptr<HttpResponse> HandleOAuth2TokenExchangeURL(
   if (request.content.find(kBoundTokenRegistrationJwt) != std::string::npos) {
     response.Set("refresh_token_type", "bound_to_key");
     std::optional<std::string> version_header_value;
+    std::optional<std::string> platform_header_value;
     if (auto it = request.headers.find("Sec-CH-UA-Full-Version-List");
         it != request.headers.end()) {
       version_header_value = it->second;
     }
-    EXPECT_EQ(version_header_value, embedder_support::GetUserAgentMetadata()
-                                        .SerializeBrandFullVersionList());
+    if (auto it = request.headers.find("Sec-CH-UA-Platform");
+        it != request.headers.end()) {
+      platform_header_value = it->second;
+    }
+    auto ua_metadata = embedder_support::GetUserAgentMetadata();
+    EXPECT_EQ(version_header_value,
+              ua_metadata.SerializeBrandFullVersionList());
+    EXPECT_EQ(platform_header_value, "\"" + ua_metadata.platform + "\"");
   }
 
   http_response->set_content(*base::WriteJson(response));
@@ -387,8 +447,7 @@ std::unique_ptr<HttpResponse> HandleOAuth2TokenRevokeURL(
 std::unique_ptr<HttpResponse> HandleChromeSigninEmbeddedURL(
     const base::RepeatingCallback<void(const std::string&)>& callback,
     const HttpRequest& request) {
-  if (!net::test_server::ShouldHandle(request,
-                                      "/embedded/setup/chrome/usermenu")) {
+  if (!net::test_server::ShouldHandle(request, "/embedded/setup/windows")) {
     return nullptr;
   }
 
@@ -415,7 +474,7 @@ class DiceBrowserTest : public InProcessBrowserTest,
   DiceBrowserTest& operator=(const DiceBrowserTest&) = delete;
 
  protected:
-  ~DiceBrowserTest() override {}
+  ~DiceBrowserTest() override = default;
 
   explicit DiceBrowserTest(const std::string& main_email = kMainGmailEmail)
       : main_email_(main_email),
@@ -428,10 +487,6 @@ class DiceBrowserTest : public InProcessBrowserTest,
         reconcilor_blocked_count_(0),
         reconcilor_unblocked_count_(0),
         reconcilor_started_count_(0) {
-    // TODO(b/320650075): Adapt tests for
-    // `switches::kExplicitBrowserSigninUIOnDesktop` is enabled.
-    feature_list_.InitAndDisableFeature(
-        switches::kExplicitBrowserSigninUIOnDesktop);
     https_server_.RegisterDefaultHandler(base::BindRepeating(
         &FakeGaia::HandleSigninURL, main_email_,
         base::BindRepeating(&DiceBrowserTest::OnSigninRequest,
@@ -440,6 +495,8 @@ class DiceBrowserTest : public InProcessBrowserTest,
         &FakeGaia::HandleEnableSyncURL, main_email_,
         base::BindRepeating(&DiceBrowserTest::OnEnableSyncRequest,
                             base::Unretained(this))));
+    https_server_.RegisterDefaultHandler(base::BindRepeating(
+        &FakeGaia::HandleEnableSyncDuringOAuthOutage, main_email_));
     https_server_.RegisterDefaultHandler(
         base::BindRepeating(&FakeGaia::HandleSignoutURL, main_email_));
     https_server_.RegisterDefaultHandler(base::BindRepeating(
@@ -466,7 +523,7 @@ class DiceBrowserTest : public InProcessBrowserTest,
 
   // Returns the identity manager.
   signin::IdentityManager* GetIdentityManager() {
-    return IdentityManagerFactory::GetForProfile(browser()->profile());
+    return IdentityManagerFactory::GetForProfile(browser()->GetProfile());
   }
 
   // Returns the account ID associated with |main_email_| and its associated
@@ -484,31 +541,30 @@ class DiceBrowserTest : public InProcessBrowserTest,
   }
 
   std::string GetDeviceId() {
-    return GetSigninScopedDeviceIdForProfile(browser()->profile());
+    return GetSigninScopedDeviceIdForProfile(browser()->GetProfile());
   }
 
   // Signin with a main account and add token for a secondary account.
-  void SetupSignedInAccounts(
-      signin::ConsentLevel primary_account_consent_level) {
+  void SetupSignedInAccounts() {
     // Signin main account.
     AccountInfo primary_account_info = signin::MakePrimaryAccountAvailable(
-        GetIdentityManager(), main_email_, primary_account_consent_level);
+        GetIdentityManager(), main_email_, signin::ConsentLevel::kSignin);
     ASSERT_TRUE(
         GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
     ASSERT_FALSE(
         GetIdentityManager()->HasAccountWithRefreshTokenInPersistentErrorState(
             GetMainAccountID()));
     ASSERT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
-                                      primary_account_consent_level));
+                                      signin::ConsentLevel::kSignin));
 
     // Add a token for a secondary account.
     AccountInfo secondary_account_info =
         signin::MakeAccountAvailable(GetIdentityManager(), kSecondaryEmail);
     ASSERT_TRUE(GetIdentityManager()->HasAccountWithRefreshToken(
-        secondary_account_info.account_id));
+        secondary_account_info.GetAccountId()));
     ASSERT_FALSE(
         GetIdentityManager()->HasAccountWithRefreshTokenInPersistentErrorState(
-            secondary_account_info.account_id));
+            secondary_account_info.GetAccountId()));
   }
 
   // Navigate to a Gaia URL setting the Google-Accounts-SignOut header.
@@ -529,6 +585,9 @@ class DiceBrowserTest : public InProcessBrowserTest,
   void SetUpCommandLine(base::CommandLine* command_line) override {
     const GURL& base_url = https_server_.base_url();
     command_line->AppendSwitchASCII(switches::kGaiaUrl, base_url.spec());
+    // Make the test server the Google origin as well, so that the cookies it
+    // sets are Gaia cookies, as observed by the Gaia cookie listener.
+    command_line->AppendSwitchASCII(switches::kGoogleUrl, base_url.spec());
     command_line->AppendSwitchASCII(switches::kGoogleApisUrl, base_url.spec());
     command_line->AppendSwitchASCII(switches::kLsoUrl, base_url.spec());
   }
@@ -545,7 +604,7 @@ class DiceBrowserTest : public InProcessBrowserTest,
     ASSERT_TRUE(GetIdentityManager()->AreRefreshTokensLoaded());
 
     AccountReconcilor* reconcilor =
-        AccountReconcilorFactory::GetForProfile(browser()->profile());
+        AccountReconcilorFactory::GetForProfile(browser()->GetProfile());
 
     // Reconcilor starts as soon as the token service finishes loading its
     // credentials. Abort the reconcilor here to make sure tests start in a
@@ -721,6 +780,25 @@ class DiceBrowserTest : public InProcessBrowserTest,
     CloseBrowserSynchronously(browser());
   }
 
+  void UpdateAccountInfoForAccount(AccountInfo account_info) {
+    // Fill the account info.
+    account_info = AccountInfo::Builder(account_info)
+                       .SetFullName("fullname")
+                       .SetGivenName("givenname")
+                       .SetHostedDomain(std::string())
+                       .SetLocale("en")
+                       .SetAvatarUrl("https://example.com")
+                       .Build();
+    // Fill in the required account capabilities for the sign in intercept.
+    AccountCapabilitiesTestMutator mutator(&account_info);
+    mutator.set_is_subject_to_parental_controls(false);
+    mutator.set_is_subject_to_enterprise_features(false);
+    mutator.set_is_subject_to_account_level_enterprise_policies(false);
+
+    CHECK(account_info.IsValid());
+    signin::UpdateAccountInfoForAccount(GetIdentityManager(), account_info);
+  }
+
   const std::string main_email_;
   net::EmbeddedTestServer https_server_;
   bool enable_sync_requested_;
@@ -767,12 +845,14 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, Signin) {
 
   // Check that the Dice request header was sent.
   std::string client_id = GaiaUrls::GetInstance()->oauth2_chrome_client_id();
-  EXPECT_EQ(base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
-                               "signin_mode=all_accounts,"
-                               "signout_mode=show_confirmation",
-                               signin::kDiceProtocolVersion, client_id.c_str(),
-                               GetDeviceId().c_str()),
-            dice_request_header_);
+  EXPECT_EQ(
+      base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
+                         "linked_accounts=1,"
+                         "signin_mode=all_accounts,"
+                         "signout_mode=show_confirmation",
+                         signin::DiceHeaderHelper::GetDiceProtocolVersion(),
+                         client_id.c_str(), GetDeviceId().c_str()),
+      dice_request_header_);
 
   base::HistogramTester histogram_tester;
   // Check that the token was requested and added to the token service.
@@ -781,15 +861,8 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, Signin) {
       GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
   // Sync should not be enabled.
   EXPECT_TRUE(GetIdentityManager()
-                  ->GetPrimaryAccountId(signin::ConsentLevel::kSync)
+                  ->GetPrimaryAccountId(signin::ConsentLevel::kSignin)
                   .empty());
-
-  // Make sure we are recording this value for the Control group of the
-  // `switches::kExplicitBrowserSigninUIOnDesktop` experiment.
-  ASSERT_FALSE(switches::IsExplicitBrowserSigninUIOnDesktopEnabled());
-  histogram_tester.ExpectUniqueSample(
-      "Signin.Intercept.Heuristic.ShouldShowChromeSigninBubbleWithReason",
-      ShouldShowChromeSigninBubbleWithReason::kShouldShow, 1);
 
   EXPECT_EQ(1, reconcilor_blocked_count_);
   WaitForReconcilorUnblockedCount(1);
@@ -802,7 +875,7 @@ class DiceBrowserTestWithBoundSessionCredentialsEnabled
  private:
   base::test::ScopedFeatureList scoped_feature_list_{
       switches::kEnableChromeRefreshTokenBinding};
-  crypto::ScopedMockUnexportableKeyProvider mock_key_provider_;
+  crypto::ScopedFakeUnexportableKeyProvider scoped_key_provider_;
 };
 
 // Checks that signin on Gaia triggers the fetch for a refresh token.
@@ -813,12 +886,175 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithBoundSessionCredentialsEnabled,
 
   // Check that the bound token was requested and added to the token service.
   SendRefreshTokenResponse();
-  EXPECT_TRUE(
+  EXPECT_TRUE(GetIdentityManager()->HasAccountWithBoundRefreshToken(
+      GetMainAccountID()));
+}
+
+class DiceBrowserTestWithTokenBindingUpgrade : public DiceBrowserTest {
+ public:
+  DiceBrowserTestWithTokenBindingUpgrade() {
+    const std::string test_name =
+        testing::UnitTest::GetInstance()->current_test_info()->name();
+    if (base::StartsWith(test_name, "PRE_PRE_")) {
+      // We need to run the first step of the test with disabled token binding.
+      feature_list_.InitWithFeatures(
+          {}, {switches::kEnableChromeRefreshTokenBindingUpgrade,
+               switches::kEnableChromeRefreshTokenBinding});
+    } else {
+      feature_list_.InitWithFeatures(
+          {switches::kEnableChromeRefreshTokenBindingUpgrade,
+           switches::kEnableChromeRefreshTokenBinding},
+          {});
+    }
+
+    https_server_.RegisterDefaultHandler(base::BindRepeating(
+        &DiceBrowserTestWithTokenBindingUpgrade::HandleIssueToken,
+        base::Unretained(this)));
+    https_server_.RegisterDefaultHandler(base::BindRepeating(
+        &DiceBrowserTestWithTokenBindingUpgrade::HandleUpgradeToken,
+        base::Unretained(this)));
+  }
+
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    DiceBrowserTest::SetUpCommandLine(command_line);
+    // TODO(crbug.com/525502425): Revisit this. The base class `DiceBrowserTest`
+    // should ideally have a default handler for issuetoken requests so that
+    // setting this switch globally in the base class doesn't break other tests
+    // that trigger background token fetches.
+    command_line->AppendSwitchASCII(switches::kOAuthAccountManagerUrl,
+                                    https_server_.base_url().spec());
+  }
+
+  std::unique_ptr<HttpResponse> HandleIssueToken(const HttpRequest& request) {
+    if (request.relative_url != "/v1/issuetoken") {
+      return nullptr;
+    }
+
+    auto response = std::make_unique<BasicHttpResponse>();
+    response->set_code(net::HTTP_OK);
+    response->set_content_type("application/json");
+
+    auto response_dict = base::DictValue()
+                             .Set("issueAdvice", "auto")
+                             .Set("token", "test_access_token")
+                             .Set("expiresIn", "3600")
+                             .Set("grantedScopes", "email");
+
+    if (request.content.find("check_bound_token_upgrade_eligibility=true") !=
+        std::string::npos) {
+      response_dict.Set(
+          "boundTokenUpgradeInfo",
+          base::DictValue()
+              .Set("challenge", "test_upgrade_challenge")
+              .Set("supportedAlgorithms",
+                   base::ListValue().Append("ES256").Append("RS256")));
+    }
+
+    response->set_content(*base::WriteJson(response_dict));
+    return response;
+  }
+
+  std::unique_ptr<HttpResponse> HandleUpgradeToken(const HttpRequest& request) {
+    if (request.relative_url != "/v1/upgradetoken") {
+      return nullptr;
+    }
+
+    auto response = std::make_unique<BasicHttpResponse>();
+    response->set_code(net::HTTP_OK);
+
+    if (upgrade_token_loop_closure_) {
+      std::move(upgrade_token_loop_closure_).Run();
+    }
+    return response;
+  }
+
+  void WaitForTokenBindingKeyReady() {
+    base::RunLoop run_loop;
+    // `GenerateBindingKeyRegistrationToken()` triggers generation of a binding
+    // key which is going to be reused for the upgrade flow. Completion of this
+    // callback ensures that we're ready for the upgrade flow.
+    bool success = GetIdentityManager()->GenerateBindingKeyRegistrationToken(
+        {crypto::sign::ECDSA_SHA256}, "dummy_auth_code",
+        base::IgnoreArgs<
+            std::optional<signin::BindingKeyRegistrationTokenResult>>(
+            run_loop.QuitClosure()));
+    ASSERT_TRUE(success);
+    run_loop.Run();
+  }
+
+ protected:
+  // This needs to be a consumer with a scope that is not requested
+  // automatically after sign-in.
+  static constexpr signin::OAuthConsumerId kTestConsumerId =
+      signin::OAuthConsumerId::kExtensionsIdentityAPI;
+
+  base::test::ScopedFeatureList feature_list_;
+  crypto::ScopedFakeUnexportableKeyProvider scoped_key_provider_;
+
+  base::OnceClosure upgrade_token_loop_closure_;
+};
+
+IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithTokenBindingUpgrade,
+                       PRE_PRE_DiceSigninWithUpgradeBinding) {
+  ASSERT_FALSE(
+      base::FeatureList::IsEnabled(switches::kEnableChromeRefreshTokenBinding));
+
+  // Sign-in to Chrome with an unbound LST.
+  ASSERT_NO_FATAL_FAILURE(SetupSignedInAccounts());
+  ASSERT_TRUE(
       GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
-  EXPECT_FALSE(
-      GetIdentityManager()
-          ->GetWrappedBindingKeyOfRefreshTokenForAccount(GetMainAccountID())
-          .empty());
+  ASSERT_FALSE(GetIdentityManager()->HasAccountWithBoundRefreshToken(
+      GetMainAccountID()));
+}
+
+IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithTokenBindingUpgrade,
+                       PRE_DiceSigninWithUpgradeBinding) {
+  ASSERT_TRUE(
+      base::FeatureList::IsEnabled(switches::kEnableChromeRefreshTokenBinding));
+  ASSERT_TRUE(base::FeatureList::IsEnabled(
+      switches::kEnableChromeRefreshTokenBindingUpgrade));
+
+  // 1. Make sure that we are still signed in with unbound LST.
+  ASSERT_TRUE(
+      GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
+  ASSERT_FALSE(GetIdentityManager()->HasAccountWithBoundRefreshToken(
+      GetMainAccountID()));
+
+  // 2. Wait for the background key generation task to finish.
+  WaitForTokenBindingKeyReady();
+
+  base::RunLoop upgrade_token_loop;
+  upgrade_token_loop_closure_ = upgrade_token_loop.QuitClosure();
+
+  // 3. Trigger an IssueToken flow.
+  base::test::TestFuture<GoogleServiceAuthError, signin::AccessTokenInfo>
+      future;
+  std::unique_ptr<signin::AccessTokenFetcher> fetcher =
+      GetIdentityManager()->CreateAccessTokenFetcherForAccount(
+          GetMainAccountID(), kTestConsumerId, future.GetCallback(),
+          signin::AccessTokenFetcher::Mode::kImmediate);
+
+  EXPECT_EQ(future.Get<GoogleServiceAuthError>(),
+            GoogleServiceAuthError::AuthErrorNone());
+
+  // Wait for the upgrade token request to be sent and completed.
+  upgrade_token_loop.Run();
+
+  // Verify that a new binding key is saved in memory.
+  EXPECT_TRUE(GetIdentityManager()->HasAccountWithBoundRefreshToken(
+      GetMainAccountID()));
+  EXPECT_FALSE(GetIdentityManager()->GetWrappedBindingKey().empty());
+}
+
+IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithTokenBindingUpgrade,
+                       DiceSigninWithUpgradeBinding) {
+  ASSERT_TRUE(
+      base::FeatureList::IsEnabled(switches::kEnableChromeRefreshTokenBinding));
+
+  // Verify that the token loaded from the database is still bound.
+  EXPECT_TRUE(GetIdentityManager()->HasAccountWithBoundRefreshToken(
+      GetMainAccountID()));
+  EXPECT_FALSE(GetIdentityManager()->GetWrappedBindingKey().empty());
 }
 #endif  // BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
 
@@ -826,19 +1062,21 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithBoundSessionCredentialsEnabled,
 // outage in Dice, and unblocked after the timeout.
 IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SupportOAuthOutageInDice) {
   DiceResponseHandler* dice_response_handler =
-      DiceResponseHandlerFactory::GetForProfile(browser()->profile());
+      DiceResponseHandlerFactory::GetForProfile(browser()->GetProfile());
   scoped_refptr<base::TestMockTimeTaskRunner> task_runner =
       new base::TestMockTimeTaskRunner();
   dice_response_handler->SetTaskRunner(task_runner);
-  NavigateToURL(kSigninWithOutageInDiceURL);
+  NavigateToURL(base::StrCat({kSigninURL, "?outage=true"}));
   // Check that the Dice request header was sent.
   std::string client_id = GaiaUrls::GetInstance()->oauth2_chrome_client_id();
-  EXPECT_EQ(base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
-                               "signin_mode=all_accounts,"
-                               "signout_mode=show_confirmation",
-                               signin::kDiceProtocolVersion, client_id.c_str(),
-                               GetDeviceId().c_str()),
-            dice_request_header_);
+  EXPECT_EQ(
+      base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
+                         "linked_accounts=1,"
+                         "signin_mode=all_accounts,"
+                         "signout_mode=show_confirmation",
+                         signin::DiceHeaderHelper::GetDiceProtocolVersion(),
+                         client_id.c_str(), GetDeviceId().c_str()),
+      dice_request_header_);
   // Check that the reconcilor was blocked and not unblocked before timeout.
   EXPECT_EQ(1, reconcilor_blocked_count_);
   EXPECT_EQ(0, reconcilor_unblocked_count_);
@@ -851,12 +1089,45 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SupportOAuthOutageInDice) {
   WaitForReconcilorUnblockedCount(1);
 }
 
+// Checks that the ENABLE_SYNC header is gracefully handled by Chrome during an
+// OAuth outage.
+// This is a regression test for https://crbug.com/483610401.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest,
+                       EnableSyncHeadersGracefullyHandledDuringOAuthOutage) {
+  base::HistogramTester histogram_tester;
+  DiceResponseHandler* dice_response_handler =
+      DiceResponseHandlerFactory::GetForProfile(browser()->GetProfile());
+  scoped_refptr<base::TestMockTimeTaskRunner> task_runner =
+      new base::TestMockTimeTaskRunner();
+  dice_response_handler->SetTaskRunner(task_runner);
+  NavigateToURL(base::StrCat({kSigninURL, "?outage=true"}));
+  // Check that the Dice request header was sent.
+  std::string client_id = GaiaUrls::GetInstance()->oauth2_chrome_client_id();
+  EXPECT_EQ(
+      base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
+                         "linked_accounts=1,"
+                         "signin_mode=all_accounts,"
+                         "signout_mode=show_confirmation",
+                         signin::DiceHeaderHelper::GetDiceProtocolVersion(),
+                         client_id.c_str(), GetDeviceId().c_str()),
+      dice_request_header_);
+  // Check that the reconcilor was blocked.
+  EXPECT_EQ(1, reconcilor_blocked_count_);
+  EXPECT_EQ(0, reconcilor_unblocked_count_);
+
+  NavigateToURL(kSyncDuringOAuthOutageURL);
+
+  histogram_tester.ExpectUniqueSample(
+      "Signin.DiceEnableSyncHeaderAccountInfoIsPresent", /*sample=*/0,
+      /*expected_bucket_count=*/1);
+}
+
 // Checks that re-auth on Gaia triggers the fetch for a refresh token.
 IN_PROC_BROWSER_TEST_F(DiceBrowserTest, Reauth) {
   EXPECT_EQ(0, reconcilor_started_count_);
 
   // Start from a signed-in state.
-  SetupSignedInAccounts(signin::ConsentLevel::kSync);
+  ASSERT_NO_FATAL_FAILURE(SetupSignedInAccounts());
   EXPECT_EQ(1, reconcilor_started_count_);
 
   // Navigate to Gaia and sign in again with the main account.
@@ -864,19 +1135,22 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, Reauth) {
 
   // Check that the Dice request header was sent.
   std::string client_id = GaiaUrls::GetInstance()->oauth2_chrome_client_id();
-  EXPECT_EQ(base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
-                               "signin_mode=all_accounts,"
-                               "signout_mode=show_confirmation",
-                               signin::kDiceProtocolVersion, client_id.c_str(),
-                               GetDeviceId().c_str()),
+  EXPECT_EQ(base::StringPrintf(
+                "version=%s,client_id=%s,device_id=%s,"
+                "primary_account_id=%s,linked_accounts=1,"
+                "signin_mode=all_accounts,"
+                "signout_mode=show_confirmation",
+                signin::DiceHeaderHelper::GetDiceProtocolVersion(),
+                client_id.c_str(), GetDeviceId().c_str(),
+                signin::GetTestGaiaIdForEmail(main_email_).ToString().c_str()),
             dice_request_header_);
 
   // Check that the token was requested and added to the token service.
   SendRefreshTokenResponse();
   EXPECT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
-                                    signin::ConsentLevel::kSync));
+                                    signin::ConsentLevel::kSignin));
 
-  // Old token must not be revoked (see http://crbug.com/865189).
+  // Old token must not be revoked (see http://crbug.com/40585591).
   EXPECT_EQ(0, token_revoked_notification_count_);
 
   EXPECT_EQ(1, reconcilor_blocked_count_);
@@ -887,14 +1161,14 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, Reauth) {
 // Checks that the Dice signout flow works and deletes all tokens.
 IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SignoutMainAccount) {
   // Start from a signed-in state.
-  SetupSignedInAccounts(signin::ConsentLevel::kSync);
+  ASSERT_NO_FATAL_FAILURE(SetupSignedInAccounts());
 
   // Signout from main account.
   SignOutWithDice(kMainAccount);
 
   // Check that the user is in error state.
   EXPECT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
-                                    signin::ConsentLevel::kSync));
+                                    signin::ConsentLevel::kSignin));
   EXPECT_TRUE(
       GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
   EXPECT_TRUE(
@@ -915,7 +1189,7 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SignoutMainAccount) {
 // token.
 IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SignoutSecondaryAccount) {
   // Start from a signed-in state.
-  SetupSignedInAccounts(signin::ConsentLevel::kSync);
+  ASSERT_NO_FATAL_FAILURE(SetupSignedInAccounts());
 
   // Signout from secondary account.
   SignOutWithDice(kSecondaryAccount);
@@ -923,7 +1197,7 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SignoutSecondaryAccount) {
   // Check that the user is still signed in from main account, but secondary
   // token is deleted.
   EXPECT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
-                                    signin::ConsentLevel::kSync));
+                                    signin::ConsentLevel::kSignin));
   EXPECT_TRUE(
       GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
   EXPECT_FALSE(GetIdentityManager()->HasAccountWithRefreshToken(
@@ -937,14 +1211,14 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SignoutSecondaryAccount) {
 // Checks that the Dice signout flow works and deletes all tokens.
 IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SignoutAllAccounts) {
   // Start from a signed-in state.
-  SetupSignedInAccounts(signin::ConsentLevel::kSync);
+  ASSERT_NO_FATAL_FAILURE(SetupSignedInAccounts());
 
   // Signout from all accounts.
   SignOutWithDice(kAllAccounts);
 
   // Check that the user is in error state.
   EXPECT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
-                                    signin::ConsentLevel::kSync));
+                                    signin::ConsentLevel::kSignin));
   EXPECT_TRUE(
       GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
   EXPECT_TRUE(
@@ -962,44 +1236,30 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SignoutAllAccounts) {
 }
 
 // Checks that the Dice signout flow works and deletes all tokens.
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, RevokeSyncAccountInAuthErrorState) {
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, RevokePrimaryAccountInAuthErrorState) {
   // Start from a signed-in state.
-  SetupSignedInAccounts(signin::ConsentLevel::kSync);
+  ASSERT_NO_FATAL_FAILURE(SetupSignedInAccounts());
 
   // Signout from main account.
   SignOutWithDice(kMainAccount);
 
   // Check that the user is in error state.
   ASSERT_TRUE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSync));
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
   ASSERT_TRUE(
       GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
   ASSERT_TRUE(
       GetIdentityManager()->HasAccountWithRefreshTokenInPersistentErrorState(
           GetMainAccountID()));
-
-  // Revoking the sync consent should clear the primary account as it is in
-  // an permanent auth error state.
-  RevokeSyncConsent(GetIdentityManager());
-
-  // Updating the primary is done asynchronously. Wait for the update to happen.
-  WaitForPrimaryAccount(GetIdentityManager(), signin::ConsentLevel::kSignin,
-                        CoreAccountId());
-  EXPECT_FALSE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
 }
 
 // Checks that Dice request header is not set from request from WebUI.
-// See https://crbug.com/428396
+// See https://crbug.com/40391545
 #if BUILDFLAG(IS_WIN)
-#define MAYBE_NoDiceFromWebUI DISABLED_NoDiceFromWebUI
-#else
-#define MAYBE_NoDiceFromWebUI NoDiceFromWebUI
-#endif
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, MAYBE_NoDiceFromWebUI) {
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, NoDiceFromWebUI) {
   // Navigate to Gaia and from the native tab, which uses an extension.
   ASSERT_TRUE(ui_test_utils::NavigateToURL(
-      browser(), GURL("chrome:chrome-signin?reason=5")));
+      browser(), GURL("chrome:chrome-signin?reason=6")));
 
   // Check that the request had no Dice request header.
   if (dice_request_header_.empty()) {
@@ -1009,17 +1269,101 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, MAYBE_NoDiceFromWebUI) {
   EXPECT_EQ(0, reconcilor_blocked_count_);
   WaitForReconcilorUnblockedCount(0);
 }
+#endif
 
-// Tests that Sync is enabled if the ENABLE_SYNC response is received after the
-// refresh token.
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, EnableSyncAfterToken) {
+// Tests that turning off Dice via preferences works when singed out.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, PRE_TurnOffDice_SignedOut) {
+  ASSERT_FALSE(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+  ASSERT_TRUE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
+      browser()->GetProfile()));
+
+  // Turn off Dice for this profile.
+  browser()->GetProfile()->GetPrefs()->SetBoolean(
+      prefs::kSigninAllowedOnNextStartup, false);
+}
+
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, TurnOffDice_SignedOut) {
+  // Check that Dice is disabled.
+  EXPECT_FALSE(
+      browser()->GetProfile()->GetPrefs()->GetBoolean(prefs::kSigninAllowed));
+  EXPECT_FALSE(browser()->GetProfile()->GetPrefs()->GetBoolean(
+      prefs::kSigninAllowedOnNextStartup));
+  EXPECT_FALSE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
+      browser()->GetProfile()));
+
+  EXPECT_FALSE(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+
+  // Navigate to Gaia and sign in.
+  NavigateToURL(kSigninURL);
+  // Check that the Dice request header was not sent.
+  EXPECT_EQ(kNoDiceRequestHeader, dice_request_header_);
+  EXPECT_EQ(0, reconcilor_blocked_count_);
+  WaitForReconcilorUnblockedCount(0);
+}
+
+// Tests that turning off Dice via preferences works when signed in.
+//
+// Regression test for crbug.com/40794285
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, PRE_TurnOffDice_SignedIn) {
+  ASSERT_NO_FATAL_FAILURE(SetupSignedInAccounts());
+
+  ASSERT_TRUE(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+  ASSERT_TRUE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
+      browser()->GetProfile()));
+
+  // Turn off Dice for this profile.
+  browser()->GetProfile()->GetPrefs()->SetBoolean(
+      prefs::kSigninAllowedOnNextStartup, false);
+}
+
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, TurnOffDice_SignedIn) {
+  // Check that Dice is disabled.
+  EXPECT_FALSE(
+      browser()->GetProfile()->GetPrefs()->GetBoolean(prefs::kSigninAllowed));
+  EXPECT_FALSE(browser()->GetProfile()->GetPrefs()->GetBoolean(
+      prefs::kSigninAllowedOnNextStartup));
+  EXPECT_FALSE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
+      browser()->GetProfile()));
+
+  EXPECT_FALSE(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+  EXPECT_FALSE(
+      GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
+  EXPECT_TRUE(GetIdentityManager()->GetAccountsWithRefreshTokens().empty());
+
+  // Navigate to Gaia and sign in.
+  NavigateToURL(kSigninURL);
+  // Check that the Dice request header was not sent.
+  EXPECT_EQ(kNoDiceRequestHeader, dice_request_header_);
+  EXPECT_EQ(0, reconcilor_blocked_count_);
+  WaitForReconcilorUnblockedCount(0);
+}
+
+// Checks that Dice is disabled in incognito mode.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, Incognito) {
+  BrowserWindowInterface* incognito_browser = CreateBrowserWindow(
+      BrowserWindowCreateParams(browser()->GetProfile()->GetPrimaryOTRProfile(
+                                    /*create_if_needed=*/true),
+                                /*from_user_gesture=*/true));
+
+  // Check that Dice is disabled.
+  EXPECT_FALSE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
+      incognito_browser->GetProfile()));
+}
+
+// Tests that the profile is signed in if the ENABLE_SYNC response is received
+// after the refresh token.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, SignInAfterToken) {
   base::HistogramTester histogram_tester;
   EXPECT_EQ(0, reconcilor_started_count_);
 
   // Signin using the Chrome Sync endpoint.
   signin_metrics::AccessPoint access_point =
-      signin_metrics::AccessPoint::ACCESS_POINT_SETTINGS;
-  browser()->signin_view_controller()->ShowDiceEnableSyncTab(
+      signin_metrics::AccessPoint::kSettings;
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
       access_point,
       signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
       /*email_hint=*/std::string());
@@ -1036,15 +1380,17 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, EnableSyncAfterToken) {
 
   // Check that the Dice request header was sent, with signout confirmation.
   std::string client_id = GaiaUrls::GetInstance()->oauth2_chrome_client_id();
-  EXPECT_EQ(base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
-                               "signin_mode=all_accounts,"
-                               "signout_mode=show_confirmation",
-                               signin::kDiceProtocolVersion, client_id.c_str(),
-                               GetDeviceId().c_str()),
-            dice_request_header_);
+  EXPECT_EQ(
+      base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
+                         "linked_accounts=1,"
+                         "signin_mode=all_accounts,"
+                         "signout_mode=show_confirmation",
+                         signin::DiceHeaderHelper::GetDiceProtocolVersion(),
+                         client_id.c_str(), GetDeviceId().c_str()),
+      dice_request_header_);
 
   content::WebContents* tab_contents =
-      browser()->tab_strip_model()->GetActiveWebContents();
+      browser()->GetTabStripModel()->GetActiveWebContents();
   base::RunLoop ntp_run_loop;
   content::DidFinishNavigationObserver ntp_url_observer(
       tab_contents,
@@ -1054,8 +1400,8 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, EnableSyncAfterToken) {
             // Some test flags (e.g. ForceWebRequestProxyForTest) can change
             // whether the reported NTP URL is chrome://newtab or
             // chrome://new-tab-page.
-            if (url == GURL(chrome::kChromeUINewTabPageURL) ||
-                url == GURL(chrome::kChromeUINewTabURL)) {
+            if (url == chrome::ChromeUINewTabPageURLAsGURL() ||
+                url == chrome::ChromeUINewTabURLAsGURL()) {
               ntp_run_loop.Quit();
             }
           }));
@@ -1073,27 +1419,44 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, EnableSyncAfterToken) {
   // Check that the tab was navigated to the NTP.
   ntp_run_loop.Run();
 
-  // Dismiss the Sync confirmation UI.
-  EXPECT_TRUE(login_ui_test_utils::ConfirmSyncConfirmationDialog(browser()));
+  // Expect that metrics related to the browser signin stage are recorded.
+  histogram_tester.ExpectBucketCount(
+      "Signin.SigninManager.SetPrimaryAccountSigninInStage",
+      PrimaryAccountSettingGaiaIntegrationState::kOnTokenExchangeSuccess,
+      /*expected_count=*/1);
+  histogram_tester.ExpectBucketCount(
+      "Signin.SigninManager.SetPrimaryAccountSigninInStage",
+      PrimaryAccountSettingGaiaIntegrationState::kOnSyncHeaderReceived,
+      /*expected_count=*/1);
+  // The interception bubble should not have been shown.
+  histogram_tester.ExpectBucketCount(
+      "Signin.Intercept.HeuristicOutcome",
+      SigninInterceptionHeuristicOutcome::kInterceptChromeSignin, 0);
+  // A Sync header on time event has been recorded.
+  histogram_tester.ExpectUniqueSample("Signin.SigninManager.SyncHeaderTimeout",
+                                      false, 1);
+
+  // Both LST and Sync Header are received so their time difference must be
+  // recorded.
+  histogram_tester.ExpectTotalCount(
+      "Signin.SigninManager.SyncHeaderArrivalTimeWindowAfterLst", 1);
 }
 
 // Tests that the account is signed in if the ENABLE_SYNC response is received
-// before the refresh token, and the Sync opt-in is offered.
-// https://crbug.com/1082858
-#if (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) && !defined(NDEBUG)
-#define MAYBE_EnableSyncBeforeToken DISABLED_EnableSyncBeforeToken
-#else
-#define MAYBE_EnableSyncBeforeToken EnableSyncBeforeToken
-#endif
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, MAYBE_EnableSyncBeforeToken) {
+// before the refresh token, and the history sync opt-in is offered.
+// https://crbug.com/40692152
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, ProfileSignInBeforeToken) {
+  base::HistogramTester histogram_tester;
   EXPECT_EQ(0, reconcilor_started_count_);
 
   ui_test_utils::UrlLoadObserver enable_sync_url_observer(
       https_server_.GetURL(kEnableSyncURL));
 
   // Signin using the Chrome Sync endpoint.
-  browser()->signin_view_controller()->ShowSignin(
-      signin_metrics::AccessPoint::ACCESS_POINT_SETTINGS);
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+      signin_metrics::AccessPoint::kSettings,
+      signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+      /*email_hint=*/std::string());
 
   // Receive ENABLE_SYNC.
   SendEnableSyncResponse();
@@ -1108,7 +1471,7 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, MAYBE_EnableSyncBeforeToken) {
   SendRefreshTokenResponse();
 
   ui_test_utils::UrlLoadObserver ntp_url_observer(
-      (GURL(chrome::kChromeUINewTabURL)));
+      (chrome::ChromeUINewTabURLAsGURL()));
 
   EXPECT_EQ(1, reconcilor_blocked_count_);
   WaitForReconcilorUnblockedCount(1);
@@ -1126,589 +1489,723 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTest, MAYBE_EnableSyncBeforeToken) {
 
   // Check that the Dice request header was sent, with signout confirmation.
   std::string client_id = GaiaUrls::GetInstance()->oauth2_chrome_client_id();
-  EXPECT_EQ(base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
-                               "signin_mode=all_accounts,"
-                               "signout_mode=show_confirmation",
-                               signin::kDiceProtocolVersion, client_id.c_str(),
-                               GetDeviceId().c_str()),
-            dice_request_header_);
+  EXPECT_EQ(
+      base::StringPrintf("version=%s,client_id=%s,device_id=%s,"
+                         "linked_accounts=1,"
+                         "signin_mode=all_accounts,"
+                         "signout_mode=show_confirmation",
+                         signin::DiceHeaderHelper::GetDiceProtocolVersion(),
+                         client_id.c_str(), GetDeviceId().c_str()),
+      dice_request_header_);
 
-  // Wait for the Sync confirmation UI and click through.
-  EXPECT_TRUE(login_ui_test_utils::ConfirmSyncConfirmationDialog(browser()));
-
-  EXPECT_EQ(signin::ConsentLevel::kSync,
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return SigninViewController::From(browser())->ShowsModalDialog();
+  }));
+  EXPECT_TRUE(login_ui_test_utils::ConfirmHistorySyncOptinDialog(browser()));
+  EXPECT_EQ(signin::ConsentLevel::kSignin,
             signin::GetPrimaryAccountConsentLevel(GetIdentityManager()));
+  EXPECT_TRUE(SyncServiceFactory::GetForProfile(browser()->GetProfile())
+                  ->GetUserSettings()
+                  ->GetSelectedTypes()
+                  .Has(syncer::UserSelectableType::kHistory));
+
+  // The interception bubble should not have been shown.
+  histogram_tester.ExpectBucketCount(
+      "Signin.Intercept.HeuristicOutcome",
+      SigninInterceptionHeuristicOutcome::kInterceptChromeSignin, 0);
+  // A Sync header on time event has been recorded.
+  histogram_tester.ExpectUniqueSample("Signin.SigninManager.SyncHeaderTimeout",
+                                      false, 1);
+  // Both LST and Sync Header are received so their time difference must be
+  // recorded.
+  histogram_tester.ExpectTotalCount(
+      "Signin.SigninManager.SyncHeaderArrivalTimeWindowAfterLst", 1);
 }
 
-// Verifies that Chrome doesn't crash on browser window close when the sync
-// confirmation dialog is waiting for its size.
-// Regression test for https://crbug.com/1304055.
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest,
-                       CloseBrowserWhileInitializingSyncConfirmation) {
-  // Signin using the Chrome Sync endpoint.
-  browser()->signin_view_controller()->ShowSignin(
-      signin_metrics::AccessPoint::ACCESS_POINT_SETTINGS);
+class DiceBrowserSiginInInterceptionInteractiveTest
+    : public InteractiveBrowserTestMixin<DiceBrowserTest> {
+ public:
+  void WaitForHistogramSample(std::string_view histogram_name,
+                              base::HistogramBase::Sample32 sample,
+                              base::HistogramBase::Count32 expected_count,
+                              const base::HistogramTester& histogram_tester) {
+    // Continue if histogram was already recorded.
+    if (histogram_tester.GetBucketCount(histogram_name, sample) ==
+        expected_count) {
+      return;
+    }
+    // Else, wait until the histogram bucket is recorded.
+    base::RunLoop run_loop;
+    auto histogram_observer = std::make_unique<
+        base::StatisticsRecorder::ScopedHistogramSampleObserver>(
+        histogram_name,
+        base::BindLambdaForTesting([&](std::string_view histogram_name,
+                                       uint64_t name_hash,
+                                       base::HistogramBase::Sample32 sample) {
+          if (histogram_tester.GetBucketCount(histogram_name, sample) ==
+              expected_count) {
+            run_loop.Quit();
+          }
+        }));
+    run_loop.Run();
+  }
+};
 
-  content::TestNavigationObserver sync_confirmation_url_observer(
-      GURL("chrome://sync-confirmation?style=0"));
-  sync_confirmation_url_observer.StartWatchingNewWebContents();
+// Tests that the Uno interception bubble may be shown if the Sync header
+// has not arrived within a timeout window.
+IN_PROC_BROWSER_TEST_F(DiceBrowserSiginInInterceptionInteractiveTest,
+                       ShowsUnoBubbleWhenSyncHeaderArrivalExceedsTimeout) {
+  base::HistogramTester histogram_tester;
+  EXPECT_EQ(0, reconcilor_started_count_);
+  auto uno_bubble_retry_delay = base::Milliseconds(500);
+  auto scoped_interception_bubble_delay =
+      DiceTabHelper::SetScopedInterceptionBubbleTimerForTesting(
+          uno_bubble_retry_delay);
+
+  // Signin using the Chrome Sync endpoint.
+  signin_metrics::AccessPoint access_point =
+      signin_metrics::AccessPoint::kSettings;
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+      access_point,
+      signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+      /*email_hint=*/std::string());
+
+  // Receive token.
+  EXPECT_FALSE(
+      GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
+  SendRefreshTokenResponse();
+  EXPECT_TRUE(
+      GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
+
+  AccountInfo account_info =
+      signin::MakeAccountAvailable(GetIdentityManager(), main_email_);
+  UpdateAccountInfoForAccount(account_info);
+
+  auto* interceptor =
+      DiceWebSigninInterceptorFactory::GetForProfile(browser()->GetProfile());
+  // Wait for the first interception attempt to be triggered. It should not be
+  // intercepted.
+  WaitForHistogramSample(
+      "Signin.Intercept.HeuristicOutcome",
+      static_cast<base::HistogramBase::Sample32>(
+          SigninInterceptionHeuristicOutcome::kAbortChromeSignin),
+      1, histogram_tester);
+
+  // On timeout, the second interception attempt should succeed and display the
+  // interception bubble.
+  RunTestSequence(WaitForShow(
+      DiceWebSigninInterceptionBubbleView::kDiceWebSigninInterceptionBubble));
+
+  EXPECT_TRUE(interceptor->has_interception_bubble_handle_for_testing());
+  histogram_tester.ExpectBucketCount(
+      "Signin.Intercept.HeuristicOutcome",
+      SigninInterceptionHeuristicOutcome::kInterceptChromeSignin, 1);
+  histogram_tester.ExpectUniqueSample("Signin.SigninManager.SyncHeaderTimeout",
+                                      true, 1);
+
+  // The sync header was not received so the histogram recording it's time
+  // difference from the LST is not recorded.
+  histogram_tester.ExpectTotalCount(
+      "Signin.SigninManager.SyncHeaderArrivalTimeWindowAfterLst", 0);
+}
+
+// Enables the account preview for the Chrome Signin (UNO) bubble, with a fake
+// `AccountPreviewDataService` that holds the preview callback until the test
+// releases it. This allows controlling the window between the interceptor
+// deciding to show the UNO bubble and the bubble actually being shown.
+class DiceBrowserSigninInterceptionWithAccountPreviewTest
+    : public DiceBrowserSiginInInterceptionInteractiveTest {
+ public:
+  DiceBrowserSigninInterceptionWithAccountPreviewTest() {
+    // Long fetch timeout so that the bubble is only shown when the test
+    // releases the preview callback.
+    feature_list_.InitWithFeaturesAndParameters(
+        /*enabled_features=*/
+        {{switches::kEnableAccountPreviewPreferredAccount, {}},
+         {switches::kEnableAccountPreviewPreferredAccountIntercept,
+          {{switches::kAccountPreviewPreferredAccountInterceptFetchTimeout.name,
+            "60s"}}}},
+        /*disabled_features=*/{});
+  }
+
+  void SetUpInProcessBrowserTestFixture() override {
+    DiceBrowserSiginInInterceptionInteractiveTest::
+        SetUpInProcessBrowserTestFixture();
+    create_services_subscription_ =
+        BrowserContextDependencyManager::GetInstance()
+            ->RegisterCreateServicesCallbackForTesting(
+                base::BindRepeating([](content::BrowserContext* context) {
+                  AccountPreviewDataServiceFactory::GetInstance()
+                      ->SetTestingFactory(
+                          context,
+                          base::BindRepeating(
+                              [](content::BrowserContext*)
+                                  -> std::unique_ptr<KeyedService> {
+                                auto service = std::make_unique<
+                                    signin::TestAccountPreviewDataService>();
+                                service->set_defer_callbacks(true);
+                                return service;
+                              }));
+                }));
+  }
+
+  signin::TestAccountPreviewDataService* account_preview_service() {
+    return static_cast<signin::TestAccountPreviewDataService*>(
+        AccountPreviewDataServiceFactory::GetForProfile(
+            browser()->GetProfile()));
+  }
+
+  DiceWebSigninInterceptor* interceptor() {
+    return DiceWebSigninInterceptorFactory::GetForProfile(
+        browser()->GetProfile());
+  }
+
+  // Completes the token exchange and provides the account info needed by the
+  // interceptor.
+  void CompleteTokenExchange() {
+    SendRefreshTokenResponse();
+    ASSERT_TRUE(
+        GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
+    AccountInfo account_info =
+        GetIdentityManager()->FindExtendedAccountInfoByAccountId(
+            GetMainAccountID());
+    ASSERT_FALSE(account_info.IsEmpty());
+    UpdateAccountInfoForAccount(account_info);
+  }
+
+  // Waits until the interceptor chose the UNO bubble and is waiting for the
+  // account preview data before showing it.
+  void WaitForUnoBubblePendingOnAccountPreview(
+      const base::HistogramTester& histogram_tester) {
+    WaitForHistogramSample(
+        "Signin.Intercept.HeuristicOutcome",
+        static_cast<base::HistogramBase::Sample32>(
+            SigninInterceptionHeuristicOutcome::kInterceptChromeSignin),
+        1, histogram_tester);
+    ASSERT_TRUE(base::test::RunUntil(
+        [&]() { return account_preview_service()->has_pending_callback(); }));
+    ASSERT_FALSE(interceptor()->has_interception_bubble_handle_for_testing());
+    ASSERT_FALSE(
+        GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+  }
+
+  // Sends the ENABLE_SYNC header while the account preview fetch is still
+  // pending.
+  void SignInWithEnableSyncDuringAccountPreviewFetch() {
+    SendEnableSyncResponse();
+    WaitForSigninSucceeded();
+    ASSERT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
+                                      signin::ConsentLevel::kSignin));
+    ASSERT_TRUE(account_preview_service()->has_pending_callback());
+  }
+
+  // Completes the account preview fetch and checks the status of the Uno
+  // bubble. `TriggerCallback()` runs the preview callback synchronously, and
+  // the interceptor synchronously shows the bubble or aborts, so no wait is
+  // needed.
+  void CompleteAccountPreviewAndExpectNoUnoBubble(
+      const base::HistogramTester& histogram_tester) {
+    ASSERT_TRUE(account_preview_service()->has_pending_callback());
+    account_preview_service()->TriggerCallback(
+        signin::AccountPreviewDataService::AccountPreviewPreference());
+
+    EXPECT_FALSE(interceptor()->has_interception_bubble_handle_for_testing())
+        << "The UNO bubble is shown although the user is signed in.";
+    EXPECT_FALSE(interceptor()->is_interception_in_progress());
+    EXPECT_TRUE(
+        GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+    histogram_tester.ExpectUniqueSample(
+        "Signin.Intercept.ChromeSignin.BubbleIneligibleBeforeShow",
+        /*sample=*/true, /*expected_bucket_count=*/1);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+  base::CallbackListSubscription create_services_subscription_;
+};
+
+// Regression test for crbug.com/556653119: In a Chrome sign-in tab if
+// 1) the ENABLE_SYNC header is late and the interception retries
+// the uno bubble and
+// 2) the ENABLE_SYNC header arrived while the account preview is being fetched,
+// the UNO bubble must not be shown afterwards.
+IN_PROC_BROWSER_TEST_F(DiceBrowserSigninInterceptionWithAccountPreviewTest,
+                       NoUnoBubbleWhenSignedInDuringPreviewFetchOnBubbleRetry) {
+  base::HistogramTester histogram_tester;
+  auto scoped_interception_bubble_delay =
+      DiceTabHelper::SetScopedInterceptionBubbleTimerForTesting(
+          base::Milliseconds(100));
+
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+      signin_metrics::AccessPoint::kSettings,
+      signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+      /*email_hint=*/std::string());
+  DiceTabHelper* tab_helper = DiceTabHelper::FromWebContents(
+      browser()->tab_strip_model()->GetActiveWebContents());
+  ASSERT_TRUE(tab_helper);
+  ASSERT_TRUE(tab_helper->IsChromeSigninInProgress());
+
+  CompleteTokenExchange();
+  // First attempt: aborted, this is a Chrome sign-in tab.
+  WaitForHistogramSample(
+      "Signin.Intercept.HeuristicOutcome",
+      static_cast<base::HistogramBase::Sample32>(
+          SigninInterceptionHeuristicOutcome::kAbortChromeSignin),
+      1, histogram_tester);
+  // Retry: the ENABLE_SYNC header did not arrive in time.
+  WaitForHistogramSample("Signin.SigninManager.SyncHeaderTimeout",
+                         /*sample=*/true, /*expected_count=*/1,
+                         histogram_tester);
+  WaitForUnoBubblePendingOnAccountPreview(histogram_tester);
+
+  SignInWithEnableSyncDuringAccountPreviewFetch();
+  CompleteAccountPreviewAndExpectNoUnoBubble(histogram_tester);
+}
+
+// Regression test for crbug.com/556653119:
+// 1) If the Chrome sign-in endpoint is used in a regular tab (no dice tab
+// helper), resulting in a sign-in interception and 2) then the ENABLE_SYNC
+// header arrives and signs the user in while the account preview is in
+// progress, the UNO bubble must not be shown.
+IN_PROC_BROWSER_TEST_F(DiceBrowserSigninInterceptionWithAccountPreviewTest,
+                       NoUnoBubbleWhenSignedInDuringPreviewFetchFromWebTab) {
+  base::HistogramTester histogram_tester;
+
+  // Direct navigation to the sign-in Gaia point that will sends back an
+  // ENABLE_SYNC header.
+  ui_test_utils::NavigateToURLWithDisposition(
+      browser(), https_server_.GetURL(kChromeSyncEndpointURL),
+      ui::mojom::WindowOpenDisposition::kCurrentTab,
+      ui_test_utils::BROWSER_TEST_NO_WAIT);
+  ASSERT_FALSE(DiceTabHelper::FromWebContents(
+      browser()->tab_strip_model()->GetActiveWebContents()));
+
+  CompleteTokenExchange();
+  WaitForUnoBubblePendingOnAccountPreview(histogram_tester);
+  histogram_tester.ExpectBucketCount(
+      "Signin.Intercept.HeuristicOutcome",
+      SigninInterceptionHeuristicOutcome::kAbortChromeSignin, 0);
+
+  SignInWithEnableSyncDuringAccountPreviewFetch();
+  CompleteAccountPreviewAndExpectNoUnoBubble(histogram_tester);
+}
+
+// Observes whether the refresh token of `account_id` was removed from an
+// `IdentityManager`, e.g. when the account is moved to another profile.
+class RefreshTokenRemovedStateObserver
+    : public ui::test::ObservationStateObserver<
+          bool,
+          signin::IdentityManager,
+          signin::IdentityManager::Observer> {
+ public:
+  RefreshTokenRemovedStateObserver(signin::IdentityManager* identity_manager,
+                                   const CoreAccountId& account_id)
+      : ObservationStateObserver(identity_manager), account_id_(account_id) {}
+
+  // ui::test::ObservationStateObserver:
+  bool GetStateObserverInitialState() const override {
+    return !source()->HasAccountWithRefreshToken(account_id_);
+  }
+
+  // signin::IdentityManager::Observer:
+  void OnRefreshTokenUpdatedForAccount(
+      const CoreAccountInfo& account_info) override {
+    if (account_info.account_id == account_id_) {
+      OnStateObserverStateChanged(false);
+    }
+  }
+  void OnRefreshTokenRemovedForAccount(
+      const CoreAccountId& account_id) override {
+    if (account_id == account_id_) {
+      OnStateObserverStateChanged(true);
+    }
+  }
+  void OnIdentityManagerShutdown(
+      signin::IdentityManager* identity_manager) override {
+    OnObservationStateObserverSourceDestroyed();
+  }
+
+ private:
+  const CoreAccountId account_id_;
+};
+
+// Tests accepting the interception bubbles shown by the interception retry on a
+// Chrome sign-in tab, when the ENABLE_SYNC header waiting times out.
+//
+// On a Chrome sign-in tab, the first interception attempt is aborted, and the
+// Dice sign-in session completes right after the token exchange, while no
+// interception is in progress. Accepting a bubble shown by the retry must
+// proceed rather than wait for the session completion forever.
+// Regression test for crbug.com/577057774.
+class DiceBrowserSigninInterceptionOnRetryTest
+    : public DiceBrowserSiginInInterceptionInteractiveTest {
+ public:
+  // Adds an entry for a new profile path to the `ProfileAttributesStorage`,
+  // with the Gaia ID and email of the main account. This only adds metadata:
+  // the profile is not created or loaded, and has no account nor primary
+  // account. It is enough for the interceptor to offer to switch to that
+  // profile when the main account signs in in the current profile.
+  void AddOtherProfileEntryForMainAccount() {
+    ProfileManager* profile_manager = g_browser_process->profile_manager();
+    const base::FilePath profile_path =
+        profile_manager->GenerateNextProfileDirectoryPath();
+    ProfileAttributesInitParams params;
+    params.profile_path = profile_path;
+    params.profile_name = u"ExistingProfile";
+    params.gaia_id = signin::GetTestGaiaIdForEmail(main_email_);
+    params.user_name = base::UTF8ToUTF16(main_email_);
+    profile_manager->GetProfileAttributesStorage().AddProfile(
+        std::move(params));
+  }
+
+  // Signs in with the main account from a Chrome sign-in tab. The ENABLE_SYNC
+  // header is not received, so the interception is retried when the retry
+  // timer fires. Waits until the first interception attempt is aborted, and
+  // returns the main account.
+  CoreAccountId SigninWithMainAccountInChromeSigninTab(
+      const base::HistogramTester& histogram_tester) {
+    // Sign in from a Chrome sign-in entry point (e.g. the profile menu).
+    SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+        signin_metrics::AccessPoint::kProfileMenuPrimaryButton,
+        signin_metrics::PromoAction::
+            PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+        /*email_hint=*/std::string());
+    // Receive the token and the account info.
+    SendRefreshTokenResponse();
+    const CoreAccountId account_id = GetMainAccountID();
+    EXPECT_TRUE(GetIdentityManager()->HasAccountWithRefreshToken(account_id));
+    UpdateAccountInfoForAccount(
+        GetIdentityManager()->FindExtendedAccountInfoByAccountId(account_id));
+
+    // The first interception attempt is aborted because this is a Chrome
+    // sign-in tab.
+    WaitForHistogramSample(
+        "Signin.Intercept.HeuristicOutcome",
+        static_cast<base::HistogramBase::Sample32>(
+            SigninInterceptionHeuristicOutcome::kAbortChromeSignin),
+        1, histogram_tester);
+    return account_id;
+  }
+
+  // Waits for the interception bubble shown by the retry, checks that its
+  // heuristic outcome is `expected_outcome`, and clicks its accept button.
+  // Then waits until `account_id` is moved out of the profile of
+  // `identity_manager`.
+  void AcceptInterceptionBubbleShownOnRetry(
+      SigninInterceptionHeuristicOutcome expected_outcome,
+      const base::HistogramTester& histogram_tester,
+      signin::IdentityManager* identity_manager,
+      const CoreAccountId& account_id) {
+    DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kBubbleWebContentsId);
+    DEFINE_LOCAL_STATE_IDENTIFIER_VALUE(RefreshTokenRemovedStateObserver,
+                                        kAccountRemovedFromProfile);
+    const DeepQuery kAcceptButton = {"dice-web-signin-intercept-app",
+                                     "#acceptButton"};
+
+    RunTestSequence(
+        ObserveState(kAccountRemovedFromProfile,
+                     std::make_unique<RefreshTokenRemovedStateObserver>(
+                         identity_manager, account_id)),
+        // The account is in the profile before the bubble is accepted.
+        CheckState(kAccountRemovedFromProfile, false),
+        // The retry shows the interception bubble.
+        WaitForShow(DiceWebSigninInterceptionBubbleView::
+                        kDiceWebSigninInterceptionBubble),
+        CheckResult(
+            [&]() {
+              return histogram_tester.GetBucketCount(
+                  "Signin.Intercept.HeuristicOutcome", expected_outcome);
+            },
+            1),
+        // Click the accept button of the bubble.
+        InstrumentNonTabWebView(kBubbleWebContentsId,
+                                DiceWebSigninInterceptionBubbleView::
+                                    kDiceWebSigninInterceptionBubble),
+        WaitForJsResultAt(kBubbleWebContentsId, kAcceptButton,
+                          "el => !el.disabled", true,
+                          /*element_must_be_present_at_start=*/false),
+        ExecuteJsAt(kBubbleWebContentsId, kAcceptButton, "el => el.click()",
+                    ExecuteJsMode::kFireAndForget),
+        // The account is moved out of the current profile.
+        WaitForState(kAccountRemovedFromProfile, true));
+  }
+};
+
+// Tests accepting the profile switch bubble, offering to switch to another
+// profile of the main account.
+//
+// The test ends once the account is moved. The rest of the flow (moving the
+// sign-in tab to the other profile) only happens once the account is in the
+// cookies of the other profile, which never happens in this test (the fake Gaia
+// does not support adding accounts to the cookies), and is cancelled by the
+// teardown.
+IN_PROC_BROWSER_TEST_F(DiceBrowserSigninInterceptionOnRetryTest,
+                       AcceptProfileSwitchBubbleShownOnRetry) {
+  base::HistogramTester histogram_tester;
+  auto scoped_interception_bubble_delay =
+      DiceTabHelper::SetScopedInterceptionBubbleTimerForTesting(
+          base::Milliseconds(100));
+  AddOtherProfileEntryForMainAccount();
+
+  const CoreAccountId account_id =
+      SigninWithMainAccountInChromeSigninTab(histogram_tester);
+  AcceptInterceptionBubbleShownOnRetry(
+      SigninInterceptionHeuristicOutcome::kInterceptProfileSwitch,
+      histogram_tester, GetIdentityManager(), account_id);
+}
+
+// Tests that user is signed in to the browser when the Dice "add account" tab
+// is used.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, BrowserSignInFromAddAccountTab) {
+  base::HistogramTester histogram_tester;
+  // Signin using the Add account endpoint.
+  SigninViewController::From(browser())->ShowDiceAddAccountTab(
+      signin_metrics::AccessPoint::kAddressBubble,
+      /*email_hint=*/std::string());
+
+  DiceTabHelper* tab_helper = DiceTabHelper::FromWebContents(
+      browser()->tab_strip_model()->GetActiveWebContents());
+  ASSERT_TRUE(tab_helper);
+  EXPECT_EQ(signin_metrics::Reason::kSigninPrimaryAccount,
+            tab_helper->signin_reason());
+  EXPECT_TRUE(tab_helper->IsChromeSigninInProgress());
+
+  // Receive token.
+  EXPECT_FALSE(
+      GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
+  SendRefreshTokenResponse();
+  EXPECT_TRUE(
+      GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
+
+  // Interception is aborted because this is a Chrome sign-in tab.
+  histogram_tester.ExpectBucketCount(
+      "Signin.Intercept.HeuristicOutcome",
+      SigninInterceptionHeuristicOutcome::kAbortChromeSignin, 1);
+
+  // Receive ENABLE_SYNC.
+  SendEnableSyncResponse();
+
+  WaitForSigninSucceeded();
+  EXPECT_TRUE(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+  histogram_tester.ExpectBucketCount(
+      "Signin.SigninManager.SetPrimaryAccountSigninInStage",
+      PrimaryAccountSettingGaiaIntegrationState::kOnTokenExchangeSuccess,
+      /*expected_count=*/1);
+  histogram_tester.ExpectBucketCount(
+      "Signin.SigninManager.SetPrimaryAccountSigninInStage",
+      PrimaryAccountSettingGaiaIntegrationState::kOnSyncHeaderReceived,
+      /*expected_count=*/1);
+}
+
+// Tests that a signed in user gets the history sync optin dialog,
+// after Sync an ENABLE_SYNC response and the user is not syncing
+// history. Accepting the dialog results in enabling the history
+// sync preference.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest, EnableHistorySyncOptin) {
+  base::HistogramTester histogram_tester;
+  EXPECT_EQ(0, reconcilor_started_count_);
+
+  // Signin from the settings page.
+  signin_metrics::AccessPoint access_point =
+      signin_metrics::AccessPoint::kSettings;
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+      access_point,
+      signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+      /*email_hint=*/std::string());
 
   // Receive token.
   SendRefreshTokenResponse();
   // Receive ENABLE_SYNC.
   SendEnableSyncResponse();
-
   WaitForSigninSucceeded();
+
   EXPECT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
                                     signin::ConsentLevel::kSignin));
 
-  // Wait until the sync confirmation webUI is created but not fully loaded
-  // yet. The native dialog is not displayed yet since it waits until the webUI
-  // passes the dialog height back to native.
-  sync_confirmation_url_observer.WaitForNavigationFinished();
+  // Disable all user selectable types.
+  auto* sync_service =
+      SyncServiceFactory::GetForProfile(browser()->GetProfile());
+  sync_service->GetUserSettings()->SetSelectedTypes(
+      /*sync_everything=*/false, syncer::UserSelectableTypeSet());
+  ASSERT_FALSE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kHistory));
+  ASSERT_FALSE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kTabs));
+  ASSERT_FALSE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kSavedTabGroups));
+  histogram_tester.ExpectUniqueSample("Signin.SignIn.Completed", access_point,
+                                      1);
+  EXPECT_EQ(1, reconcilor_blocked_count_);
+  WaitForReconcilorUnblockedCount(1);
+  EXPECT_EQ(1, reconcilor_started_count_);
 
-  // This should not crash.
-  CloseBrowser();
+  // Wait until the next modal screen (history sync optin) is present.
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return SigninViewController::From(browser())->ShowsModalDialog();
+  }));
+
+  // Dismiss the History Sync Optin UI.
+  EXPECT_TRUE(login_ui_test_utils::ConfirmHistorySyncOptinDialog(browser()));
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kHistory));
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kTabs));
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kSavedTabGroups));
 }
 
-// Tests that turning off Dice via preferences works when singed out.
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, PRE_TurnOffDice_SignedOut) {
-  ASSERT_FALSE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
-  ASSERT_TRUE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
-      browser()->profile()));
+// Regression test for crbug.com/552764207.
+// Tests that the history sync optin dialog is not shown (and the browser does
+// not crash) when a concurrent sign-in flow made a different account primary
+// while this Gaia sign-in flow was in progress.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest,
+                       NoHistorySyncOptinForNonPrimaryAccount) {
+  base::HistogramTester histogram_tester;
 
-  // Turn off Dice for this profile.
-  browser()->profile()->GetPrefs()->SetBoolean(
-      prefs::kSigninAllowedOnNextStartup, false);
+  // Signin from the settings page.
+  signin_metrics::AccessPoint access_point =
+      signin_metrics::AccessPoint::kSettings;
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+      access_point,
+      signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+      /*email_hint=*/std::string());
+
+  // Receive token.
+  SendRefreshTokenResponse();
+
+  // Simulate a concurrent sign-in flow completing with another account, which
+  // becomes the primary account while this flow is still in progress.
+  signin::MakePrimaryAccountAvailable(GetIdentityManager(), kSecondaryEmail,
+                                      signin::ConsentLevel::kSignin);
+  ASSERT_EQ(GetSecondaryAccountID(), GetIdentityManager()->GetPrimaryAccountId(
+                                         signin::ConsentLevel::kSignin));
+
+  // Receive ENABLE_SYNC for the account of this flow, which is not the primary
+  // account.
+  SendEnableSyncResponse();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return histogram_tester.GetBucketCount(
+               "Signin.EnableSyncHeader.AccountMatchesPrimaryAccount",
+               /*sample=*/false) == 1;
+  }));
+
+  // The history sync optin flow is not started and the primary account is
+  // unchanged.
+  EXPECT_EQ(GetSecondaryAccountID(), GetIdentityManager()->GetPrimaryAccountId(
+                                         signin::ConsentLevel::kSignin));
+  EXPECT_EQ(nullptr, HistorySyncOptinServiceFactory::GetForProfile(
+                         browser()->GetProfile())
+                         ->GetHistorySyncOptinHelperForTesting());
+  EXPECT_FALSE(SigninViewController::From(browser())->ShowsModalDialog());
 }
 
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, TurnOffDice_SignedOut) {
-  // Check that Dice is disabled.
-  EXPECT_FALSE(
-      browser()->profile()->GetPrefs()->GetBoolean(prefs::kSigninAllowed));
-  EXPECT_FALSE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kSigninAllowedOnNextStartup));
-  EXPECT_FALSE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
-      browser()->profile()));
+// Regression test for crbug.com/454921096.
+// Tests that if the entry point for a sign in tab is updated to a value
+// that should not offer the history sync optin flow, then the initialized
+// history sync optin flow is aborted.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest,
+                       SkipsHistorySyncScreenOnUnexpectedEntryPoint) {
+  EXPECT_EQ(0, reconcilor_started_count_);
 
-  EXPECT_FALSE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+  // Open the sign-in tab from the settings page but do not complete the signin.
+  signin_metrics::AccessPoint access_point =
+      signin_metrics::AccessPoint::kSettings;
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+      access_point,
+      signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+      /*email_hint=*/std::string());
 
-  // Navigate to Gaia and sign in.
-  NavigateToURL(kSigninURL);
-  // Check that the Dice request header was not sent.
-  EXPECT_EQ(kNoDiceRequestHeader, dice_request_header_);
-  EXPECT_EQ(0, reconcilor_blocked_count_);
-  WaitForReconcilorUnblockedCount(0);
+  // Open the signin tab from the tabs history page (reuses the previous sign
+  // in tab with an updated entry point).
+  access_point = signin_metrics::AccessPoint::kRecentTabs;
+  signin_ui_util::SignInAndEnableHistorySync(browser(), browser()->GetProfile(),
+                                             access_point);
+  // Receive token.
+  SendRefreshTokenResponse();
+
+  // Receive ENABLE_SYNC.
+  SendEnableSyncResponse();
+  WaitForSigninSucceeded();
+
+  EXPECT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
+                                    signin::ConsentLevel::kSignin));
+
+  EXPECT_EQ(1, reconcilor_blocked_count_);
+  WaitForReconcilorUnblockedCount(1);
+  EXPECT_EQ(1, reconcilor_started_count_);
+  auto* sync_service =
+      SyncServiceFactory::GetForProfile(browser()->GetProfile());
+
+  // The history sync screen should not be shown, the history and tabs syncing
+  // is auto-enabled post-signin.
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return HistorySyncOptinServiceFactory::GetForProfile(
+               browser()->GetProfile())
+               ->GetHistorySyncOptinHelperForTesting() == nullptr;
+  }));
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kHistory));
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kTabs));
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kSavedTabGroups));
 }
 
-// Tests that turning off Dice via preferences works when signed in without sync
-// consent.
-//
-// Regression test for crbug/1254325
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, PRE_TurnOffDice_NotOptedIntoSync) {
-  SetupSignedInAccounts(signin::ConsentLevel::kSignin);
+// Regression test for crbug.com/454293971.
+// Tests that when a signed-out user without any account turns on history sync
+// from the "Tabs from other devices" page, the sign-in is handled as a Chrome
+// sign-in: it is not intercepted as a web sign-in, and history sync is enabled
+// once the user is signed in.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTest,
+                       SignInAndEnableHistorySyncWhenSignedOut) {
+  base::HistogramTester histogram_tester;
+  ASSERT_TRUE(GetIdentityManager()->GetAccountsWithRefreshTokens().empty());
 
-  ASSERT_TRUE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
-  ASSERT_FALSE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSync));
-  ASSERT_TRUE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
-      browser()->profile()));
+  signin_ui_util::SignInAndEnableHistorySync(
+      browser(), browser()->GetProfile(),
+      signin_metrics::AccessPoint::kRecentTabs);
 
-  // Turn off Dice for this profile.
-  browser()->profile()->GetPrefs()->SetBoolean(
-      prefs::kSigninAllowedOnNextStartup, false);
-}
+  // Receive token. The web sign-in interceptor aborts, as this is a Chrome
+  // sign-in.
+  SendRefreshTokenResponse();
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return histogram_tester.GetBucketCount(
+               "Signin.Intercept.HeuristicOutcome",
+               static_cast<base::HistogramBase::Sample32>(
+                   SigninInterceptionHeuristicOutcome::kAbortChromeSignin)) ==
+           1;
+  }));
 
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, TurnOffDice_NotOptedIntoSync) {
-  // Check that Dice is disabled.
-  EXPECT_FALSE(
-      browser()->profile()->GetPrefs()->GetBoolean(prefs::kSigninAllowed));
-  EXPECT_FALSE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kSigninAllowedOnNextStartup));
-  EXPECT_FALSE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
-      browser()->profile()));
+  // Receive ENABLE_SYNC.
+  SendEnableSyncResponse();
+  WaitForSigninSucceeded();
+  EXPECT_EQ(GetMainAccountID(), GetIdentityManager()->GetPrimaryAccountId(
+                                    signin::ConsentLevel::kSignin));
+  histogram_tester.ExpectUniqueSample(
+      "Signin.Intercept.HeuristicOutcome",
+      SigninInterceptionHeuristicOutcome::kAbortChromeSignin, 1);
 
-  EXPECT_FALSE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
-  EXPECT_FALSE(
-      GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
-  EXPECT_TRUE(GetIdentityManager()->GetAccountsWithRefreshTokens().empty());
-
-  // Navigate to Gaia and sign in.
-  NavigateToURL(kSigninURL);
-  // Check that the Dice request header was not sent.
-  EXPECT_EQ(kNoDiceRequestHeader, dice_request_header_);
-  EXPECT_EQ(0, reconcilor_blocked_count_);
-  WaitForReconcilorUnblockedCount(0);
-}
-
-// Tests that turning off Dice via preferences works when signed in with sync
-// consent
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, PRE_TurnOffDice_OptedIntoSync) {
-  // Sign the profile in and turn sync on.
-  SetupSignedInAccounts(signin::ConsentLevel::kSync);
-  syncer::SyncPrefs(browser()->profile()->GetPrefs())
-      .SetInitialSyncFeatureSetupComplete();
-
-  ASSERT_TRUE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSync));
-  ASSERT_TRUE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
-      browser()->profile()));
-
-  // Turn off Dice for this profile.
-  browser()->profile()->GetPrefs()->SetBoolean(
-      prefs::kSigninAllowedOnNextStartup, false);
-}
-
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, TurnOffDice_OptedIntoSync) {
-  EXPECT_FALSE(
-      browser()->profile()->GetPrefs()->GetBoolean(prefs::kSigninAllowed));
-  EXPECT_FALSE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kSigninAllowedOnNextStartup));
-  EXPECT_FALSE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
-      browser()->profile()));
-
-  EXPECT_FALSE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSync));
-  EXPECT_FALSE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
-  EXPECT_FALSE(
-      GetIdentityManager()->HasAccountWithRefreshToken(GetMainAccountID()));
-  EXPECT_TRUE(GetIdentityManager()->GetAccountsWithRefreshTokens().empty());
-
-  // Navigate to Gaia and sign in.
-  NavigateToURL(kSigninURL);
-  // Check that the Dice request header was not sent.
-  EXPECT_EQ(kNoDiceRequestHeader, dice_request_header_);
-  EXPECT_EQ(0, reconcilor_blocked_count_);
-  WaitForReconcilorUnblockedCount(0);
-}
-
-// Checks that Dice is disabled in incognito mode.
-IN_PROC_BROWSER_TEST_F(DiceBrowserTest, Incognito) {
-  Browser* incognito_browser = Browser::Create(Browser::CreateParams(
-      browser()->profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true),
-      true));
-
-  // Check that Dice is disabled.
-  EXPECT_FALSE(AccountConsistencyModeManager::IsDiceEnabledForProfile(
-      incognito_browser->profile()));
-}
-
-class DiceExplicitSigninRollbackBrowserTest : public InProcessBrowserTest {
- public:
-  struct AccountStorageStatus {
-    bool autofill_sync_toggle_available = false;
-    syncer::UserSelectableTypeSet user_selectable_type_set;
-  };
-
-  // InProcessBrowserTest:
-  void SetUpInProcessBrowserTestFixture() override {
-    InProcessBrowserTest::SetUpInProcessBrowserTestFixture();
-    client_helper_.SetUp();
-  }
-
-  DiceExplicitSigninRollbackBrowserTest() {
-    std::vector<base::test::FeatureRef> features = {
-        syncer::kSyncEnableContactInfoDataTypeInTransportMode,
-        switches::kExplicitBrowserSigninUIOnDesktop};
-    std::vector<base::test::FeatureRef> enabled_features;
-    std::vector<base::test::FeatureRef> disabled_features;
-
-    if (content::IsPreTest()) {
-      // PRE_ test has explicit signin.
-      enabled_features = std::move(features);
-    } else {
-      // Non-PRE_ test has implicit signin.
-      disabled_features = std::move(features);
-    }
-    feature_list_.InitWithFeatures(enabled_features, disabled_features);
-  }
-
-  signin::IdentityManager* GetIdentityManager() {
-    return IdentityManagerFactory::GetForProfile(browser()->profile());
-  }
-
-  AccountStorageStatus GetAccountStorageStatus() {
-    syncer::SyncUserSettings* settings =
-        SyncServiceFactory::GetForProfile(browser()->profile())
-            ->GetUserSettings();
-    return {.autofill_sync_toggle_available =
-                autofill::PersonalDataManagerFactory::GetForBrowserContext(
-                    browser()->profile())
-                    ->address_data_manager()
-                    .IsAutofillSyncToggleAvailable(),
-            .user_selectable_type_set = settings->GetSelectedTypes()};
-  }
-
-  network::TestURLLoaderFactory* test_url_loader_factory() {
-    return client_helper_.test_url_loader_factory();
-  }
-
- private:
-  ChromeSigninClientWithURLLoaderHelper client_helper_;
-  base::test::ScopedFeatureList feature_list_;
-};
-
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninRollbackBrowserTest, PRE_Rollback) {
-  signin::AccountAvailabilityOptionsBuilder builder;
-  signin::MakeAccountAvailable(
-      GetIdentityManager(),
-      builder.AsPrimary(signin::ConsentLevel::kSignin)
-          .WithAccessPoint(signin_metrics::AccessPoint::
-                               ACCESS_POINT_CHROME_SIGNIN_INTERCEPT_BUBBLE)
-          .Build(kMainGmailEmail));
-  ASSERT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSignin);
-
-  ASSERT_TRUE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kExplicitBrowserSignin));
-
-  // Butter for autofill is enabled.
-  AccountStorageStatus account_storage_status = GetAccountStorageStatus();
-  EXPECT_TRUE(account_storage_status.autofill_sync_toggle_available);
-  EXPECT_TRUE(account_storage_status.user_selectable_type_set.HasAll(
-      {syncer::UserSelectableType::kAutofill,
-       syncer::UserSelectableType::kPasswords}));
-  // Cookie migration is complete.
-  EXPECT_TRUE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kCookieClearOnExitMigrationNoticeComplete));
-}
-
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninRollbackBrowserTest, Rollback) {
-  Profile* profile = browser()->profile();
-  // The user is now signed in implicitly.
-  ASSERT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSignin);
-  ASSERT_TRUE(gaia::AreEmailsSame(
-      GetIdentityManager()
-          ->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin)
-          .email,
-      kMainGmailEmail));
-  ASSERT_FALSE(profile->GetPrefs()->GetBoolean(prefs::kExplicitBrowserSignin));
-  // Account storage is disabled.
-  AccountStorageStatus account_storage_status = GetAccountStorageStatus();
-  EXPECT_FALSE(account_storage_status.user_selectable_type_set.HasAny(
-      {syncer::UserSelectableType::kAutofill,
-       syncer::UserSelectableType::kPasswords}));
-  // Cookie migration is required.
-  EXPECT_FALSE(profile->GetPrefs()->GetBoolean(
-      prefs::kCookieClearOnExitMigrationNoticeComplete));
-  // And cannot be completed by changing cookie settings.
-  content_settings::CookieSettings* settings =
-      CookieSettingsFactory::GetForProfile(profile).get();
-  settings->SetDefaultCookieSetting(CONTENT_SETTING_ALLOW);
-  EXPECT_FALSE(profile->GetPrefs()->GetBoolean(
-      prefs::kCookieClearOnExitMigrationNoticeComplete));
-}
-
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninRollbackBrowserTest,
-                       PRE_RollbackSigninPending) {
-  signin::MakeAccountAvailable(
-      GetIdentityManager(),
-      signin::AccountAvailabilityOptionsBuilder()
-          .AsPrimary(signin::ConsentLevel::kSignin)
-          .WithAccessPoint(signin_metrics::AccessPoint::
-                               ACCESS_POINT_CHROME_SIGNIN_INTERCEPT_BUBBLE)
-          .Build(kMainGmailEmail));
-  ASSERT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSignin);
-  ASSERT_TRUE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kExplicitBrowserSignin));
-
-  // Induce SigninPending
-  signin::SetInvalidRefreshTokenForPrimaryAccount(GetIdentityManager());
-
-  // Still signed in.
-  EXPECT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSignin);
-  // But account is in error.
-  EXPECT_TRUE(
-      GetIdentityManager()->HasAccountWithRefreshTokenInPersistentErrorState(
-          GetIdentityManager()->GetPrimaryAccountId(
-              signin::ConsentLevel::kSignin)));
-}
-
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninRollbackBrowserTest,
-                       RollbackSigninPending) {
-  // After rollback, a signin pending state should transition to signed out.
-  EXPECT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            std::nullopt);
-}
-
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninRollbackBrowserTest,
-                       PRE_RollbackWebSigninOnly) {
-  // Signin on the web only.
-  AccountInfo account_info = signin::MakeAccountAvailable(
-      GetIdentityManager(),
-      signin::AccountAvailabilityOptionsBuilder(test_url_loader_factory())
-          .WithAccessPoint(signin_metrics::AccessPoint::ACCESS_POINT_WEB_SIGNIN)
-          .WithCookie()
-          .Build(kMainGmailEmail));
-  ASSERT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            std::nullopt);
-  ASSERT_FALSE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kExplicitBrowserSignin));
-
-  // Signed in on the web.
-  EXPECT_TRUE(GetIdentityManager()->HasAccountWithRefreshToken(
-      account_info.account_id));
-  signin::AccountsInCookieJarInfo cookie_jar =
-      GetIdentityManager()->GetAccountsInCookieJar();
-  ASSERT_TRUE(cookie_jar.AreAccountsFresh());
-  ASSERT_EQ(cookie_jar.GetSignedInAccounts().size(), 1u);
-  EXPECT_TRUE(gaia::AreEmailsSame(cookie_jar.GetSignedInAccounts()[0].email,
-                                  kMainGmailEmail));
-}
-
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninRollbackBrowserTest,
-                       RollbackWebSigninOnly) {
-  signin::TriggerListAccount(GetIdentityManager(), test_url_loader_factory());
-  // After rollback, Chrome would be implicitly signed in.
-  EXPECT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSignin);
-  CoreAccountInfo primary_account = GetIdentityManager()->GetPrimaryAccountInfo(
-      signin::ConsentLevel::kSignin);
-  EXPECT_TRUE(gaia::AreEmailsSame(primary_account.email, kMainGmailEmail));
-  EXPECT_FALSE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kExplicitBrowserSignin));
-
-  // Signed in on the web as well.
-  EXPECT_TRUE(GetIdentityManager()->HasAccountWithRefreshToken(
-      primary_account.account_id));
-  signin::AccountsInCookieJarInfo cookie_jar =
-      GetIdentityManager()->GetAccountsInCookieJar();
-  ASSERT_TRUE(cookie_jar.AreAccountsFresh());
-  ASSERT_EQ(cookie_jar.GetSignedInAccounts().size(), 1u);
-  EXPECT_TRUE(gaia::AreEmailsSame(cookie_jar.GetSignedInAccounts()[0].email,
-                                  kMainGmailEmail));
-}
-
-class DiceExplicitSigninBrowserTest : public InProcessBrowserTest {
- public:
-  struct AccountStorageStatus {
-    bool autofill_sync_toggle_available = false;
-    syncer::UserSelectableTypeSet user_selectable_type_set;
-  };
-
-  DiceExplicitSigninBrowserTest() {
-    std::vector<base::test::FeatureRef> enabled_features = {
-        syncer::kSyncEnableContactInfoDataTypeInTransportMode,
-    };
-    std::vector<base::test::FeatureRef> disabled_features = {};
-
-    if (content::IsPreTest()) {
-      disabled_features.push_back(switches::kExplicitBrowserSigninUIOnDesktop);
-    } else {
-      enabled_features.push_back(switches::kExplicitBrowserSigninUIOnDesktop);
-    }
-    feature_list_.InitWithFeatures(enabled_features, disabled_features);
-  }
-
-  signin::IdentityManager* GetIdentityManager() {
-    return IdentityManagerFactory::GetForProfile(browser()->profile());
-  }
-
-  AccountStorageStatus GetAccountStorageStatus() {
-    syncer::SyncUserSettings* settings =
-        SyncServiceFactory::GetForProfile(browser()->profile())
-            ->GetUserSettings();
-    return {.autofill_sync_toggle_available =
-                autofill::PersonalDataManagerFactory::GetForBrowserContext(
-                    browser()->profile())
-                    ->address_data_manager()
-                    .IsAutofillSyncToggleAvailable(),
-            .user_selectable_type_set = settings->GetSelectedTypes()};
-  }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninBrowserTest, PRE_Migration) {
-  signin::AccountAvailabilityOptionsBuilder builder;
-  signin::MakeAccountAvailable(
-      GetIdentityManager(),
-      builder
-          .AsPrimary(signin::ConsentLevel::kSignin)
-          // `ACCESS_POINT_WEB_SIGNIN` is not explicit before the migration.
-          .WithAccessPoint(signin_metrics::AccessPoint::ACCESS_POINT_WEB_SIGNIN)
-          .Build(kMainGmailEmail));
-  ASSERT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSignin);
-
-  ASSERT_FALSE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kExplicitBrowserSignin));
-
-  AccountStorageStatus account_storage_status = GetAccountStorageStatus();
-  EXPECT_FALSE(account_storage_status.autofill_sync_toggle_available);
-  EXPECT_FALSE(account_storage_status.user_selectable_type_set.HasAny(
-      {syncer::UserSelectableType::kAutofill,
-       syncer::UserSelectableType::kPasswords}));
-}
-
-// Checks that a user who signed in with Dice before
-// `switches::kExplicitBrowserSigninUIOnDesktop` was enabled does not get the
-// account storage enabled silently. Account storage is enabled after the user
-// signs out and signs in again through an explicit flow.
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninBrowserTest, Migration) {
-  Profile* profile = browser()->profile();
-  // The user is still signed in implicitly.
-  ASSERT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSignin);
-  ASSERT_TRUE(gaia::AreEmailsSame(
-      GetIdentityManager()
-          ->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin)
-          .email,
-      kMainGmailEmail));
-  ASSERT_FALSE(profile->GetPrefs()->GetBoolean(prefs::kExplicitBrowserSignin));
-  // Account storage was not enabled yet.
-  AccountStorageStatus account_storage_status = GetAccountStorageStatus();
-  EXPECT_FALSE(account_storage_status.user_selectable_type_set.HasAny(
-      {syncer::UserSelectableType::kAutofill,
-       syncer::UserSelectableType::kPasswords}));
-
-  // Signout, and then signin again explicitly.
-  signin::ClearPrimaryAccount(GetIdentityManager());
-  AccountInfo primary_account_info = signin::MakePrimaryAccountAvailable(
-      GetIdentityManager(), kMainGmailEmail, signin::ConsentLevel::kSignin);
-  EXPECT_TRUE(profile->GetPrefs()->GetBoolean(prefs::kExplicitBrowserSignin));
-
-  // Account storage is now enabled.
-  account_storage_status = GetAccountStorageStatus();
-  EXPECT_TRUE(account_storage_status.user_selectable_type_set.HasAll(
-      {syncer::UserSelectableType::kAutofill,
-       syncer::UserSelectableType::kPasswords}));
-
-  // Cookie migration is done.
-  EXPECT_TRUE(profile->GetPrefs()->GetBoolean(
-      prefs::kCookieClearOnExitMigrationNoticeComplete));
-}
-
-// Checks that migration handles Cookie clear on exit and sync toggles.
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninBrowserTest,
-                       PRE_MigrationWithSettings) {
-  Profile* profile = browser()->profile();
-  signin::AccountAvailabilityOptionsBuilder builder;
-  signin::MakeAccountAvailable(
-      GetIdentityManager(),
-      builder.AsPrimary(signin::ConsentLevel::kSync).Build(kMainGmailEmail));
-  ASSERT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSync);
-
-  ASSERT_FALSE(profile->GetPrefs()->GetBoolean(prefs::kExplicitBrowserSignin));
-
-  // Set cookie clear on exit, and set addresses and password sync to OFF.
-  content_settings::CookieSettings* settings =
-      CookieSettingsFactory::GetForProfile(profile).get();
-  settings->SetDefaultCookieSetting(CONTENT_SETTING_SESSION_ONLY);
-  syncer::SyncPrefs(profile->GetPrefs())
-      .SetSelectedTypesForSyncingUser(
-          /*keep_everything_synced=*/false,
-          /*registered_types=*/syncer::UserSelectableTypeSet::All(),
-          /*selected_types=*/{});
-
-  AccountStorageStatus account_storage_status = GetAccountStorageStatus();
-  EXPECT_FALSE(account_storage_status.autofill_sync_toggle_available);
-  EXPECT_FALSE(account_storage_status.user_selectable_type_set.HasAny(
-      {syncer::UserSelectableType::kAutofill,
-       syncer::UserSelectableType::kPasswords}));
-}
-
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninBrowserTest, MigrationWithSettings) {
-  Profile* profile = browser()->profile();
-  // The user is still signed in implicitly.
-  ASSERT_EQ(signin::GetPrimaryAccountConsentLevel(GetIdentityManager()),
-            signin::ConsentLevel::kSync);
-  ASSERT_TRUE(gaia::AreEmailsSame(
-      GetIdentityManager()
-          ->GetPrimaryAccountInfo(signin::ConsentLevel::kSync)
-          .email,
-      kMainGmailEmail));
-  ASSERT_FALSE(profile->GetPrefs()->GetBoolean(prefs::kExplicitBrowserSignin));
-
-  // Account storage was not enabled yet.
-  AccountStorageStatus account_storage_status = GetAccountStorageStatus();
-  EXPECT_FALSE(account_storage_status.user_selectable_type_set.HasAny(
-      {syncer::UserSelectableType::kAutofill,
-       syncer::UserSelectableType::kPasswords}));
-
-  // Signout, and then signin again explicitly.
-  signin::ClearPrimaryAccount(GetIdentityManager());
-  AccountInfo primary_account_info = signin::MakePrimaryAccountAvailable(
-      GetIdentityManager(), kMainGmailEmail, signin::ConsentLevel::kSignin);
-  EXPECT_TRUE(profile->GetPrefs()->GetBoolean(prefs::kExplicitBrowserSignin));
-
-  // Account storage is not enabled, because Sync settings were carried over.
-  account_storage_status = GetAccountStorageStatus();
-  EXPECT_FALSE(account_storage_status.user_selectable_type_set.HasAny(
-      {syncer::UserSelectableType::kAutofill,
-       syncer::UserSelectableType::kPasswords}));
-
-  // Cookie migration is not done, because there is clear on exit.
-  content_settings::CookieSettings* settings =
-      CookieSettingsFactory::GetForProfile(profile).get();
-  EXPECT_EQ(CONTENT_SETTING_SESSION_ONLY, settings->GetDefaultCookieSetting());
-  EXPECT_FALSE(profile->GetPrefs()->GetBoolean(
-      prefs::kCookieClearOnExitMigrationNoticeComplete));
-
-  // Allow cookies to trigger the migration.
-  settings->SetDefaultCookieSetting(CONTENT_SETTING_ALLOW);
-  EXPECT_TRUE(profile->GetPrefs()->GetBoolean(
-      prefs::kCookieClearOnExitMigrationNoticeComplete));
-}
-
-// Signin implicitlty, Dice Signin.
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninBrowserTest,
-                       PRE_DiceUserMigratedClearsCookie) {
-  signin::MakeAccountAvailable(
-      GetIdentityManager(),
-      signin::AccountAvailabilityOptionsBuilder()
-          .AsPrimary(signin::ConsentLevel::kSignin)
-          // `ACCESS_POINT_WEB_SIGNIN` is not explicit before the migration.
-          .WithAccessPoint(signin_metrics::AccessPoint::ACCESS_POINT_WEB_SIGNIN)
-          .Build(kMainGmailEmail));
-  // Set the SAPISID cookie so that its deletion can be detected later.
-  // Set a max-age so that it's persisted on disk.
-  std::string gaia_cookie = base::StrCat(
-      {GaiaConstants::kGaiaSigninCookieName, "=foo; secure; max-age=1000"});
-  content::SetCookie(browser()->profile(), GURL("https://google.com/"),
-                     gaia_cookie);
-  ASSERT_TRUE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
-  ASSERT_FALSE(browser()->profile()->GetPrefs()->GetBoolean(
-      prefs::kExplicitBrowserSignin));
-}
-
-// Dice Signin with `switches::kExplicitBrowserSigninUIOnDesktop` enabled.
-IN_PROC_BROWSER_TEST_F(DiceExplicitSigninBrowserTest,
-                       DiceUserMigratedClearsCookie) {
-  Profile* profile = browser()->profile();
-  // The user is still signed in implicitly.
-  ASSERT_TRUE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
-  ASSERT_TRUE(gaia::AreEmailsSame(
-      GetIdentityManager()
-          ->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin)
-          .email,
-      kMainGmailEmail));
-  ASSERT_FALSE(profile->GetPrefs()->GetBoolean(prefs::kExplicitBrowserSignin));
-
-  content::DeleteCookies(profile, network::mojom::CookieDeletionFilter());
-
-  // User should be signed out.
-  EXPECT_FALSE(
-      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+  // History sync is enabled, without showing the history sync optin screen.
+  auto* sync_service =
+      SyncServiceFactory::GetForProfile(browser()->GetProfile());
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kHistory));
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kTabs));
+  EXPECT_TRUE(sync_service->GetUserSettings()->GetSelectedTypes().Has(
+      syncer::UserSelectableType::kSavedTabGroups));
+  EXPECT_EQ(nullptr, HistorySyncOptinServiceFactory::GetForProfile(
+                         browser()->GetProfile())
+                         ->GetHistorySyncOptinHelperForTesting());
+  EXPECT_FALSE(SigninViewController::From(browser())->ShowsModalDialog());
 }
 
 class DiceBrowserTestWithExplicitSignin : public DiceBrowserTest {
  public:
   // Sets the user choice for Chrome Signin on `main_email_`.
   void SetChromeSigninChoice(ChromeSigninUserChoice choice) {
-    SigninPrefs(*browser()->profile()->GetPrefs())
+    SigninPrefs(*browser()->GetProfile()->GetPrefs())
         .SetChromeSigninInterceptionUserChoice(
             signin::GetTestGaiaIdForEmail(main_email_), choice);
   }
@@ -1719,10 +2216,6 @@ class DiceBrowserTestWithExplicitSignin : public DiceBrowserTest {
     SendRefreshTokenResponse();
     WaitForReconcilorUnblockedCount(1);
   }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_{
-      switches::kExplicitBrowserSigninUIOnDesktop};
 };
 
 IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithExplicitSignin,
@@ -1781,12 +2274,10 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithExplicitSignin,
       GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
 }
 
+// TODO(crbug.com/580414545): Re-enable this test.
 IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithExplicitSignin,
-                       SigninWithChoiceRemembered_Signin) {
+                       DISABLED_SigninWithChoiceRemembered_Signin) {
   base::HistogramTester histogram_tester;
-
-  PrefService* prefs = browser()->profile()->GetPrefs();
-  ASSERT_FALSE(prefs->GetBoolean(prefs::kExplicitBrowserSignin));
 
   // Simulates a previous choice done with Always sign in.
   SetChromeSigninChoice(ChromeSigninUserChoice::kSignin);
@@ -1796,18 +2287,137 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithExplicitSignin,
   EXPECT_TRUE(
       GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
   histogram_tester.ExpectUniqueSample(
+      "Signin.SignIn.Offered",
+      signin_metrics::AccessPoint::kSigninChoiceRemembered, 1);
+  histogram_tester.ExpectUniqueSample(
+      "Signin.SignIn.Started",
+      signin_metrics::AccessPoint::kSigninChoiceRemembered, 1);
+  histogram_tester.ExpectUniqueSample(
       "Signin.SignIn.Completed",
-      signin_metrics::AccessPoint::ACCESS_POINT_SIGNIN_CHOICE_REMEMBERED, 1);
-  // Should still count as an explicit sign in since the choice was explicit
-  // set.
-  EXPECT_TRUE(prefs->GetBoolean(prefs::kExplicitBrowserSignin));
+      signin_metrics::AccessPoint::kSigninChoiceRemembered, 1);
+}
+
+// TODO(crbug.com/580414545): Re-enable this test.
+IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithExplicitSignin,
+                       DISABLED_AutoSigninWhenAccountAllowedByPattern) {
+  g_browser_process->local_state()->SetString(
+      prefs::kGoogleServicesUsernamePattern, ".*@gmail.com");
+
+  SetChromeSigninChoice(ChromeSigninUserChoice::kSignin);
+  SimulateWebSigninMainAccount();
+
+  EXPECT_EQ(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin),
+      true);
+  // In auto signin, we don't show a modal, just fail silently
+  EXPECT_EQ(SigninViewController::From(browser())->ShowsModalDialog(), false);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    DiceBrowserTestWithExplicitSignin,
+    SigninDisallowedWithSilentFailureWhenAccountNotAllowedByPattern) {
+  g_browser_process->local_state()->SetString(
+      prefs::kGoogleServicesUsernamePattern, ".*@restricted.com");
+
+  SetChromeSigninChoice(ChromeSigninUserChoice::kSignin);
+  SimulateWebSigninMainAccount();
+
+  EXPECT_EQ(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin),
+      false);
+  // In auto signin, we don't show a modal, just fail silently
+  EXPECT_EQ(SigninViewController::From(browser())->ShowsModalDialog(), false);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    DiceBrowserTestWithExplicitSignin,
+    SetPrimaryAccountAfterEnableSyncWhenAccountAllowedByPattern) {
+  g_browser_process->local_state()->SetString(
+      prefs::kGoogleServicesUsernamePattern, ".*@gmail.com");
+
+  // Signin using the Chrome Sync endpoint.
+  signin_metrics::AccessPoint access_point =
+      signin_metrics::AccessPoint::kSettings;
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+      access_point,
+      signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+      /*email_hint=*/std::string());
+
+  SendRefreshTokenResponse();
+  SendEnableSyncResponse();
+  WaitForSigninSucceeded();
+
+  EXPECT_EQ(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin),
+      true);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    DiceBrowserTestWithExplicitSignin,
+    NoPrimaryAccountChangeAfterEnableSyncWhenAccountDisallowedByPattern) {
+  g_browser_process->local_state()->SetString(
+      prefs::kGoogleServicesUsernamePattern, ".*@restricted.com");
+
+  // Signin using the Chrome Sync endpoint.
+  signin_metrics::AccessPoint access_point =
+      signin_metrics::AccessPoint::kSettings;
+  SigninViewController::From(browser())->ShowEnableHistorySyncTab(
+      access_point,
+      signin_metrics::PromoAction::PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT,
+      /*email_hint=*/std::string());
+
+  // Receive token.
+  SendRefreshTokenResponse();
+
+  base::test::TestFuture<Profile*, content::WebContents*, const SigninUIError&>
+      show_signin_error_future;
+  DiceTabHelper::FromWebContents(
+      browser()->GetTabStripModel()->GetActiveWebContents())
+      ->UpdateSigninErrorCallback(
+          show_signin_error_future.GetRepeatingCallback());
+
+  // Receive ENABLE_SYNC.
+  SendEnableSyncResponse();
+
+  std::ignore = show_signin_error_future.Wait();
+
+  EXPECT_EQ(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin),
+      false);
+}
+
+class DiceBrowserTestWithAutoAcceptFlag
+    : public DiceBrowserTestWithExplicitSignin {
+ public:
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    DiceBrowserTestWithExplicitSignin::SetUpCommandLine(command_line);
+    command_line->AppendSwitch(switches::kBrowserSigninAutoAccept);
+  }
+};
+
+IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithAutoAcceptFlag, AutoSignin) {
+  base::HistogramTester histogram_tester;
+
+  SimulateWebSigninMainAccount();
+
+  EXPECT_TRUE(
+      GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
+  histogram_tester.ExpectUniqueSample(
+      "Signin.SignIn.Completed",
+      signin_metrics::AccessPoint::kSigninChoiceRemembered, 1);
+
+  // Expect that metrics related to the browser signin stage are not recorded
+  // for the web sigin case.
+  histogram_tester.ExpectTotalCount(
+      "Signin.SigninManager.SetPrimaryAccountSigninInStage", 0);
 }
 
 class DiceBrowserTestWithChromeSigninIPH
-    : public InteractiveFeaturePromoTestT<DiceBrowserTestWithExplicitSignin> {
+    : public InteractiveFeaturePromoTestMixin<
+          DiceBrowserTestWithExplicitSignin> {
  public:
   DiceBrowserTestWithChromeSigninIPH()
-      : InteractiveFeaturePromoTestT(UseDefaultTrackerAllowingPromos(
+      : InteractiveFeaturePromoTestMixin(UseDefaultTrackerAllowingPromos(
             {feature_engagement::
                  kIPHExplicitBrowserSigninPreferenceRememberedFeature})) {}
 
@@ -1817,10 +2427,12 @@ class DiceBrowserTestWithChromeSigninIPH
             signin::ConsentLevel::kSignin);
     AccountInfo account_info =
         GetIdentityManager()->FindExtendedAccountInfo(core_account_info);
-    account_info.full_name = "First Last";
-    account_info.given_name = "First";
-    account_info.hosted_domain = kNoHostedDomainFound;
-    account_info.picture_url = "https://example.com";
+    account_info = AccountInfo::Builder(account_info)
+                       .SetFullName("First Last")
+                       .SetGivenName("First")
+                       .SetHostedDomain(std::string())
+                       .SetAvatarUrl("https://example.com")
+                       .Build();
     signin::UpdateAccountInfoForAccount(GetIdentityManager(), account_info);
   }
 
@@ -1831,9 +2443,10 @@ class DiceBrowserTestWithChromeSigninIPH
             user_education::HelpBubbleView::kHelpBubbleElementIdForTesting),
         CheckResult(
             [this]() {
-              return browser()->window()->IsFeaturePromoActive(
-                  feature_engagement::
-                      kIPHExplicitBrowserSigninPreferenceRememberedFeature);
+              return BrowserUserEducationInterface::From(browser())
+                  ->IsFeaturePromoActive(
+                      feature_engagement::
+                          kIPHExplicitBrowserSigninPreferenceRememberedFeature);
             },
             false));
   }
@@ -1867,7 +2480,7 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithChromeSigninIPH,
       GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
   histogram_tester.ExpectUniqueSample(
       "Signin.SignIn.Completed",
-      signin_metrics::AccessPoint::ACCESS_POINT_SIGNIN_CHOICE_REMEMBERED, 1);
+      signin_metrics::AccessPoint::kSigninChoiceRemembered, 1);
 
   CoreAccountInfo core_account_info =
       GetIdentityManager()->GetPrimaryAccountInfo(
@@ -1876,16 +2489,17 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithChromeSigninIPH,
       GetIdentityManager()->FindExtendedAccountInfo(core_account_info);
 
   // IPH not showing yet, waiting for the name.
-  ASSERT_TRUE(account_info.given_name.empty());
-  EXPECT_FALSE(browser()->window()->IsFeaturePromoActive(
-      feature_engagement::
-          kIPHExplicitBrowserSigninPreferenceRememberedFeature));
+  ASSERT_FALSE(account_info.GetGivenName().has_value());
+  EXPECT_FALSE(
+      BrowserUserEducationInterface::From(browser())->IsFeaturePromoActive(
+          feature_engagement::
+              kIPHExplicitBrowserSigninPreferenceRememberedFeature));
 
   // IPH shown after receiving the name.
   SimulateExtendedAccountInfoFetched();
-  EXPECT_TRUE(browser()->window()->IsFeaturePromoActive(
-      feature_engagement::
-          kIPHExplicitBrowserSigninPreferenceRememberedFeature));
+  RunTestSequence(
+      WaitForPromo(feature_engagement::
+                       kIPHExplicitBrowserSigninPreferenceRememberedFeature));
 
   // Sign-in once more, the IPH is not shown again.
   CloseIPH();
@@ -1895,11 +2509,12 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithChromeSigninIPH,
       GetIdentityManager()->HasPrimaryAccount(signin::ConsentLevel::kSignin));
   histogram_tester.ExpectUniqueSample(
       "Signin.SignIn.Completed",
-      signin_metrics::AccessPoint::ACCESS_POINT_SIGNIN_CHOICE_REMEMBERED, 2);
+      signin_metrics::AccessPoint::kSigninChoiceRemembered, 2);
   SimulateExtendedAccountInfoFetched();
-  EXPECT_FALSE(browser()->window()->IsFeaturePromoActive(
-      feature_engagement::
-          kIPHExplicitBrowserSigninPreferenceRememberedFeature));
+  EXPECT_FALSE(
+      BrowserUserEducationInterface::From(browser())->IsFeaturePromoActive(
+          feature_engagement::
+              kIPHExplicitBrowserSigninPreferenceRememberedFeature));
 
   // The IPH can be reshown two weeks after the signout.
   RunTestSequence(AdvanceTime(kIPHReshowDelay));
@@ -1907,20 +2522,21 @@ IN_PROC_BROWSER_TEST_F(DiceBrowserTestWithChromeSigninIPH,
   SimulateWebSigninMainAccount();
   SimulateExtendedAccountInfoFetched();
   // IPH does not reshow yet, because the delay was before the signout event.
-  EXPECT_FALSE(browser()->window()->IsFeaturePromoActive(
-      feature_engagement::
-          kIPHExplicitBrowserSigninPreferenceRememberedFeature));
+  EXPECT_FALSE(
+      BrowserUserEducationInterface::From(browser())->IsFeaturePromoActive(
+          feature_engagement::
+              kIPHExplicitBrowserSigninPreferenceRememberedFeature));
   SignoutAndResetState();
   // Wait 2 weeks after the signout event (by overriding the last signout date).
-  SigninPrefs(*browser()->profile()->GetPrefs())
+  SigninPrefs(*browser()->GetProfile()->GetPrefs())
       .SetChromeLastSignoutTime(core_account_info.gaia,
                                 base::Time::Now() - kIPHReshowDelay);
   SimulateWebSigninMainAccount();
   SimulateExtendedAccountInfoFetched();
   // IPH can now show again.
-  EXPECT_TRUE(browser()->window()->IsFeaturePromoActive(
-      feature_engagement::
-          kIPHExplicitBrowserSigninPreferenceRememberedFeature));
+  RunTestSequence(
+      WaitForPromo(feature_engagement::
+                       kIPHExplicitBrowserSigninPreferenceRememberedFeature));
 }
 
 // This test is not specifically related to DICE, but it extends
@@ -1932,17 +2548,12 @@ class DiceManageAccountBrowserTest : public DiceBrowserTest {
         // Skip showing the error message box to avoid freezing the main thread.
         skip_message_box_auto_reset_(
             &chrome::internal::g_should_skip_message_box_for_test,
-            true),
-        // Force the policy component to prohibit clearing the primary account
-        // even when the policy core component is not initialized.
-        prohibit_sigout_auto_reset_(
-            &policy::internal::g_force_prohibit_signout_for_tests,
             true) {}
 
   void SetUp() override {
 #if BUILDFLAG(IS_WIN)
     // Shortcut deletion delays tests shutdown on Win-7 and results in time out.
-    // See crbug.com/1073451.
+    // See crbug.com/40686320.
     AppShortcutManager::SuppressShortcutsForTesting();
 #endif
     DiceBrowserTest::SetUp();
@@ -1950,7 +2561,6 @@ class DiceManageAccountBrowserTest : public DiceBrowserTest {
 
  protected:
   base::AutoReset<bool> skip_message_box_auto_reset_;
-  base::AutoReset<bool> prohibit_sigout_auto_reset_;
   unsigned int number_of_profiles_added_ = 0;
 };
 
@@ -1961,32 +2571,45 @@ IN_PROC_BROWSER_TEST_F(DiceManageAccountBrowserTest,
   // Ensure that there are not deleted profiles before running this test.
   PrefService* local_state = g_browser_process->local_state();
   DCHECK(local_state);
-  const base::Value::List& deleted_profiles =
+  const base::ListValue& deleted_profiles =
       local_state->GetList(prefs::kProfilesDeleted);
   ASSERT_TRUE(deleted_profiles.empty());
 
   // Sign the profile in.
-  SetupSignedInAccounts(signin::ConsentLevel::kSync);
+  ASSERT_NO_FATAL_FAILURE(SetupSignedInAccounts());
+  enterprise_util::SetUserAcceptedAccountManagement(browser()->GetProfile(),
+                                                    true);
 
   // Prohibit sign-in on next start-up.
-  browser()->profile()->GetPrefs()->SetBoolean(
+  browser()->GetProfile()->GetPrefs()->SetBoolean(
       prefs::kSigninAllowedOnNextStartup, false);
 }
 
 IN_PROC_BROWSER_TEST_F(DiceManageAccountBrowserTest,
                        ClearManagedProfileOnStartup) {
-  // Initial profile should have been deleted as sign-in and sign out were no
-  // longer allowed.
   PrefService* local_state = g_browser_process->local_state();
   DCHECK(local_state);
-  const base::Value::List& deleted_profiles =
+
+  // Initial profile should have been deleted as sign-in and sign out were no
+  // longer allowed. If the profile has not yet been deleted, wait for the pref
+  // to be updated.
+  if (local_state->GetList(prefs::kProfilesDeleted).empty()) {
+    base::RunLoop run_loop;
+    PrefChangeRegistrar pref_registrar;
+    pref_registrar.Init(local_state);
+    // Quit the run loop when the 'kProfilesDeleted' pref changes.
+    pref_registrar.Add(prefs::kProfilesDeleted, run_loop.QuitClosure());
+    run_loop.Run();
+  }
+
+  const base::ListValue& deleted_profiles =
       local_state->GetList(prefs::kProfilesDeleted);
   EXPECT_EQ(1U, deleted_profiles.size());
 
   content::RunAllTasksUntilIdle();
 
   // Verify that there is an active profile.
-  Profile* initial_profile = browser()->profile();
+  Profile* initial_profile = browser()->GetProfile();
   EXPECT_EQ(1U, g_browser_process->profile_manager()->GetNumberOfProfiles());
   EXPECT_EQ(g_browser_process->profile_manager()->GetLastUsedProfile(),
             initial_profile);

@@ -7,17 +7,20 @@
 #include <memory>
 #include <utility>
 
+#include "ash/constants/ash_features.h"
 #include "base/check_deref.h"
 #include "base/check_op.h"
 #include "base/functional/bind.h"
-#include "base/memory/singleton.h"
+#include "base/no_destructor.h"
 #include "base/time/default_clock.h"
 #include "base/time/default_tick_clock.h"
 #include "base/time/tick_clock.h"
 #include "chrome/browser/ash/app_list/search/essential_search/essential_search_manager.h"
-#include "chrome/browser/ash/crosapi/browser_manager.h"
+#include "chrome/browser/ash/boot_times_recorder/boot_times_recorder.h"
 #include "chrome/browser/ash/login/saml/in_session_password_change_manager.h"
 #include "chrome/browser/ash/login/session/chrome_session_manager.h"
+#include "chrome/browser/ash/login/session/session_manager_delegate_impl.h"
+#include "chrome/browser/ash/login/users/account_id_annotator.h"
 #include "chrome/browser/ash/login/users/avatar/user_image_manager_registry.h"
 #include "chrome/browser/ash/login/users/policy_user_manager_controller.h"
 #include "chrome/browser/ash/login/users/profile_user_manager_controller.h"
@@ -26,8 +29,8 @@
 #include "chrome/browser/ash/net/secure_dns_manager.h"
 #include "chrome/browser/ash/net/system_proxy_manager.h"
 #include "chrome/browser/ash/policy/core/browser_policy_connector_ash.h"
+#include "chrome/browser/ash/policy/core/device_attributes_impl.h"
 #include "chrome/browser/ash/profiles/profile_helper.h"
-#include "chrome/browser/ash/scheduler_config/scheduler_configuration_manager.h"
 #include "chrome/browser/ash/settings/cros_settings_holder.h"
 #include "chrome/browser/ash/system/automatic_reboot_manager.h"
 #include "chrome/browser/ash/system/device_disabling_manager.h"
@@ -37,21 +40,40 @@
 #include "chrome/browser/ash/system/timezone_util.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/component_updater/metadata_table_chromeos.h"
+#include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
 #include "chrome/browser/policy/profile_policy_connector.h"
+#include "chrome/browser/prefs/session_startup_pref.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_io_data.h"
+#include "chrome/browser/sessions/session_restore.h"
+#include "chrome/browser/sessions/session_service_utils.h"
+#include "chrome/browser/signin/identity_manager_factory.h"
+#include "chrome/browser/sync/device_info_sync_service_factory.h"
+#include "chrome/browser/ui/browser_window.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
+#include "chrome/browser/ui/startup/startup_browser_creator.h"
 #include "chrome/common/chrome_switches.h"
 #include "chromeos/ash/components/account_manager/account_manager_factory.h"
+#include "chromeos/ash/components/auto_sign_out/auto_sign_out_service.h"
+#include "chromeos/ash/components/browser_context_helper/annotated_account_id.h"
 #include "chromeos/ash/components/browser_context_helper/browser_context_flusher.h"
 #include "chromeos/ash/components/dbus/debug_daemon/debug_daemon_client.h"
-#include "chromeos/ash/components/geolocation/simple_geolocation_provider.h"
+#include "chromeos/ash/components/geolocation/system_location_provider.h"
 #include "chromeos/ash/components/login/login_state/login_state.h"
 #include "chromeos/ash/components/policy/restriction_schedule/device_restriction_schedule_controller.h"
-#include "chromeos/ash/components/policy/restriction_schedule/device_restriction_schedule_controller_delegate_impl.h"
 #include "chromeos/ash/components/settings/cros_settings.h"
+#include "chromeos/ash/components/system/scheduler_configuration_manager_base.h"
 #include "chromeos/ash/components/timezone/timezone_resolver.h"
+#include "components/custom_handlers/protocol_handler_registry.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
 #include "components/keyed_service/content/browser_context_keyed_service_shutdown_notifier_factory.h"
+#include "components/prefs/pref_service.h"
+#include "components/session_manager/core/session.h"
 #include "components/session_manager/core/session_manager.h"
+#include "components/sync/base/command_line_switches.h"
+#include "components/user_manager/multi_user/multi_user_sign_in_policy_controller.h"
 #include "components/user_manager/user_manager.h"
 #include "components/user_manager/user_manager_impl.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
@@ -59,6 +81,7 @@
 #include "services/service_manager/public/cpp/binder_registry.h"
 #include "services/service_manager/public/cpp/interface_provider.h"
 #include "services/service_manager/public/cpp/service.h"
+#include "ui/base/page_transition_types.h"
 
 namespace {
 
@@ -66,8 +89,9 @@ class PrimaryProfileServicesShutdownNotifierFactory
     : public BrowserContextKeyedServiceShutdownNotifierFactory {
  public:
   static PrimaryProfileServicesShutdownNotifierFactory* GetInstance() {
-    return base::Singleton<
-        PrimaryProfileServicesShutdownNotifierFactory>::get();
+    static base::NoDestructor<PrimaryProfileServicesShutdownNotifierFactory>
+        instance;
+    return instance.get();
   }
 
   PrimaryProfileServicesShutdownNotifierFactory(
@@ -76,13 +100,18 @@ class PrimaryProfileServicesShutdownNotifierFactory
       const PrimaryProfileServicesShutdownNotifierFactory&) = delete;
 
  private:
-  friend struct base::DefaultSingletonTraits<
-      PrimaryProfileServicesShutdownNotifierFactory>;
+  friend base::NoDestructor<PrimaryProfileServicesShutdownNotifierFactory>;
 
   PrimaryProfileServicesShutdownNotifierFactory()
       : BrowserContextKeyedServiceShutdownNotifierFactory(
-            "PrimaryProfileServices") {}
-  ~PrimaryProfileServicesShutdownNotifierFactory() override {}
+            "PrimaryProfileServices") {
+    DependsOn(DeviceInfoSyncServiceFactory::GetInstance());
+    // InSessionPasswordChangeManager holds the IdentityManager and is torn
+    // down from this notifier, so it must fire before the IdentityManager is
+    // destroyed.
+    DependsOn(IdentityManagerFactory::GetInstance());
+  }
+  ~PrimaryProfileServicesShutdownNotifierFactory() override = default;
 };
 
 }  // namespace
@@ -98,11 +127,11 @@ BrowserProcessPlatformPart::~BrowserProcessPlatformPart() {
 }
 
 void BrowserProcessPlatformPart::InitializeAutomaticRebootManager() {
-  DCHECK(!automatic_reboot_manager_);
+  CHECK(!automatic_reboot_manager_, base::NotFatalUntil::M163);
 
   automatic_reboot_manager_ =
       std::make_unique<ash::system::AutomaticRebootManager>(
-          base::DefaultClock::GetInstance(),
+          g_browser_process->local_state(), base::DefaultClock::GetInstance(),
           base::DefaultTickClock::GetInstance());
 }
 
@@ -111,11 +140,13 @@ void BrowserProcessPlatformPart::ShutdownAutomaticRebootManager() {
 }
 
 void BrowserProcessPlatformPart::InitializeUserManager() {
-  DCHECK(!user_manager_);
+  CHECK(!user_manager_, base::NotFatalUntil::M163);
   CHECK(session_manager_);
+  auto* local_state = g_browser_process->local_state();
   user_manager_ = std::make_unique<user_manager::UserManagerImpl>(
-      std::make_unique<ash::UserManagerDelegateImpl>(),
-      g_browser_process->local_state(), ash::CrosSettings::Get());
+      std::make_unique<ash::UserManagerDelegateImpl>(), local_state);
+  account_id_annotator_ = std::make_unique<ash::AccountIdAnnotator>(
+      g_browser_process->profile_manager(), user_manager_.get());
   profile_user_manager_controller_ =
       std::make_unique<ash::ProfileUserManagerController>(
           g_browser_process->profile_manager(), user_manager_.get());
@@ -123,10 +154,17 @@ void BrowserProcessPlatformPart::InitializeUserManager() {
       std::make_unique<ash::PolicyUserManagerController>(
           user_manager_.get(), ash::CrosSettings::Get(),
           ash::DeviceSettingsService::Get(),
-          browser_policy_connector_ash()->GetMinimumVersionPolicyHandler());
+          browser_policy_connector_ash()->GetMinimumVersionPolicyHandler(),
+          browser_policy_connector_ash()->GetDeviceLocalAccountPolicyService());
   user_image_manager_registry_ =
-      std::make_unique<ash::UserImageManagerRegistry>(user_manager_.get());
+      std::make_unique<ash::UserImageManagerRegistry>(
+          g_browser_process->local_state(),
+          g_browser_process->shared_url_loader_factory(), user_manager_.get());
+  multi_user_sign_in_policy_controller_ =
+      std::make_unique<user_manager::MultiUserSignInPolicyController>(
+          local_state, user_manager_.get());
   session_manager_->OnUserManagerCreated(user_manager_.get());
+  chrome_session_manager_->OnUserManagerCreated(user_manager_.get());
   // LoginState and DeviceCloudPolicyManager outlives UserManager, so on
   // their initialization, there's no way to start observing UserManager.
   // This is the earliest timing to do so.
@@ -156,35 +194,35 @@ void BrowserProcessPlatformPart::DestroyUserManager() {
     login_state->OnUserManagerWillBeDestroyed(user_manager_.get());
   }
 
+  multi_user_sign_in_policy_controller_.reset();
   user_image_manager_registry_.reset();
   profile_user_manager_controller_.reset();
+  account_id_annotator_.reset();
   user_manager_.reset();
 }
 
 void BrowserProcessPlatformPart::
     InitializeDeviceRestrictionScheduleController() {
-  device_restriction_schedule_controller_delegate_impl_ = std::make_unique<
-      policy::DeviceRestrictionScheduleControllerDelegateImpl>();
   device_restriction_schedule_controller_ =
-      std::make_unique<policy::DeviceRestrictionScheduleController>(
-          *device_restriction_schedule_controller_delegate_impl_,
+      policy::DeviceRestrictionScheduleController::Create(
           CHECK_DEREF(g_browser_process->local_state()));
 }
 
 void BrowserProcessPlatformPart::ShutdownDeviceRestrictionScheduleController() {
   device_restriction_schedule_controller_.reset();
-  device_restriction_schedule_controller_delegate_impl_.reset();
 }
 
 void BrowserProcessPlatformPart::InitializeDeviceDisablingManager() {
-  DCHECK(!device_disabling_manager_);
+  CHECK(!device_disabling_manager_, base::NotFatalUntil::M163);
 
   device_disabling_manager_delegate_ =
       std::make_unique<ash::system::DeviceDisablingManagerDefaultDelegate>();
   device_disabling_manager_ =
       std::make_unique<ash::system::DeviceDisablingManager>(
+          g_browser_process->local_state(), browser_policy_connector_ash(),
+          device_restriction_schedule_controller_.get(),
           device_disabling_manager_delegate_.get(), ash::CrosSettings::Get(),
-          user_manager::UserManager::Get());
+          session_manager::SessionManager::Get());
   device_disabling_manager_->Init();
 }
 
@@ -194,11 +232,24 @@ void BrowserProcessPlatformPart::ShutdownDeviceDisablingManager() {
 }
 
 void BrowserProcessPlatformPart::InitializeSessionManager() {
+  CHECK(ash::BootTimesRecorder::GetIfCreated());
   CHECK(!session_manager_);
-  session_manager_ = std::make_unique<ash::ChromeSessionManager>();
+  CHECK(!chrome_session_manager_);
+  session_manager_ = std::make_unique<session_manager::SessionManager>(
+      std::make_unique<ash::SessionManagerDelegateImpl>());
+  chrome_session_manager_ = std::make_unique<ash::ChromeSessionManager>(
+      g_browser_process->local_state(), browser_policy_connector_ash(),
+      session_manager_.get());
+  // Registers BootTimesRecorder as an observer *after* ChromeSessionManager
+  // creation to include ChromeSessionManager operations in UserLoggedIn
+  // metrics. ChromeSessionManager registers itself as an observer, too,
+  // in its constructor. The order of observers guarantees the measurement.
+  session_manager_->AddObserver(ash::BootTimesRecorder::Get());
 }
 
 void BrowserProcessPlatformPart::ShutdownSessionManager() {
+  session_manager_->RemoveObserver(ash::BootTimesRecorder::Get());
+  chrome_session_manager_.reset();
   session_manager_.reset();
 }
 
@@ -217,7 +268,7 @@ void BrowserProcessPlatformPart::InitializeComponentManager() {
     return;
   }
 
-  DCHECK(!component_manager_ash_);
+  CHECK(!component_manager_ash_, base::NotFatalUntil::M163);
   component_manager_ash_ =
       base::MakeRefCounted<component_updater::CrOSComponentInstaller>(
           std::make_unique<component_updater::MetadataTable>(
@@ -237,9 +288,9 @@ void BrowserProcessPlatformPart::ShutdownComponentManager() {
 }
 
 void BrowserProcessPlatformPart::InitializeSchedulerConfigurationManager() {
-  DCHECK(!scheduler_configuration_manager_);
+  CHECK(!scheduler_configuration_manager_, base::NotFatalUntil::M163);
   scheduler_configuration_manager_ =
-      std::make_unique<ash::SchedulerConfigurationManager>(
+      ash::SchedulerConfigurationManagerBase::Create(
           ash::DebugDaemonClient::Get(), g_browser_process->local_state());
 }
 
@@ -248,7 +299,7 @@ void BrowserProcessPlatformPart::ShutdownSchedulerConfigurationManager() {
 }
 
 void BrowserProcessPlatformPart::InitializeAshProxyMonitor() {
-  DCHECK(!ash_proxy_monitor_);
+  CHECK(!ash_proxy_monitor_, base::NotFatalUntil::M163);
   ash_proxy_monitor_ = std::make_unique<ash::AshProxyMonitor>(
       g_browser_process->local_state(), g_browser_process->profile_manager());
 }
@@ -259,15 +310,17 @@ void BrowserProcessPlatformPart::ShutdownAshProxyMonitor() {
 
 void BrowserProcessPlatformPart::InitializePrimaryProfileServices(
     Profile* primary_profile) {
-  DCHECK(primary_profile);
+  CHECK(primary_profile, base::NotFatalUntil::M163);
 
-  DCHECK(!essential_search_manager_);
+  CHECK(!essential_search_manager_, base::NotFatalUntil::M163);
   essential_search_manager_ =
       app_list::EssentialSearchManager::Create(primary_profile);
 
-  DCHECK(!in_session_password_change_manager_);
+  CHECK(!in_session_password_change_manager_, base::NotFatalUntil::M163);
   in_session_password_change_manager_ =
-      ash::InSessionPasswordChangeManager::CreateIfEnabled(primary_profile);
+      ash::InSessionPasswordChangeManager::CreateIfEnabled(
+          g_browser_process->local_state(), primary_profile,
+          IdentityManagerFactory::GetForProfile(primary_profile));
 
   primary_profile_shutdown_subscription_ =
       PrimaryProfileServicesShutdownNotifierFactory::GetInstance()
@@ -281,12 +334,33 @@ void BrowserProcessPlatformPart::InitializePrimaryProfileServices(
         primary_profile);
   }
 
+  // The current sesison may be guest session, where the Profile is
+  // an OTR one. Take the original profile for the case.
+  auto* user = user_manager::UserManager::Get()->FindUserAndModify(CHECK_DEREF(
+      ash::AnnotatedAccountId::Get(primary_profile->GetOriginalProfile())));
   secure_dns_manager_ = std::make_unique<ash::SecureDnsManager>(
-      g_browser_process->local_state(), primary_profile->GetPrefs(),
+      g_browser_process->local_state(),
+      std::make_unique<policy::DeviceAttributesImpl>(
+          browser_policy_connector_ash()),
+      CHECK_DEREF(user),
       primary_profile->GetProfilePolicyConnector()->IsManaged());
+
+  if (ash::features::IsAutoSignOutEnabled() &&
+      primary_profile->IsRegularProfile() && syncer::IsSyncAllowedByFlag()) {
+    PrefService* prefs = primary_profile->GetPrefs();
+    // AutoSignOutService is tied to the primary user profile and it's
+    // destroyed via the `primary_profile_shutdown_subscription_`. To ensure
+    // a safe shutdown, the `PrimaryProfileServicesShutdownNotifierFactory`
+    // uses a `DependsOn()` to guarantee that DeviceInfoSyncService outlives
+    // AutoSignOutService.
+    auto_sign_out_service_ = std::make_unique<ash::AutoSignOutService>(
+        DeviceInfoSyncServiceFactory::GetForProfile(primary_profile),
+        session_manager_.get(), prefs);
+  }
 }
 
 void BrowserProcessPlatformPart::ShutdownPrimaryProfileServices() {
+  auto_sign_out_service_.reset();
   secure_dns_manager_.reset();
   if (ash::SystemProxyManager::Get())
     ash::SystemProxyManager::Get()->StopObservingPrimaryProfilePrefs();
@@ -295,7 +369,7 @@ void BrowserProcessPlatformPart::ShutdownPrimaryProfileServices() {
 }
 
 void BrowserProcessPlatformPart::RegisterKeepAlive() {
-  DCHECK(!keep_alive_);
+  CHECK(!keep_alive_, base::NotFatalUntil::M163);
   keep_alive_ = std::make_unique<ScopedKeepAlive>(
       KeepAliveOrigin::BROWSER_PROCESS_CHROMEOS,
       KeepAliveRestartOption::DISABLED);
@@ -318,14 +392,18 @@ BrowserProcessPlatformPart::browser_policy_connector_ash() {
       g_browser_process->browser_policy_connector());
 }
 
+void BrowserProcessPlatformPart::InitializeTimezoneResolverManager() {
+  CHECK(!timezone_resolver_manager_);
+  timezone_resolver_manager_ =
+      std::make_unique<ash::system::TimeZoneResolverManager>(
+          g_browser_process->local_state(),
+          g_browser_process->shared_url_loader_factory(),
+          ash::SystemLocationProvider::GetInstance(),
+          session_manager::SessionManager::Get());
+}
+
 ash::system::TimeZoneResolverManager*
 BrowserProcessPlatformPart::GetTimezoneResolverManager() {
-  if (!timezone_resolver_manager_.get()) {
-    timezone_resolver_manager_ =
-        std::make_unique<ash::system::TimeZoneResolverManager>(
-            ash::SimpleGeolocationProvider::GetInstance(),
-            session_manager::SessionManager::Get());
-  }
   return timezone_resolver_manager_.get();
 }
 
@@ -335,16 +413,6 @@ void BrowserProcessPlatformPart::StartTearDown() {
   timezone_resolver_manager_.reset();
   profile_helper_.reset();
   browser_context_flusher_.reset();
-}
-
-void BrowserProcessPlatformPart::AttemptExit(bool try_to_quit_application) {
-  // Request Lacros terminate early during shutdown to give it the opportunity
-  // to shutdown gracefully. Check to make sure `browser_manager` is available
-  // as it may be null in tests.
-  if (auto* browser_manager = crosapi::BrowserManager::Get())
-    browser_manager->Shutdown();
-
-  BrowserProcessPlatformPartChromeOS::AttemptExit(try_to_quit_application);
 }
 
 ash::system::SystemClock* BrowserProcessPlatformPart::GetSystemClock() {
@@ -358,21 +426,10 @@ void BrowserProcessPlatformPart::DestroySystemClock() {
 }
 
 void BrowserProcessPlatformPart::CreateProfileHelper() {
-  DCHECK(!created_profile_helper_ && !profile_helper_);
+  CHECK(!created_profile_helper_ && !profile_helper_,
+        base::NotFatalUntil::M163);
   created_profile_helper_ = true;
   profile_helper_ = ash::ProfileHelper::CreateInstance();
-}
-
-ash::AccountManagerFactory*
-BrowserProcessPlatformPart::GetAccountManagerFactory() {
-  return account_manager_factory_.get();
-}
-
-bool BrowserProcessPlatformPart::CanRestoreUrlsForProfile(
-    const Profile* profile) const {
-  return profile->IsRegularProfile() && !profile->IsSystemProfile() &&
-         ash::ProfileHelper::IsUserProfile(profile) &&
-         !ash::ProfileHelper::IsEphemeralUserProfile(profile);
 }
 
 // static

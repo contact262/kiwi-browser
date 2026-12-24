@@ -13,24 +13,23 @@
 #include "base/memory/ptr_util.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
+#include "chrome/common/chrome_features.h"
 #include "chrome/common/google_url_loader_throttle.h"
+#include "chrome/common/request_header_integrity/buildflags.h"
 #include "chrome/renderer/chrome_content_renderer_client.h"
 #include "chrome/renderer/chrome_render_frame_observer.h"
 #include "chrome/renderer/chrome_render_thread_observer.h"
-#include "components/fingerprinting_protection_filter/common/fingerprinting_protection_filter_features.h"
-#include "components/fingerprinting_protection_filter/renderer/renderer_agent.h"
-#include "components/fingerprinting_protection_filter/renderer/renderer_url_loader_throttle.h"
-#include "components/fingerprinting_protection_filter/renderer/unverified_ruleset_dealer.h"
 #include "components/no_state_prefetch/renderer/no_state_prefetch_helper.h"
-#include "components/safe_browsing/content/renderer/renderer_url_loader_throttle.h"
 #include "components/safe_browsing/core/common/features.h"
 #include "components/signin/public/base/signin_buildflags.h"
 #include "content/public/common/content_features.h"
+#include "content/public/common/content_switches.h"
 #include "content/public/common/web_identity.h"
 #include "content/public/renderer/render_frame.h"
 #include "content/public/renderer/render_thread.h"
+#include "extensions/buildflags/buildflags.h"
 #include "extensions/renderer/extension_localization_throttle.h"
+#include "net/http/structured_headers.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "third_party/blink/public/common/loader/resource_type_util.h"
 #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
@@ -40,18 +39,26 @@
 #include "third_party/blink/public/web/web_local_frame.h"
 #include "url/gurl.h"
 
-#if BUILDFLAG(ENABLE_EXTENSIONS)
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 #include "extensions/common/switches.h"
 #include "extensions/renderer/extension_throttle_manager.h"
 #endif
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(ENABLE_REQUEST_HEADER_INTEGRITY)
+#include "chrome/common/request_header_integrity/request_header_integrity_url_loader_throttle.h"  // nogncheck crbug.com/40147906
+#endif
+
+#if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/renderer/ash_merge_session_loader_throttle.h"
-#endif  // BUILDFLAG(IS_CHROMEOS_ASH)
+#endif  // BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "components/safe_browsing/content/renderer/renderer_url_loader_throttle.h"
+#endif
 
 namespace {
 
-#if BUILDFLAG(ENABLE_EXTENSIONS)
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 std::unique_ptr<extensions::ExtensionThrottleManager>
 CreateExtensionThrottleManager() {
   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
@@ -101,8 +108,6 @@ URLLoaderThrottleProviderImpl::Create(
     blink::URLLoaderThrottleProviderType type,
     ChromeContentRendererClient* chrome_content_renderer_client,
     blink::ThreadSafeBrowserInterfaceBrokerProxy* broker) {
-  mojo::PendingRemote<safe_browsing::mojom::SafeBrowsing> pending_safe_browsing;
-  broker->GetInterface(pending_safe_browsing.InitWithNewPipeAndPassReceiver());
 #if BUILDFLAG(ENABLE_EXTENSIONS)
   mojo::PendingRemote<safe_browsing::mojom::ExtensionWebRequestReporter>
       pending_extension_web_request_reporter;
@@ -111,7 +116,7 @@ URLLoaderThrottleProviderImpl::Create(
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
 
   return std::make_unique<URLLoaderThrottleProviderImpl>(
-      type, chrome_content_renderer_client, std::move(pending_safe_browsing),
+      type, chrome_content_renderer_client,
 #if BUILDFLAG(ENABLE_EXTENSIONS)
       std::move(pending_extension_web_request_reporter),
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
@@ -125,8 +130,6 @@ URLLoaderThrottleProviderImpl::Create(
 URLLoaderThrottleProviderImpl::URLLoaderThrottleProviderImpl(
     blink::URLLoaderThrottleProviderType type,
     ChromeContentRendererClient* chrome_content_renderer_client,
-    mojo::PendingRemote<safe_browsing::mojom::SafeBrowsing>
-        pending_safe_browsing,
 #if BUILDFLAG(ENABLE_EXTENSIONS)
     mojo::PendingRemote<safe_browsing::mojom::ExtensionWebRequestReporter>
         pending_extension_web_request_reporter,
@@ -135,7 +138,6 @@ URLLoaderThrottleProviderImpl::URLLoaderThrottleProviderImpl(
     base::PassKey<URLLoaderThrottleProviderImpl>)
     : type_(type),
       chrome_content_renderer_client_(chrome_content_renderer_client),
-      pending_safe_browsing_(std::move(pending_safe_browsing)),
 #if BUILDFLAG(ENABLE_EXTENSIONS)
       pending_extension_web_request_reporter_(
           std::move(pending_extension_web_request_reporter)),
@@ -152,20 +154,30 @@ std::unique_ptr<blink::URLLoaderThrottleProvider>
 URLLoaderThrottleProviderImpl::Clone() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   return std::make_unique<URLLoaderThrottleProviderImpl>(
-      type_, chrome_content_renderer_client_, CloneSafeBrowsingPendingRemote(),
+      type_, chrome_content_renderer_client_,
 #if BUILDFLAG(ENABLE_EXTENSIONS)
       CloneExtensionWebRequestReporterPendingRemote(),
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
       main_thread_task_runner_, base::PassKey<URLLoaderThrottleProviderImpl>());
 }
 
-blink::WebVector<std::unique_ptr<blink::URLLoaderThrottle>>
+std::vector<std::unique_ptr<blink::URLLoaderThrottle>>
 URLLoaderThrottleProviderImpl::CreateThrottles(
     base::optional_ref<const blink::LocalFrameToken> local_frame_token,
     const network::ResourceRequest& request) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+#if !BUILDFLAG(IS_ANDROID)
+  const bool is_webui = base::CommandLine::ForCurrentProcess()->HasSwitch(
+      switches::kTopChromeWebUI);
+  const bool bypass_throttles =
+      is_webui && features::kWebUIReloadButtonBypassLoaderThrottles.Get();
+  // Resource loads for topchrome WebUIs shouldn't be throttled.
+  if (bypass_throttles) {
+    return {};
+  }
+#endif
 
-  blink::WebVector<std::unique_ptr<blink::URLLoaderThrottle>> throttles;
+  std::vector<std::unique_ptr<blink::URLLoaderThrottle>> throttles;
 
   // Some throttles have already been added in the browser for frame resources.
   // Don't add them for frame requests.
@@ -175,60 +187,32 @@ URLLoaderThrottleProviderImpl::CreateThrottles(
   DCHECK(!is_frame_resource ||
          type_ == blink::URLLoaderThrottleProviderType::kFrame);
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   if (!is_frame_resource) {
-    if (pending_safe_browsing_) {
-      safe_browsing_.Bind(std::move(pending_safe_browsing_));
-    }
 #if BUILDFLAG(ENABLE_EXTENSIONS)
-    if (pending_extension_web_request_reporter_) {
-      extension_web_request_reporter_.Bind(
-          std::move(pending_extension_web_request_reporter_));
-    }
-
     auto throttle = std::make_unique<safe_browsing::RendererURLLoaderThrottle>(
-        safe_browsing_.get(), local_frame_token,
-        extension_web_request_reporter_.get());
+        CloneExtensionWebRequestReporterPendingRemote());
 #else
-    auto throttle = std::make_unique<safe_browsing::RendererURLLoaderThrottle>(
-        safe_browsing_.get(), local_frame_token);
+    auto throttle =
+        std::make_unique<safe_browsing::RendererURLLoaderThrottle>();
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
     throttles.emplace_back(std::move(throttle));
   }
-
-  if (fingerprinting_protection_filter::features::
-          IsFingerprintingProtectionFeatureEnabled()) {
-    // Restrict the requests that we check as much as possible. This corresponds
-    // to a request where:
-    //   * The resource requested is not a frame.
-    //   * The resource request is made in the context of a frame.
-    //   * The request matches our URL filtering criteria.
-    //   * There is a valid frame token we can use to retrieve information
-    //     about the current `Document`.
-    bool should_check_request =
-        !is_frame_resource &&
-        type_ == blink::URLLoaderThrottleProviderType::kFrame &&
-        !fingerprinting_protection_filter::RendererURLLoaderThrottle::
-            WillIgnoreRequest(request.url, request.destination) &&
-        local_frame_token.has_value();
-    if (should_check_request) {
-      throttles.emplace_back(
-          std::make_unique<
-              fingerprinting_protection_filter::RendererURLLoaderThrottle>(
-              main_thread_task_runner_, local_frame_token));
-    }
-  }
+#endif
 
   if (type_ == blink::URLLoaderThrottleProviderType::kFrame &&
       !is_frame_resource && local_frame_token.has_value()) {
     auto throttle = prerender::NoStatePrefetchHelper::MaybeCreateThrottle(
         local_frame_token.value());
-    if (throttle)
+    if (throttle) {
       throttles.emplace_back(std::move(throttle));
+    }
   }
 
-#if BUILDFLAG(ENABLE_EXTENSIONS)
-  if (!extension_throttle_manager_)
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (!extension_throttle_manager_) {
     extension_throttle_manager_ = CreateExtensionThrottleManager();
+  }
 
   if (extension_throttle_manager_) {
     if (base::CommandLine::ForCurrentProcess()->HasSwitch(
@@ -238,8 +222,9 @@ URLLoaderThrottleProviderImpl::CreateThrottles(
 
     std::unique_ptr<blink::URLLoaderThrottle> throttle =
         extension_throttle_manager_->MaybeCreateURLLoaderThrottle(request);
-    if (throttle)
+    if (throttle) {
       throttles.emplace_back(std::move(throttle));
+    }
   }
   std::unique_ptr<blink::URLLoaderThrottle> localization_throttle =
       extensions::ExtensionLocalizationThrottle::MaybeCreate(local_frame_token,
@@ -268,58 +253,57 @@ URLLoaderThrottleProviderImpl::CreateThrottles(
       chrome_content_renderer_client_->GetChromeObserver()
           ->GetDynamicParams()));
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
   throttles.emplace_back(std::make_unique<AshMergeSessionLoaderThrottle>(
       chrome_content_renderer_client_->GetChromeObserver()
           ->chromeos_listener()));
-#endif  // BUILDFLAG(IS_CHROMEOS_ASH)
+#endif  // BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(ENABLE_REQUEST_HEADER_INTEGRITY)
+  if (request_header_integrity::RequestHeaderIntegrityURLLoaderThrottle::
+          IsFeatureEnabled()) {
+    throttles.push_back(
+        std::make_unique<request_header_integrity::
+                             RequestHeaderIntegrityURLLoaderThrottle>());
+  }
+#endif
 
   if (local_frame_token.has_value()) {
-    auto throttle =
-        content::MaybeCreateIdentityUrlLoaderThrottle(base::BindRepeating(
+    auto throttle = content::MaybeCreateIdentityUrlLoaderThrottle(
+        base::BindRepeating(
             [](const blink::LocalFrameToken& token,
                const scoped_refptr<base::SequencedTaskRunner>
                    main_thread_task_runner,
-               const url::Origin& origin,
+               network::mojom::RequestDestination destination,
+               const std::optional<url::Origin>& initiator,
+               const url::Origin& idp_origin,
                blink::mojom::IdpSigninStatus status) {
               if (content::RenderThread::IsMainThread()) {
-                blink::SetIdpSigninStatus(token, origin, status);
+                blink::SetIdpSigninStatus(token, idp_origin, status);
                 return;
               }
               if (main_thread_task_runner) {
                 main_thread_task_runner->PostTask(
                     FROM_HERE, base::BindOnce(&blink::SetIdpSigninStatus, token,
-                                              origin, status));
+                                              idp_origin, status));
               }
             },
-            local_frame_token.value(), main_thread_task_runner_));
-    if (throttle)
+            local_frame_token.value(), main_thread_task_runner_),
+        content::GetSetLoginHeaderInProcessParser());
+    if (throttle) {
       throttles.push_back(std::move(throttle));
+    }
   }
 
   return throttles;
 }
 
 void URLLoaderThrottleProviderImpl::SetOnline(bool is_online) {
-#if BUILDFLAG(ENABLE_EXTENSIONS)
-  if (extension_throttle_manager_)
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (extension_throttle_manager_) {
     extension_throttle_manager_->SetOnline(is_online);
+  }
 #endif
-}
-
-mojo::PendingRemote<safe_browsing::mojom::SafeBrowsing>
-URLLoaderThrottleProviderImpl::CloneSafeBrowsingPendingRemote() {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  mojo::PendingRemote<safe_browsing::mojom::SafeBrowsing>
-      new_pending_safe_browsing;
-  if (pending_safe_browsing_) {
-    safe_browsing_.Bind(std::move(pending_safe_browsing_));
-  }
-  if (safe_browsing_) {
-    safe_browsing_->Clone(
-        new_pending_safe_browsing.InitWithNewPipeAndPassReceiver());
-  }
-  return new_pending_safe_browsing;
 }
 
 #if BUILDFLAG(ENABLE_EXTENSIONS)

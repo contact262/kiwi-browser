@@ -4,10 +4,15 @@
 
 #include "third_party/blink/renderer/core/paint/box_paint_invalidator.h"
 
+#include <ranges>
+
+#include "base/memory/values_equivalent.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
+#include "third_party/blink/renderer/core/layout/gap/gap_geometry.h"
 #include "third_party/blink/renderer/core/layout/ink_overflow.h"
 #include "third_party/blink/renderer/core/layout/layout_replaced.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
+#include "third_party/blink/renderer/core/layout/physical_box_fragment.h"
 #include "third_party/blink/renderer/core/paint/object_paint_invalidator.h"
 #include "third_party/blink/renderer/core/paint/paint_invalidator.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
@@ -19,15 +24,16 @@ bool BoxPaintInvalidator::HasEffectiveBackground() {
   // The view can paint background not from the style.
   if (IsA<LayoutView>(box_))
     return true;
-  return box_.StyleRef().HasBackground() && !box_.BackgroundTransfersToView();
+  return box_.Style().HasBackground() && !box_.BackgroundTransfersToView();
 }
 
 // |width| is of the positioning area.
 static bool ShouldFullyInvalidateFillLayersOnWidthChange(
     const FillLayer& layer) {
   // Nobody will use multiple layers without wanting fancy positioning.
-  if (layer.Next())
+  if (layer.NextForUsedValue()) {
     return true;
+  }
 
   // The layer properties checked below apply only when there is a valid image.
   const StyleImage* image = layer.GetImage();
@@ -71,8 +77,9 @@ static bool ShouldFullyInvalidateFillLayersOnWidthChange(
 static bool ShouldFullyInvalidateFillLayersOnHeightChange(
     const FillLayer& layer) {
   // Nobody will use multiple layers without wanting fancy positioning.
-  if (layer.Next())
+  if (layer.NextForUsedValue()) {
     return true;
+  }
 
   // The layer properties checked below apply only when there is a valid image.
   const StyleImage* image = layer.GetImage();
@@ -139,17 +146,20 @@ PaintInvalidationReason BoxPaintInvalidator::ComputePaintInvalidationReason() {
     return reason;
   }
 
-  const ComputedStyle& style = box_.StyleRef();
-
-  if (style.MaskLayers().AnyLayerUsesContentBox() &&
-      box_.PreviousPhysicalContentBoxRect() != box_.PhysicalContentBoxRect())
-    return PaintInvalidationReason::kLayout;
-
-  if (const auto* layout_replaced = DynamicTo<LayoutReplaced>(box_)) {
-    if (layout_replaced->ReplacedContentRect() !=
-        layout_replaced->ReplacedContentRectFrom(
-            box_.PreviousPhysicalContentBoxRect())) {
+  const ComputedStyle& style = box_.Style();
+  if (box_.HavePhysicalFragmentsChanged()) {
+    if (style.MaskLayers().AnyLayerUsesContentBox() &&
+        box_.PreviousPhysicalContentBoxRect() !=
+            box_.PhysicalContentBoxRect()) {
       return PaintInvalidationReason::kLayout;
+    }
+
+    if (const auto* layout_replaced = DynamicTo<LayoutReplaced>(box_)) {
+      if (layout_replaced->ReplacedContentRect() !=
+          layout_replaced->ReplacedContentRectFrom(
+              box_.PreviousPhysicalContentBoxRect())) {
+        return PaintInvalidationReason::kLayout;
+      }
     }
   }
 
@@ -157,7 +167,8 @@ PaintInvalidationReason BoxPaintInvalidator::ComputePaintInvalidationReason() {
   // TODO(crbug.com/1205708): Audit this.
   InkOverflow::ReadUnsetAsNoneScope read_unset_as_none;
 #endif
-  if (box_.PreviousSize() == box_.Size() &&
+  PhysicalSize stitched_size = box_.StitchedSize();
+  if (box_.PreviousSize() == stitched_size &&
       box_.PreviousSelfVisualOverflowRect() == box_.SelfVisualOverflowRect()) {
     return IsFullPaintInvalidationReason(reason)
                ? reason
@@ -166,7 +177,7 @@ PaintInvalidationReason BoxPaintInvalidator::ComputePaintInvalidationReason() {
 
   // Incremental invalidation is not applicable if there is visual overflow.
   if (box_.PreviousSelfVisualOverflowRect().size != box_.PreviousSize() ||
-      box_.SelfVisualOverflowRect().size != box_.Size()) {
+      box_.SelfVisualOverflowRect().size != stitched_size) {
     return PaintInvalidationReason::kLayout;
   }
 
@@ -174,15 +185,17 @@ PaintInvalidationReason BoxPaintInvalidator::ComputePaintInvalidationReason() {
   // fraction.
   if (context_.old_paint_offset.HasFraction() ||
       context_.fragment_data->PaintOffset().HasFraction() ||
-      box_.PreviousSize().HasFraction() || box_.Size().HasFraction()) {
+      box_.PreviousSize().HasFraction() || stitched_size.HasFraction()) {
     return PaintInvalidationReason::kLayout;
   }
 
   // Incremental invalidation is not applicable if there is border in the
   // direction of border box size change because we don't know the border
   // width when issuing incremental raster invalidations.
-  if (box_.BorderRight() || box_.BorderBottom())
+  const PhysicalBoxStrut borders = box_.BorderOutsets();
+  if (borders.right || borders.bottom) {
     return PaintInvalidationReason::kLayout;
+  }
 
   if (style.HasVisualOverflowingEffect() || style.HasEffectiveAppearance() ||
       style.HasFilterInducingProperty() || style.HasMask() ||
@@ -205,7 +218,7 @@ PaintInvalidationReason BoxPaintInvalidator::ComputePaintInvalidationReason() {
 
 bool BoxPaintInvalidator::BackgroundGeometryDependsOnScrollableOverflowRect() {
   return HasEffectiveBackground() &&
-         box_.StyleRef().BackgroundLayers().AnyLayerHasLocalAttachmentImage();
+         box_.Style().BackgroundLayers().AnyLayerHasLocalAttachmentImage();
 }
 
 bool BoxPaintInvalidator::BackgroundPaintsInContentsSpace() {
@@ -238,7 +251,7 @@ bool BoxPaintInvalidator::
   }
 
   return ShouldFullyInvalidateFillLayersOnSizeChange(
-      box_.StyleRef().BackgroundLayers(), old_scrollable_overflow.size,
+      box_.Style().BackgroundLayers(), old_scrollable_overflow.size,
       new_scrollable_overflow.size);
 }
 
@@ -277,21 +290,24 @@ BoxPaintInvalidator::ComputeViewBackgroundInvalidation() {
         // LayoutView's non-fixed-attachment background is positioned in the
         // root element and needs to invalidate if the size changes.
         // See: https://drafts.csswg.org/css-backgrounds-3/#root-background.
-        const auto& background_layers = box_.StyleRef().BackgroundLayers();
+        const auto& background_layers = box_.Style().BackgroundLayers();
         if (ShouldFullyInvalidateFillLayersOnSizeChange(
                 background_layers, root_box->PreviousSize(),
-                root_box->Size())) {
+                root_box->StitchedSize())) {
           return BackgroundInvalidationType::kFull;
         }
-        if (BackgroundGeometryDependsOnScrollableOverflowRect() &&
-            ShouldFullyInvalidateBackgroundOnScrollableOverflowChange(
-                root_box->PreviousScrollableOverflowRect(),
-                root_box->ScrollableOverflowRect())) {
-          return BackgroundInvalidationType::kFull;
+        if (BackgroundGeometryDependsOnScrollableOverflowRect()) {
+          if (root_box->HavePhysicalFragmentsChanged() &&
+              ShouldFullyInvalidateBackgroundOnScrollableOverflowChange(
+                  root_box->ScrollableOverflowFromFragments(),
+                  root_box->PreviousScrollableOverflowFromFragments())) {
+            return BackgroundInvalidationType::kFull;
+          }
         }
         // It also uses the root element's content box in case the background
         // comes from the root element and positioned in content box.
         if (background_layers.AnyLayerUsesContentBox() &&
+            root_box->HavePhysicalFragmentsChanged() &&
             root_box->PreviousPhysicalContentBoxRect() !=
                 root_box->PhysicalContentBoxRect()) {
           return BackgroundInvalidationType::kFull;
@@ -315,9 +331,13 @@ BoxPaintInvalidator::ComputeBackgroundInvalidation(
     bool& should_invalidate_all_layers) {
   // If background changed, we may paint the background on different graphics
   // layer, so we need to fully invalidate the background on all layers.
+  //
+  // Gap decoration geometry may change independently of the background, so it
+  // may also require full invalidation on all layers.
   if (box_.BackgroundNeedsFullPaintInvalidation() ||
       (context_.subtree_flags &
-       PaintInvalidatorContext::kSubtreeFullInvalidation)) {
+       PaintInvalidatorContext::kSubtreeFullInvalidation) ||
+      ShouldInvalidateGapDecorations()) {
     should_invalidate_all_layers = true;
     return BackgroundInvalidationType::kFull;
   }
@@ -325,16 +345,18 @@ BoxPaintInvalidator::ComputeBackgroundInvalidation(
   if (!HasEffectiveBackground())
     return BackgroundInvalidationType::kNone;
 
-  const auto& background_layers = box_.StyleRef().BackgroundLayers();
+  const auto& background_layers = box_.Style().BackgroundLayers();
   if (background_layers.AnyLayerHasDefaultAttachmentImage() &&
       ShouldFullyInvalidateFillLayersOnSizeChange(
-          background_layers, box_.PreviousSize(), box_.Size())) {
+          background_layers, box_.PreviousSize(), box_.StitchedSize())) {
     return BackgroundInvalidationType::kFull;
   }
 
   if (background_layers.AnyLayerUsesContentBox() &&
-      box_.PreviousPhysicalContentBoxRect() != box_.PhysicalContentBoxRect())
+      box_.HavePhysicalFragmentsChanged() &&
+      box_.PreviousPhysicalContentBoxRect() != box_.PhysicalContentBoxRect()) {
     return BackgroundInvalidationType::kFull;
+  }
 
   bool scrollable_overflow_change_causes_invalidation =
       (BackgroundGeometryDependsOnScrollableOverflowRect() ||
@@ -344,8 +366,14 @@ BoxPaintInvalidator::ComputeBackgroundInvalidation(
     return BackgroundInvalidationType::kNone;
   }
 
-  const auto& old_scrollable_overflow = box_.PreviousScrollableOverflowRect();
-  auto new_scrollable_overflow = box_.ScrollableOverflowRect();
+  if (!box_.HavePhysicalFragmentsChanged()) {
+    return BackgroundInvalidationType::kNone;
+  }
+
+  const PhysicalRect old_scrollable_overflow =
+      box_.PreviousScrollableOverflowFromFragments();
+  const PhysicalRect new_scrollable_overflow =
+      box_.ScrollableOverflowFromFragments();
   if (ShouldFullyInvalidateBackgroundOnScrollableOverflowChange(
           old_scrollable_overflow, new_scrollable_overflow)) {
     return BackgroundInvalidationType::kFull;
@@ -394,10 +422,13 @@ void BoxPaintInvalidator::InvalidateBackground() {
   }
 
   if (background_invalidation_type == BackgroundInvalidationType::kNone &&
-      box_.ScrollsOverflow() &&
-      box_.PreviousScrollableOverflowRect() != box_.ScrollableOverflowRect()) {
+      box_.ScrollsOverflow()) {
     // We need to re-record the hit test data for scrolling contents.
-    context_.painting_layer->SetNeedsRepaint();
+    if (box_.HavePhysicalFragmentsChanged() &&
+        box_.PreviousScrollableOverflowFromFragments() !=
+            box_.ScrollableOverflowFromFragments()) {
+      context_.painting_layer->SetNeedsRepaint();
+    }
   }
 }
 
@@ -410,65 +441,56 @@ void BoxPaintInvalidator::InvalidatePaint() {
   if (PaintLayerScrollableArea* area = box_.GetScrollableArea())
     area->InvalidatePaintOfScrollControlsIfNeeded(context_);
 
-  // This is for the next invalidatePaintIfNeeded so must be at the end.
-  SavePreviousBoxGeometriesIfNeeded();
+  // The saved geometries are shared by all fragments of the box.
+  if (context_.is_last_for_node) {
+    SavePreviousBoxGeometriesIfNeeded();
+  }
 }
 
-bool BoxPaintInvalidator::NeedsToSavePreviousContentBoxRect() {
-  // Replaced elements are clipped to the content box thus we need to check
-  // for its size.
-  if (box_.IsLayoutReplaced())
-    return true;
+bool BoxPaintInvalidator::ShouldInvalidateGapDecorations() const {
+  if (!box_.Style().IsGapDecorationsContainer() || !box_.Style().HasGapRule()) {
+    return false;
+  }
 
-  const ComputedStyle& style = box_.StyleRef();
+  if (!box_.HavePhysicalFragmentsChanged()) {
+    return false;
+  }
 
-  // Background and mask layers can depend on other boxes than border box. See
-  // crbug.com/490533
-  if ((style.BackgroundLayers().AnyLayerUsesContentBox() ||
-       style.MaskLayers().AnyLayerUsesContentBox()) &&
-      box_.ContentSize() != box_.Size()) {
+  const auto& previous_fragments = box_.PreviousPhysicalFragments();
+  auto fragments = box_.PhysicalFragments();
+  if (previous_fragments.size() != fragments.size()) {
     return true;
   }
 
-  return false;
-}
-
-bool BoxPaintInvalidator::NeedsToSavePreviousOverflowData() {
-  if (box_.HasVisualOverflow() || box_.HasScrollableOverflow()) {
-    return true;
+  for (const auto [previous_fragment, fragment] :
+       std::views::zip(previous_fragments, fragments)) {
+    if (&previous_fragment == &fragment) {
+      continue;
+    }
+    if (!base::ValuesEquivalent(previous_fragment.GetGapGeometry(),
+                                fragment.GetGapGeometry())) {
+      return true;
+    }
   }
-
-  // If we don't have scrollable overflow, the layout overflow rect is the
-  // padding box rect, and we need to save it if the background depends on it.
-  // We also need to save the rect for the document element because the
-  // LayoutView may depend on the document element's scrollable overflow rect
-  // (see: ComputeViewBackgroundInvalidation).
-  if ((BackgroundGeometryDependsOnScrollableOverflowRect() ||
-       BackgroundPaintsInContentsSpace() || box_.IsDocumentElement()) &&
-      box_.ScrollableOverflowRect() != box_.PhysicalBorderBoxRect()) {
-    return true;
-  }
-
   return false;
 }
 
 void BoxPaintInvalidator::SavePreviousBoxGeometriesIfNeeded() {
   auto mutable_box = box_.GetMutableForPainting();
+  if (box_.HavePhysicalFragmentsChanged()) {
+    mutable_box.SavePreviousPhysicalFragments();
+  }
   mutable_box.SavePreviousSize();
 
 #if DCHECK_IS_ON()
   // TODO(crbug.com/1205708): Audit this.
   InkOverflow::ReadUnsetAsNoneScope read_unset_as_none;
 #endif
-  if (NeedsToSavePreviousOverflowData())
-    mutable_box.SavePreviousOverflowData();
-  else
-    mutable_box.ClearPreviousOverflowData();
-
-  if (NeedsToSavePreviousContentBoxRect())
-    mutable_box.SavePreviousContentBoxRect();
-  else
-    mutable_box.ClearPreviousContentBoxRect();
+  if (box_.HasVisualOverflow()) {
+    mutable_box.SavePreviousVisualOverflowData();
+  } else {
+    mutable_box.ClearPreviousVisualOverflowData();
+  }
 }
 
 }  // namespace blink

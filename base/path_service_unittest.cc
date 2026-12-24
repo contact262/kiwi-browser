@@ -4,8 +4,10 @@
 
 #include "base/path_service.h"
 
+#include <algorithm>
+#include <string>
+
 #include "base/base_paths.h"
-#include "base/containers/contains.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
@@ -29,6 +31,10 @@
 #include "base/apple/bundle_locations.h"
 #endif
 
+#if BUILDFLAG(IS_ANDROID)
+#include "base/android/path_utils.h"
+#endif
+
 namespace base {
 
 namespace {
@@ -36,8 +42,15 @@ namespace {
 #if BUILDFLAG(IS_ANDROID)
 // Defined in
 // //base/test/android/javatests/src/org/chromium/base/test/util/UrlUtils.java.
-constexpr char kExpectedChromiumTestsRoot[] =
-    "/storage/emulated/0/chromium_tests_root";
+// The external storage directory depends on the Android user that the test
+// runs as, e.g. /storage/emulated/0 for user 0, or /storage/emulated/10 for a
+// secondary user on devices with headless system user mode.
+std::string GetExpectedChromiumTestsRoot() {
+  FilePath external_storage_dir;
+  CHECK(android::GetExternalStorageDirectory(&external_storage_dir));
+  return external_storage_dir.Append(FILE_PATH_LITERAL("chromium_tests_root"))
+      .value();
+}
 #endif
 
 // Returns true if PathService::Get returns true and sets the path parameter
@@ -50,21 +63,30 @@ bool ReturnsValidPath(int key) {
   // |result| is true and !path.empty() is the best we can do.
   bool check_path_exists = true;
 
+#if BUILDFLAG(IS_ANDROID)
+  // Returns path within the .apk. e.g.: .../base.apk!/lib/x86_64
+  if (key == DIR_MODULE) {
+    check_path_exists = false;
+  }
+#endif
 #if BUILDFLAG(IS_POSIX)
   // If chromium has never been started on this account, the cache path may not
   // exist.
-  if (key == DIR_CACHE)
+  if (key == DIR_CACHE) {
     check_path_exists = false;
+  }
 #endif
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
   // On the linux try-bots: a path is returned (e.g. /home/chrome-bot/Desktop),
   // but it doesn't exist.
-  if (key == DIR_USER_DESKTOP)
+  if (key == DIR_USER_DESKTOP) {
     check_path_exists = false;
+  }
 #endif
 #if BUILDFLAG(IS_WIN)
-  if (key == DIR_TASKBAR_PINS)
+  if (key == DIR_TASKBAR_PINS) {
     check_path_exists = false;
+  }
 #endif
 #if BUILDFLAG(IS_MAC)
   if (key != DIR_EXE && key != DIR_MODULE && key != FILE_EXE &&
@@ -140,8 +162,9 @@ TEST_F(PathServiceTest, Get) {
   constexpr std::array<BasePathKey, 0> kUnsupportedKeys = {};
 #endif  // BUILDFLAG(IS_ANDROID)
   for (int key = PATH_START + 1; key < PATH_END; ++key) {
-    EXPECT_PRED1(Contains(kUnsupportedKeys, key) ? &ReturnsInvalidPath
-                                                 : &ReturnsValidPath,
+    EXPECT_PRED1(std::ranges::contains(kUnsupportedKeys, key)
+                     ? &ReturnsInvalidPath
+                     : &ReturnsValidPath,
                  key);
   }
 #if BUILDFLAG(IS_WIN)
@@ -162,13 +185,11 @@ TEST_F(PathServiceTest, Get) {
     EXPECT_PRED1(ReturnsValidPath, key);
   }
 #elif BUILDFLAG(IS_ANDROID)
-  for (int key = PATH_ANDROID_START + 1; key < PATH_ANDROID_END;
-       ++key) {
+  for (int key = PATH_ANDROID_START + 1; key < PATH_ANDROID_END; ++key) {
     EXPECT_PRED1(ReturnsValidPath, key);
   }
 #elif BUILDFLAG(IS_POSIX)
-  for (int key = PATH_POSIX_START + 1; key < PATH_POSIX_END;
-       ++key) {
+  for (int key = PATH_POSIX_START + 1; key < PATH_POSIX_END; ++key) {
     EXPECT_PRED1(ReturnsValidPath, key);
   }
 #endif  // BUILDFLAG(IS_WIN)
@@ -208,15 +229,11 @@ TEST_F(PathServiceTest, Override) {
 
   FilePath fake_cache_dir2(temp_dir.GetPath().AppendASCII("cache2"));
   // PathService::OverrideAndCreateIfNeeded should obey the |create| parameter.
-  PathService::OverrideAndCreateIfNeeded(my_special_key,
-                                         fake_cache_dir2,
-                                         false,
+  PathService::OverrideAndCreateIfNeeded(my_special_key, fake_cache_dir2, false,
                                          false);
   EXPECT_FALSE(PathExists(fake_cache_dir2));
-  EXPECT_TRUE(PathService::OverrideAndCreateIfNeeded(my_special_key,
-                                                     fake_cache_dir2,
-                                                     false,
-                                                     true));
+  EXPECT_TRUE(PathService::OverrideAndCreateIfNeeded(
+      my_special_key, fake_cache_dir2, false, true));
   EXPECT_TRUE(PathExists(fake_cache_dir2));
 
 #if BUILDFLAG(IS_POSIX)
@@ -228,17 +245,13 @@ TEST_F(PathServiceTest, Override) {
   // This fails because MakeAbsoluteFilePath fails for non-existent files.
   // Earlier versions of Bionic libc don't fail for non-existent files, so
   // skip this check on Android.
-  EXPECT_FALSE(PathService::OverrideAndCreateIfNeeded(my_special_key,
-                                                      non_existent,
-                                                      false,
-                                                      false));
+  EXPECT_FALSE(PathService::OverrideAndCreateIfNeeded(
+      my_special_key, non_existent, false, false));
 #endif  // !BUILDFLAG(IS_ANDROID)
   // This works because indicating that |non_existent| is absolute skips the
   // internal MakeAbsoluteFilePath call.
-  EXPECT_TRUE(PathService::OverrideAndCreateIfNeeded(my_special_key,
-                                                     non_existent,
-                                                     true,
-                                                     false));
+  EXPECT_TRUE(PathService::OverrideAndCreateIfNeeded(
+      my_special_key, non_existent, true, false));
   // Check that the path has been overridden and no directory was created.
   EXPECT_FALSE(PathExists(non_existent));
   FilePath path;
@@ -297,48 +310,33 @@ TEST_F(PathServiceTest, GetProgramFiles) {
   FilePath programfiles_dir;
 #if defined(_WIN64)
   // 64-bit on 64-bit.
-  EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES,
-      &programfiles_dir));
+  EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES, &programfiles_dir));
+  EXPECT_EQ(programfiles_dir.value(), FILE_PATH_LITERAL("C:\\Program Files"));
+  EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILESX86, &programfiles_dir));
   EXPECT_EQ(programfiles_dir.value(),
-      FILE_PATH_LITERAL("C:\\Program Files"));
-  EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILESX86,
-      &programfiles_dir));
-  EXPECT_EQ(programfiles_dir.value(),
-      FILE_PATH_LITERAL("C:\\Program Files (x86)"));
-  EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES6432,
-      &programfiles_dir));
-  EXPECT_EQ(programfiles_dir.value(),
-      FILE_PATH_LITERAL("C:\\Program Files"));
+            FILE_PATH_LITERAL("C:\\Program Files (x86)"));
+  EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES6432, &programfiles_dir));
+  EXPECT_EQ(programfiles_dir.value(), FILE_PATH_LITERAL("C:\\Program Files"));
 #else
   if (base::win::OSInfo::GetInstance()->IsWowX86OnAMD64() ||
       base::win::OSInfo::GetInstance()->IsWowX86OnARM64()) {
     // 32-bit on 64-bit.
-    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES,
-        &programfiles_dir));
+    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES, &programfiles_dir));
     EXPECT_EQ(programfiles_dir.value(),
-        FILE_PATH_LITERAL("C:\\Program Files (x86)"));
-    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILESX86,
-        &programfiles_dir));
+              FILE_PATH_LITERAL("C:\\Program Files (x86)"));
+    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILESX86, &programfiles_dir));
     EXPECT_EQ(programfiles_dir.value(),
-        FILE_PATH_LITERAL("C:\\Program Files (x86)"));
-    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES6432,
-        &programfiles_dir));
-    EXPECT_EQ(programfiles_dir.value(),
-        FILE_PATH_LITERAL("C:\\Program Files"));
+              FILE_PATH_LITERAL("C:\\Program Files (x86)"));
+    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES6432, &programfiles_dir));
+    EXPECT_EQ(programfiles_dir.value(), FILE_PATH_LITERAL("C:\\Program Files"));
   } else {
     // 32-bit on 32-bit.
-    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES,
-        &programfiles_dir));
-    EXPECT_EQ(programfiles_dir.value(),
-        FILE_PATH_LITERAL("C:\\Program Files"));
-    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILESX86,
-        &programfiles_dir));
-    EXPECT_EQ(programfiles_dir.value(),
-        FILE_PATH_LITERAL("C:\\Program Files"));
-    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES6432,
-        &programfiles_dir));
-    EXPECT_EQ(programfiles_dir.value(),
-        FILE_PATH_LITERAL("C:\\Program Files"));
+    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES, &programfiles_dir));
+    EXPECT_EQ(programfiles_dir.value(), FILE_PATH_LITERAL("C:\\Program Files"));
+    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILESX86, &programfiles_dir));
+    EXPECT_EQ(programfiles_dir.value(), FILE_PATH_LITERAL("C:\\Program Files"));
+    EXPECT_TRUE(PathService::Get(DIR_PROGRAM_FILES6432, &programfiles_dir));
+    EXPECT_EQ(programfiles_dir.value(), FILE_PATH_LITERAL("C:\\Program Files"));
   }
 #endif  // defined(_WIN64)
 }
@@ -373,7 +371,7 @@ TEST_F(PathServiceTest, DIR_ASSETS) {
   EXPECT_EQ(path.value(), "/pkg");
 #elif BUILDFLAG(IS_ANDROID)
   // This key is overridden in //base/test/test_support_android.cc.
-  EXPECT_EQ(path.value(), kExpectedChromiumTestsRoot);
+  EXPECT_EQ(path.value(), GetExpectedChromiumTestsRoot());
 #elif BUILDFLAG(IS_IOS_MACCATALYST)
   EXPECT_TRUE(base::apple::FrameworkBundlePath().IsParent(path));
 #elif BUILDFLAG(IS_IOS)
@@ -393,7 +391,7 @@ TEST_F(PathServiceTest, DIR_OUT_TEST_DATA_ROOT) {
   EXPECT_EQ(path.value(), "/pkg");
 #elif BUILDFLAG(IS_ANDROID)
   // This key is overridden in //base/test/test_support_android.cc.
-  EXPECT_EQ(path.value(), kExpectedChromiumTestsRoot);
+  EXPECT_EQ(path.value(), GetExpectedChromiumTestsRoot());
 #elif BUILDFLAG(IS_IOS)
   // On iOS, build output files are moved to the resources directory.
   EXPECT_EQ(path, base::apple::FrameworkBundlePath());
@@ -478,13 +476,13 @@ TEST_F(PathServiceTest, DIR_SRC_TEST_DATA_ROOT) {
 // These keys are overridden in //base/test/test_support_android.cc.
 TEST_F(PathServiceTest, AndroidTestOverrides) {
   EXPECT_EQ(PathService::CheckedGet(DIR_ANDROID_APP_DATA).value(),
-            kExpectedChromiumTestsRoot);
+            GetExpectedChromiumTestsRoot());
   EXPECT_EQ(PathService::CheckedGet(DIR_ASSETS).value(),
-            kExpectedChromiumTestsRoot);
+            GetExpectedChromiumTestsRoot());
   EXPECT_EQ(PathService::CheckedGet(DIR_SRC_TEST_DATA_ROOT).value(),
-            kExpectedChromiumTestsRoot);
+            GetExpectedChromiumTestsRoot());
   EXPECT_EQ(PathService::CheckedGet(DIR_OUT_TEST_DATA_ROOT).value(),
-            kExpectedChromiumTestsRoot);
+            GetExpectedChromiumTestsRoot());
 }
 
 #endif  // BUILDFLAG(IS_FUCHSIA)

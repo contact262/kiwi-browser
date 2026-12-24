@@ -4,6 +4,8 @@
 
 #include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
 
+#include <memory>
+
 #include "base/notreached.h"
 #include "base/strings/string_util.h"
 #include "build/build_config.h"
@@ -15,37 +17,45 @@
 #include "content/public/common/url_constants.h"
 #include "url/url_util.h"
 
+#if BUILDFLAG(IS_CHROMEOS)
+#include "chrome/browser/web_applications/app_service/publisher_helper.h"
+#include "chromeos/constants/chromeos_features.h"
+#endif
+
 #if BUILDFLAG(IS_ANDROID)
 // Must come after other includes, because FromJniType() uses Profile.
 #include "chrome/browser/ui/android/omnibox/jni_headers/ChromeAutocompleteSchemeClassifier_jni.h"
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
-static jlong
+static jni_zero::JniUniquePtr<AutocompleteSchemeClassifier>
 JNI_ChromeAutocompleteSchemeClassifier_CreateAutocompleteClassifier(
     JNIEnv* env,
     Profile* profile) {
-  DCHECK(profile);
+  CHECK(profile, base::NotFatalUntil::M161);
 
-  return reinterpret_cast<intptr_t>(
-      new ChromeAutocompleteSchemeClassifier(profile));
+  return jni_zero::MakeUnique(std::unique_ptr<AutocompleteSchemeClassifier>(
+      std::make_unique<ChromeAutocompleteSchemeClassifier>(profile)));
 }
+#endif
 
-static void JNI_ChromeAutocompleteSchemeClassifier_DeleteAutocompleteClassifier(
-    JNIEnv* env,
-    jlong chrome_autocomplete_scheme_classifier) {
-  delete reinterpret_cast<ChromeAutocompleteSchemeClassifier*>(
-      chrome_autocomplete_scheme_classifier);
+#if BUILDFLAG(IS_CHROMEOS)
+namespace {
+bool IsCustomSchemeHandledByWebApp(Profile* profile,
+                                   const std::string& scheme) {
+  return !web_app::GetWebAppIdsForProtocolUrl(
+              profile, GURL(scheme + url::kStandardSchemeSeparator))
+              .empty();
 }
+}  // namespace
 #endif
 
 ChromeAutocompleteSchemeClassifier::ChromeAutocompleteSchemeClassifier(
     Profile* profile)
-    : profile_(profile) {
-}
+    : profile_(profile) {}
 
-ChromeAutocompleteSchemeClassifier::~ChromeAutocompleteSchemeClassifier() {
-}
+ChromeAutocompleteSchemeClassifier::~ChromeAutocompleteSchemeClassifier() =
+    default;
 
 metrics::OmniboxInputType
 ChromeAutocompleteSchemeClassifier::GetInputTypeForScheme(
@@ -88,11 +98,15 @@ ChromeAutocompleteSchemeClassifier::GetInputTypeForScheme(
       return metrics::OmniboxInputType::QUERY;
 
     case ExternalProtocolHandler::UNKNOWN: {
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_LINUX)
       // Linux impl of GetApplicationNameForScheme doesn't distinguish
       // between URL schemes with handers and those without. This will
       // make the default behaviour be search on Linux.
       return metrics::OmniboxInputType::EMPTY;
+#elif BUILDFLAG(IS_CHROMEOS)
+      return IsCustomSchemeHandledByWebApp(profile_, scheme)
+                 ? metrics::OmniboxInputType::URL
+                 : metrics::OmniboxInputType::EMPTY;
 #else
       // If block state is unknown, check if there is an application registered
       // for the url scheme.
@@ -106,3 +120,7 @@ ChromeAutocompleteSchemeClassifier::GetInputTypeForScheme(
   }
   NOTREACHED();
 }
+
+#if BUILDFLAG(IS_ANDROID)
+DEFINE_JNI(ChromeAutocompleteSchemeClassifier)
+#endif

@@ -4,39 +4,86 @@
 
 package org.chromium.chrome.browser.toolbar.top;
 
-import static org.mockito.ArgumentMatchers.any;
+import static org.junit.Assert.assertEquals;
 import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
-import android.content.res.Resources;
+import android.app.Activity;
+import android.content.Context;
 
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Captor;
 import org.mockito.Mock;
-import org.mockito.MockitoAnnotations;
-import org.robolectric.annotation.Config;
+import org.mockito.junit.MockitoJUnit;
+import org.mockito.junit.MockitoRule;
+import org.robolectric.Robolectric;
 
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.chrome.browser.omnibox.LocationBar;
 import org.chromium.chrome.browser.tab.Tab;
-import org.chromium.chrome.browser.toolbar.ButtonDataImpl;
-import org.chromium.chrome.browser.toolbar.ButtonDataProvider;
+import org.chromium.chrome.browser.toolbar.R;
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarButtonVariant;
+import org.chromium.chrome.browser.toolbar.optional_button.ButtonData;
+import org.chromium.chrome.browser.toolbar.optional_button.ButtonData.ButtonSpec;
+import org.chromium.chrome.browser.toolbar.optional_button.ButtonDataImpl;
+import org.chromium.chrome.browser.toolbar.optional_button.ButtonDataProvider;
+import org.chromium.chrome.browser.toolbar.optional_button.ButtonDataProvider.ButtonDataObserver;
 import org.chromium.chrome.browser.user_education.UserEducationHelper;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /** Tests for {@link OptionalBrowsingModeButtonController}. */
 @RunWith(BaseRobolectricTestRunner.class)
-@Config(manifest = Config.NONE)
 public class OptionalBrowsingModeButtonControllerTest {
+    /**
+     * Records calls to the optional button hooks, which are no-ops in {@link ToolbarLayout} and
+     * thus leave no observable state.
+     */
+    private static class FakeToolbarLayout extends ToolbarLayout {
+        final List<ButtonData> mUpdatedButtonData = new ArrayList<>();
+        int mHideCount;
+
+        FakeToolbarLayout(Context context) {
+            super(context, /* attrs= */ null);
+        }
+
+        @Override
+        protected void updateOptionalButton(ButtonData buttonData) {
+            mUpdatedButtonData.add(buttonData);
+        }
+
+        @Override
+        protected void hideOptionalButton() {
+            mHideCount++;
+        }
+
+        @Override
+        protected CaptureReadinessResult isReadyForTextureCapture() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public LocationBar getLocationBar() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void requestKeyboardFocus() {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
     @Mock UserEducationHelper mUserEducationHelper;
-    @Mock ToolbarLayout mToolbarLayout;
+    FakeToolbarLayout mToolbarLayout;
     @Mock ButtonDataProvider mButtonDataProvider1;
     @Mock ButtonDataProvider mButtonDataProvider2;
     @Mock ButtonDataProvider mButtonDataProvider3;
@@ -46,16 +93,17 @@ public class OptionalBrowsingModeButtonControllerTest {
     ButtonDataImpl mShareButtonData;
     ButtonDataImpl mVoiceButtonData;
 
-    @Captor ArgumentCaptor<ButtonDataProvider.ButtonDataObserver> mObserverCaptor1;
-    @Captor ArgumentCaptor<ButtonDataProvider.ButtonDataObserver> mObserverCaptor2;
-    @Captor ArgumentCaptor<ButtonDataProvider.ButtonDataObserver> mObserverCaptor3;
+    @Captor ArgumentCaptor<ButtonDataObserver> mObserverCaptor1;
+    @Captor ArgumentCaptor<ButtonDataObserver> mObserverCaptor2;
+    @Captor ArgumentCaptor<ButtonDataObserver> mObserverCaptor3;
 
     OptionalBrowsingModeButtonController mButtonController;
 
     @Before
     public void setUp() {
-        MockitoAnnotations.initMocks(this);
-
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        activity.setTheme(R.style.Theme_BrowserUI_DayNight);
+        mToolbarLayout = new FakeToolbarLayout(activity);
         mNewTabButtonData = createButtonData(AdaptiveToolbarButtonVariant.NEW_TAB);
         mShareButtonData = createButtonData(AdaptiveToolbarButtonVariant.SHARE);
         mVoiceButtonData = createButtonData(AdaptiveToolbarButtonVariant.VOICE);
@@ -76,7 +124,7 @@ public class OptionalBrowsingModeButtonControllerTest {
     @Test
     public void allProvidersEligible_highestPrecedenceShown() {
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(1, mNewTabButtonData);
     }
 
     @Test
@@ -86,7 +134,7 @@ public class OptionalBrowsingModeButtonControllerTest {
         mVoiceButtonData.setCanShow(false);
 
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(0)).updateOptionalButton(any());
+        assertEquals(0, mToolbarLayout.mUpdatedButtonData.size());
     }
 
     @Test
@@ -96,11 +144,11 @@ public class OptionalBrowsingModeButtonControllerTest {
         mVoiceButtonData.setCanShow(false);
 
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(0)).updateOptionalButton(any());
+        assertEquals(0, mToolbarLayout.mUpdatedButtonData.size());
 
         mShareButtonData.setCanShow(true);
         mButtonController.buttonDataProviderChanged(mButtonDataProvider2, true);
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mShareButtonData);
+        assertUpdateCount(1, mShareButtonData);
     }
 
     @Test
@@ -109,15 +157,15 @@ public class OptionalBrowsingModeButtonControllerTest {
         mShareButtonData.setCanShow(false);
 
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mVoiceButtonData);
+        assertUpdateCount(1, mVoiceButtonData);
 
         mShareButtonData.setCanShow(true);
         mButtonController.buttonDataProviderChanged(mButtonDataProvider2, true);
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mShareButtonData);
+        assertUpdateCount(1, mShareButtonData);
 
         mNewTabButtonData.setCanShow(true);
         mButtonController.buttonDataProviderChanged(mButtonDataProvider1, true);
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(1, mNewTabButtonData);
     }
 
     @Test
@@ -126,63 +174,63 @@ public class OptionalBrowsingModeButtonControllerTest {
         mVoiceButtonData.setCanShow(false);
 
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(1, mNewTabButtonData);
 
         mShareButtonData.setCanShow(true);
         mButtonController.buttonDataProviderChanged(mButtonDataProvider2, true);
-        verify(mToolbarLayout, times(0)).updateOptionalButton(mShareButtonData);
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(0, mShareButtonData);
+        assertUpdateCount(1, mNewTabButtonData);
     }
 
     @Test
     public void updateCurrentlyShowingProvider() {
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(1, mNewTabButtonData);
 
         ButtonDataImpl newButtonData = mShareButtonData;
         doReturn(newButtonData).when(mButtonDataProvider1).get(mTab);
         mButtonController.buttonDataProviderChanged(mButtonDataProvider1, true);
-        verify(mToolbarLayout, times(1)).updateOptionalButton(newButtonData);
+        assertUpdateCount(1, newButtonData);
 
         newButtonData.setCanShow(false);
         mButtonController.buttonDataProviderChanged(mButtonDataProvider1, false);
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mShareButtonData);
+        assertUpdateCount(1, mShareButtonData);
     }
 
     @Test
     public void updateCurrentlyNotShowingProvider() {
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(1, mNewTabButtonData);
 
         ButtonDataImpl newButtonData = mShareButtonData;
         mButtonController.buttonDataProviderChanged(mButtonDataProvider2, true);
-        verify(mToolbarLayout, times(0)).updateOptionalButton(newButtonData);
+        assertUpdateCount(0, newButtonData);
 
         newButtonData.setCanShow(false);
         mButtonController.buttonDataProviderChanged(mButtonDataProvider1, false);
-        verify(mToolbarLayout, times(0)).updateOptionalButton(newButtonData);
+        assertUpdateCount(0, newButtonData);
     }
 
     @Test
     public void noProvidersEligible_hideCalled() {
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(1, mNewTabButtonData);
         mNewTabButtonData.setCanShow(false);
         mShareButtonData.setCanShow(false);
         mVoiceButtonData.setCanShow(false);
 
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).hideOptionalButton();
+        assertEquals(1, mToolbarLayout.mHideCount);
     }
 
     @Test
     public void hintContradictsTrueValue() {
         mNewTabButtonData.setCanShow(false);
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mShareButtonData);
+        assertUpdateCount(1, mShareButtonData);
 
         mButtonController.buttonDataProviderChanged(mButtonDataProvider1, true);
-        verify(mToolbarLayout, never()).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(0, mNewTabButtonData);
     }
 
     @Test
@@ -197,21 +245,19 @@ public class OptionalBrowsingModeButtonControllerTest {
     public void updateOptionalButtonIsOnEnabled() {
         mNewTabButtonData.setEnabled(false);
         mButtonController.updateButtonVisibility();
-        verify(mToolbarLayout, times(1)).updateOptionalButton(mNewTabButtonData);
+        assertUpdateCount(1, mNewTabButtonData);
+    }
+
+    private void assertUpdateCount(int expected, ButtonData buttonData) {
+        assertEquals(
+                expected, Collections.frequency(mToolbarLayout.mUpdatedButtonData, buttonData));
     }
 
     private static ButtonDataImpl createButtonData(
             @AdaptiveToolbarButtonVariant int buttonVariant) {
+        ButtonSpec.Builder buttonSpecBuilder =
+                new ButtonSpec.Builder(null, "", false).setButtonVariant(buttonVariant);
         return new ButtonDataImpl(
-                /* canShow= */ true,
-                /* drawable= */ null,
-                /* onClickListener= */ null,
-                /* contentDescription= */ "",
-                /* supportsTinting= */ false,
-                /* iphCommandBuilder= */ null,
-                /* isEnabled= */ true,
-                buttonVariant,
-                /* tooltipTextResId= */ Resources.ID_NULL,
-                /* showHoverHighlight= */ false);
+                /* canShow= */ true, /* isEnabled= */ true, buttonSpecBuilder.build());
     }
 }

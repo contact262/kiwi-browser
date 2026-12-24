@@ -2,13 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40284755): Remove this and spanify to fix the errors.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "net/base/proxy_chain.h"
 
+#include <array>
 #include <optional>
 #include <sstream>
 
@@ -24,6 +20,10 @@
 namespace net {
 
 namespace {
+
+// Multi-proxy chains can only be created in debug builds.
+constexpr bool kAreMultiProxyChainsValid =
+    BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS);
 
 TEST(ProxyChainTest, DefaultConstructor) {
   ProxyChain proxy_chain;
@@ -83,34 +83,34 @@ TEST(ProxyChainTest, ToDebugString) {
   ProxyChain direct_proxy_chain = ProxyChain::Direct();
   EXPECT_EQ(direct_proxy_chain.ToDebugString(), "[direct://]");
 
-  ProxyChain ip_protection_proxy_chain = ProxyChain::ForIpProtection(
-      {ProxyUriToProxyServer("foo:444", ProxyServer::SCHEME_HTTPS),
-       ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS)});
-  EXPECT_EQ(ip_protection_proxy_chain.ToDebugString(),
-            "[https://foo:444, https://foo:555] (IP Protection)");
-
   ProxyChain invalid_proxy_chain = ProxyChain();
   EXPECT_EQ(invalid_proxy_chain.ToDebugString(), "INVALID PROXY CHAIN");
 
-// Multi-proxy chains can only be created outside of Ip Protection in debug
-// builds.
-#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
-  ProxyChain proxy_chain2 =
-      ProxyChain({ProxyUriToProxyServer("foo:444", ProxyServer::SCHEME_HTTPS),
-                  ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS)});
-  EXPECT_EQ(proxy_chain2.ToDebugString(), "[https://foo:444, https://foo:555]");
-#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
+  if (kAreMultiProxyChainsValid) {
+    ProxyChain proxy_chain2 = ProxyChain(
+        {ProxyUriToProxyServer("foo:444", ProxyServer::SCHEME_HTTPS),
+         ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS)});
+    EXPECT_EQ(proxy_chain2.ToDebugString(),
+              "[https://foo:444, https://foo:555]");
+  }
+
+  ProxyChain proxy_chain_with_opaque_data = ProxyChain::WithOpaqueData(
+      {ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS)},
+      /*opaque_data=*/123);
+  EXPECT_EQ(proxy_chain_with_opaque_data.ToDebugString(),
+            "[https://foo:555] (Opaque data 123)");
 }
 
 TEST(ProxyChainTest, FromSchemeHostAndPort) {
-  const struct {
+  struct Tests {
     const ProxyServer::Scheme input_scheme;
     const char* const input_host;
     const std::optional<uint16_t> input_port;
     const char* const input_port_str;
     const char* const expected_host;
     const uint16_t expected_port;
-  } tests[] = {
+  };
+  const auto tests = std::to_array<Tests>({
       {ProxyServer::SCHEME_HTTP, "foopy", 80, "80", "foopy", 80},
 
       // Non-standard port
@@ -150,7 +150,7 @@ TEST(ProxyChainTest, FromSchemeHostAndPort) {
       {ProxyServer::SCHEME_HTTPS, "foopy", std::nullopt, "", "foopy", 443},
       {ProxyServer::SCHEME_SOCKS4, "foopy", std::nullopt, "", "foopy", 1080},
       {ProxyServer::SCHEME_SOCKS5, "foopy", std::nullopt, "", "foopy", 1080},
-  };
+  });
 
   for (size_t i = 0; i < std::size(tests); ++i) {
     SCOPED_TRACE(base::NumberToString(i) + ": " + tests[i].input_host + ":" +
@@ -173,7 +173,7 @@ TEST(ProxyChainTest, FromSchemeHostAndPort) {
 }
 
 TEST(ProxyChainTest, InvalidHostname) {
-  const char* const tests[]{
+  const auto tests = std::to_array<const char*>({
       "",
       "[]",
       "[foo]",
@@ -184,7 +184,7 @@ TEST(ProxyChainTest, InvalidHostname) {
       "3ffe:2a00:100:7031::1]",
       "[3ffe:2a00:100:7031::1",
       "foo.80",
-  };
+  });
 
   for (size_t i = 0; i < std::size(tests); ++i) {
     SCOPED_TRACE(base::NumberToString(i) + ": " + tests[i]);
@@ -195,12 +195,12 @@ TEST(ProxyChainTest, InvalidHostname) {
 }
 
 TEST(ProxyChainTest, InvalidPort) {
-  const char* const tests[]{
+  const auto tests = std::to_array<const char*>({
       "-1",
       "65536",
       "foo",
       "0x35",
-  };
+  });
 
   for (size_t i = 0; i < std::size(tests); ++i) {
     SCOPED_TRACE(base::NumberToString(i) + ": " + tests[i]);
@@ -233,23 +233,20 @@ TEST(ProxyChainTest, SplitLast) {
   auto proxy_server3 =
       ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS);
 
-  auto chain3 = ProxyChain::ForIpProtection(
-      {proxy_server1, proxy_server2, proxy_server3});
-  EXPECT_EQ(chain3.SplitLast(),
-            std::make_pair(
-                ProxyChain::ForIpProtection({proxy_server1, proxy_server2}),
-                proxy_server3));
-
   auto chain1 = ProxyChain({proxy_server1});
   EXPECT_EQ(chain1.SplitLast(),
             std::make_pair(ProxyChain::Direct(), proxy_server1));
 
-#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
-  // Multi-proxy chains (not for Ip Protection) are only valid in debug builds.
-  auto chain2 = ProxyChain({proxy_server1, proxy_server2});
-  EXPECT_EQ(chain2.SplitLast(),
-            std::make_pair(ProxyChain({proxy_server1}), proxy_server2));
-#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
+  if (kAreMultiProxyChainsValid) {
+    auto chain2 = ProxyChain({proxy_server1, proxy_server2});
+    EXPECT_EQ(chain2.SplitLast(),
+              std::make_pair(ProxyChain({proxy_server1}), proxy_server2));
+
+    auto chain3 = ProxyChain({proxy_server1, proxy_server2, proxy_server3});
+    EXPECT_EQ(chain3.SplitLast(),
+              std::make_pair(ProxyChain({proxy_server1, proxy_server2}),
+                             proxy_server3));
+  }
 }
 
 TEST(ProxyChainTest, Prefix) {
@@ -259,17 +256,27 @@ TEST(ProxyChainTest, Prefix) {
       ProxyUriToProxyServer("foo:444", ProxyServer::SCHEME_HTTPS);
   auto proxy_server3 =
       ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS);
-  auto chain = ProxyChain::ForIpProtection(
-      {proxy_server1, proxy_server2, proxy_server3}, /*chain_id=*/2);
-  EXPECT_EQ(chain.Prefix(0), ProxyChain::ForIpProtection({}, /*chain_id=*/2));
-  EXPECT_EQ(chain.Prefix(1),
-            ProxyChain::ForIpProtection({proxy_server1}, /*chain_id=*/2));
-  EXPECT_EQ(chain.Prefix(2),
-            ProxyChain::ForIpProtection({proxy_server1, proxy_server2},
-                                        /*chain_id=*/2));
-  EXPECT_EQ(chain.Prefix(3),
-            ProxyChain::ForIpProtection(
-                {proxy_server1, proxy_server2, proxy_server3}, /*chain_id=*/2));
+
+  const auto empty_proxy_chain = ProxyChain::Direct();
+  EXPECT_EQ(empty_proxy_chain.Prefix(0), empty_proxy_chain);
+
+  const auto single_proxy_chain = ProxyChain({proxy_server1});
+  EXPECT_EQ(single_proxy_chain.Prefix(0), empty_proxy_chain);
+  EXPECT_EQ(single_proxy_chain.Prefix(1), single_proxy_chain);
+
+  if (kAreMultiProxyChainsValid) {
+    const auto double_proxy_chain = ProxyChain({proxy_server1, proxy_server2});
+    EXPECT_EQ(double_proxy_chain.Prefix(0), empty_proxy_chain);
+    EXPECT_EQ(double_proxy_chain.Prefix(1), single_proxy_chain);
+    EXPECT_EQ(double_proxy_chain.Prefix(2), double_proxy_chain);
+
+    auto triple_proxy_chain =
+        ProxyChain({proxy_server1, proxy_server2, proxy_server3});
+    EXPECT_EQ(triple_proxy_chain.Prefix(0), empty_proxy_chain);
+    EXPECT_EQ(triple_proxy_chain.Prefix(1), single_proxy_chain);
+    EXPECT_EQ(triple_proxy_chain.Prefix(2), double_proxy_chain);
+    EXPECT_EQ(triple_proxy_chain.Prefix(3), triple_proxy_chain);
+  }
 }
 
 TEST(ProxyChainTest, First) {
@@ -279,14 +286,13 @@ TEST(ProxyChainTest, First) {
   auto chain = ProxyChain({proxy_server1});
   EXPECT_EQ(chain.First(), proxy_server1);
 
-#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
-  // Multi-proxy chains (not for Ip Protection) are only valid in debug builds.
-  auto proxy_server2 =
-      ProxyUriToProxyServer("foo:444", ProxyServer::SCHEME_HTTPS);
+  if (kAreMultiProxyChainsValid) {
+    auto proxy_server2 =
+        ProxyUriToProxyServer("foo:444", ProxyServer::SCHEME_HTTPS);
 
-  chain = ProxyChain({proxy_server1, proxy_server2});
-  EXPECT_EQ(chain.First(), proxy_server1);
-#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
+    chain = ProxyChain({proxy_server1, proxy_server2});
+    EXPECT_EQ(chain.First(), proxy_server1);
+  }
 }
 
 TEST(ProxyChainTest, Last) {
@@ -296,74 +302,49 @@ TEST(ProxyChainTest, Last) {
   auto chain = ProxyChain({proxy_server1});
   EXPECT_EQ(chain.Last(), proxy_server1);
 
-#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
-  // Multi-proxy chains (not for Ip Protection) are only valid in debug builds.
-  auto proxy_server2 =
-      ProxyUriToProxyServer("foo:444", ProxyServer::SCHEME_HTTPS);
+  if (kAreMultiProxyChainsValid) {
+    auto proxy_server2 =
+        ProxyUriToProxyServer("foo:444", ProxyServer::SCHEME_HTTPS);
 
-  chain = ProxyChain({proxy_server1, proxy_server2});
-  EXPECT_EQ(chain.Last(), proxy_server2);
-#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
+    chain = ProxyChain({proxy_server1, proxy_server2});
+    EXPECT_EQ(chain.Last(), proxy_server2);
+  }
 }
 
-TEST(ProxyChainTest, IsForIpProtection) {
+TEST(ProxyChainTest, WithOpaqueData) {
   auto regular_proxy_chain1 = ProxyChain::Direct();
-  EXPECT_FALSE(regular_proxy_chain1.is_for_ip_protection());
-
-  auto ip_protection_proxy_chain1 =
-      ProxyChain::ForIpProtection(std::vector<ProxyServer>());
-  EXPECT_TRUE(ip_protection_proxy_chain1.is_for_ip_protection());
+  EXPECT_FALSE(regular_proxy_chain1.opaque_data().has_value());
 
   auto regular_proxy_chain2 =
       ProxyChain({ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS),
                   ProxyUriToProxyServer("foo:666", ProxyServer::SCHEME_HTTPS)});
-  EXPECT_FALSE(regular_proxy_chain2.is_for_ip_protection());
+  EXPECT_FALSE(regular_proxy_chain2.opaque_data().has_value());
 
-  auto ip_protection_proxy_chain2 = ProxyChain::ForIpProtection(
-      {ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS),
-       ProxyUriToProxyServer("foo:666", ProxyServer::SCHEME_HTTPS)});
-  EXPECT_TRUE(ip_protection_proxy_chain2.is_for_ip_protection());
-}
+  auto proxy_chain_with_opaque_data1 =
+      ProxyChain::WithOpaqueData(std::vector<ProxyServer>(),
+                                 /*opaque_data=*/123);
+  EXPECT_TRUE(proxy_chain_with_opaque_data1.opaque_data().has_value());
+  EXPECT_EQ(*proxy_chain_with_opaque_data1.opaque_data(), 123);
+  EXPECT_TRUE(
+      proxy_chain_with_opaque_data1.proxy_servers_if_valid().has_value());
+  EXPECT_TRUE(proxy_chain_with_opaque_data1.proxy_servers_if_valid()->empty());
 
-TEST(ProxyChainTest, ForIpProtection) {
-  auto ip_protection_proxy_chain1 =
-      ProxyChain::ForIpProtection(std::vector<ProxyServer>());
-  EXPECT_TRUE(ip_protection_proxy_chain1.is_direct());
-  EXPECT_TRUE(ip_protection_proxy_chain1.is_for_ip_protection());
-  EXPECT_EQ(ip_protection_proxy_chain1.ip_protection_chain_id(),
-            ProxyChain::kDefaultIpProtectionChainId);
+  auto proxy_chain_copy = proxy_chain_with_opaque_data1;
+  EXPECT_TRUE(proxy_chain_copy.opaque_data().has_value());
+  EXPECT_EQ(*proxy_chain_copy.opaque_data(), 123);
+  EXPECT_TRUE(proxy_chain_copy.proxy_servers_if_valid().has_value());
 
-  // Ensure that ProxyChain can be reassigned a new value created using its own
-  // `proxy_severs()`.
-  auto proxy_chain =
-      ProxyChain({ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS)});
-  auto copied_proxy_chain = proxy_chain;
-
-  // Assert that the newly created `ProxyChain` is not for IP protection.
-  EXPECT_FALSE(proxy_chain.is_for_ip_protection());
-  EXPECT_EQ(proxy_chain.ip_protection_chain_id(),
-            ProxyChain::kNotIpProtectionChainId);
-
-  // Re-assign new value to `proxy_chain` by using its own proxy servers to
-  // create a proxy chain for IP protection.
-  proxy_chain =
-      ProxyChain::ForIpProtection(std::move(proxy_chain.proxy_servers()));
-
-  // Assert re-assigned proxy chain is now for IP protection and contains the
-  // same servers from the original copy.
-  EXPECT_TRUE(proxy_chain.is_for_ip_protection());
-  EXPECT_EQ(proxy_chain.ip_protection_chain_id(),
-            ProxyChain::kDefaultIpProtectionChainId);
-  EXPECT_FALSE(copied_proxy_chain.is_for_ip_protection());
-  EXPECT_EQ(proxy_chain.proxy_servers(), copied_proxy_chain.proxy_servers());
-
-  auto chain_with_id = ProxyChain::ForIpProtection(
-      {ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS),
-       ProxyUriToProxyServer("foo:666", ProxyServer::SCHEME_HTTPS)},
-      /*chain_id=*/3);
-  EXPECT_FALSE(chain_with_id.is_direct());
-  EXPECT_TRUE(chain_with_id.is_for_ip_protection());
-  EXPECT_EQ(chain_with_id.ip_protection_chain_id(), 3);
+  const auto proxy_servers = std::vector<ProxyServer>(
+      {ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS)});
+  auto proxy_chain_with_opaque_data2 =
+      ProxyChain::WithOpaqueData(proxy_servers,
+                                 /*opaque_data=*/333);
+  EXPECT_TRUE(proxy_chain_with_opaque_data2.opaque_data().has_value());
+  EXPECT_EQ(proxy_chain_with_opaque_data2.opaque_data(), 333);
+  EXPECT_TRUE(
+      proxy_chain_with_opaque_data2.proxy_servers_if_valid().has_value());
+  EXPECT_EQ(*proxy_chain_with_opaque_data2.proxy_servers_if_valid(),
+            proxy_servers);
 }
 
 TEST(ProxyChainTest, IsGetToProxyAllowed) {
@@ -404,32 +385,11 @@ TEST(ProxyChainTest, IsValid) {
   // sequence of schemes.
   EXPECT_FALSE(ProxyChain({https1, quic2}).IsValid());
   EXPECT_FALSE(ProxyChain({https1, https2, quic1, quic2}).IsValid());
-  // ProxyChain cannot contains socks server. Only QUIC and HTTPS.
+  // Multi-hop ProxyChains cannot contain a SOCKS server. Only QUIC and HTTPS.
   EXPECT_FALSE(ProxyChain({socks, https1}).IsValid());
   EXPECT_FALSE(ProxyChain({socks, https1, https2}).IsValid());
   EXPECT_FALSE(ProxyChain({https1, socks}).IsValid());
   EXPECT_FALSE(ProxyChain({https1, https2, socks}).IsValid());
-
-  // IP protection accepts chains with SCHEME_QUIC and/or multi-proxy chains
-  EXPECT_TRUE(ProxyChain::ForIpProtection({https1}).IsValid());
-  EXPECT_TRUE(ProxyChain::ForIpProtection({quic1}).IsValid());
-  EXPECT_TRUE(ProxyChain::ForIpProtection({https1, https2}).IsValid());
-  EXPECT_TRUE(ProxyChain::ForIpProtection({quic1, https1}).IsValid());
-  EXPECT_TRUE(
-      ProxyChain::ForIpProtection({quic1, quic2, https1, https2}).IsValid());
-
-  // IP protection CHECKs on failure instead of just creating an invalid chain.
-  // QUIC cannot follow HTTPS proxy server.
-  EXPECT_CHECK_DEATH(ProxyChain::ForIpProtection({https1, quic2}).IsValid());
-  EXPECT_CHECK_DEATH(
-      ProxyChain::ForIpProtection({https1, https2, quic1, quic2}).IsValid());
-  // Socks proxy server is not valid for multi-proxy chain.
-  EXPECT_CHECK_DEATH(ProxyChain::ForIpProtection({socks, https1}).IsValid());
-  EXPECT_CHECK_DEATH(
-      ProxyChain::ForIpProtection({socks, https1, https2}).IsValid());
-  EXPECT_CHECK_DEATH(ProxyChain::ForIpProtection({https1, socks}).IsValid());
-  EXPECT_CHECK_DEATH(
-      ProxyChain::ForIpProtection({https1, https2, socks}).IsValid());
 
 #if !BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
   bool multi_proxy_chain_supported = false;
@@ -445,7 +405,7 @@ TEST(ProxyChainTest, IsValid) {
 #else  // BUILDFLAG(ENABLE_QUIC_PROXY_SUPPORT)
   bool is_quic_supported = true;
 #endif
-  // Multi-proxy chains are only supported in debug mode.
+  // QUIC proxy chains are only supported in debug mode.
   EXPECT_EQ(ProxyChain({quic1}).IsValid(), is_quic_supported);
 
 // If quic proxy support is enabled AND multi-proxy chain support is
@@ -460,22 +420,28 @@ TEST(ProxyChainTest, IsValid) {
             is_multi_proxy_quic_supported);
   EXPECT_EQ(ProxyChain({quic1, quic2, https1, https2}).IsValid(),
             is_multi_proxy_quic_supported);
+
+  // `ProxyChain::WithOpaqueData` should not crash when the proxy server list
+  // is invalid.
+  EXPECT_FALSE(ProxyChain::WithOpaqueData({https1, quic2}, /*opaque_data=*/123)
+                   .IsValid());
 }
 
 TEST(ProxyChainTest, Unequal) {
   // Ordered proxy chains.
   std::vector<ProxyChain> proxy_chain_list = {
+      ProxyChain(),
       ProxyChain::Direct(),
       ProxyUriToProxyChain("foo:333", ProxyServer::SCHEME_HTTP),
       ProxyUriToProxyChain("foo:444", ProxyServer::SCHEME_HTTP),
-      ProxyChain({ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS),
-                  ProxyUriToProxyServer("foo:666", ProxyServer::SCHEME_HTTPS)}),
       ProxyUriToProxyChain("socks4://foo:33", ProxyServer::SCHEME_SOCKS4),
       ProxyUriToProxyChain("http://foo:33", ProxyServer::SCHEME_HTTP),
-      ProxyChain({ProxyUriToProxyChain("bar:33", ProxyServer::SCHEME_HTTP)}),
-      ProxyChain::ForIpProtection(
-          {ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS),
-           ProxyUriToProxyServer("foo:666", ProxyServer::SCHEME_HTTPS)})};
+      ProxyChain({ProxyUriToProxyChain("bar:33", ProxyServer::SCHEME_HTTP)})};
+  if (kAreMultiProxyChainsValid) {
+    proxy_chain_list.push_back(ProxyChain(
+        {ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS),
+         ProxyUriToProxyServer("foo:666", ProxyServer::SCHEME_HTTPS)}));
+  }
 
   // Unordered proxy chains.
   std::set<ProxyChain> proxy_chain_set(proxy_chain_list.begin(),
@@ -540,9 +506,10 @@ TEST(ProxyChainTest, PickleDirect) {
   base::Pickle pickle;
   proxy_chain.Persist(&pickle);
   base::PickleIterator iter(pickle);
-  ProxyChain proxy_chain_from_pickle;
-  proxy_chain_from_pickle.InitFromPickle(&iter);
-  EXPECT_EQ(proxy_chain, proxy_chain_from_pickle);
+  std::optional<ProxyChain> proxy_chain_from_pickle =
+      ProxyChain::InitFromPickle(iter);
+  ASSERT_TRUE(proxy_chain_from_pickle);
+  EXPECT_EQ(proxy_chain, *proxy_chain_from_pickle);
 }
 
 TEST(ProxyChainTest, PickleOneProxy) {
@@ -551,23 +518,61 @@ TEST(ProxyChainTest, PickleOneProxy) {
   base::Pickle pickle;
   proxy_chain.Persist(&pickle);
   base::PickleIterator iter(pickle);
-  ProxyChain proxy_chain_from_pickle;
-  proxy_chain_from_pickle.InitFromPickle(&iter);
-  EXPECT_EQ(proxy_chain, proxy_chain_from_pickle);
+  std::optional<ProxyChain> proxy_chain_from_pickle =
+      ProxyChain::InitFromPickle(iter);
+  ASSERT_TRUE(proxy_chain_from_pickle);
+  EXPECT_EQ(proxy_chain, *proxy_chain_from_pickle);
 }
 
-#if !BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
-// Multi-proxy chains that are not for Ip Protection are not allowed in release
-// builds. If created, it should be considered invalid.
-TEST(ProxyChainTest, MultiProxyChainNotForIpProtectionInvalidProxyChain) {
+TEST(ProxyChainTest, UnpickleLegacyIpProtectionChainId) {
+  ProxyServer proxy_server =
+      ProxyUriToProxyServer("foo:11", ProxyServer::SCHEME_HTTPS);
+  base::Pickle pickle;
+  pickle.WriteInt(2);  // Legacy non-default ip_protection_chain_id
+  pickle.WriteInt(1);  // Length of the chain
+  proxy_server.Persist(&pickle);
+
+  base::PickleIterator iter(pickle);
+  std::optional<ProxyChain> proxy_chain_from_pickle =
+      ProxyChain::InitFromPickle(iter);
+  ASSERT_TRUE(proxy_chain_from_pickle);
+  EXPECT_EQ(ProxyChain(proxy_server), *proxy_chain_from_pickle);
+  EXPECT_TRUE(iter.ReachedEnd());
+}
+
+TEST(ProxyChainTest, UnpickleInvalidProxy) {
+  ProxyServer invalid_proxy_server;
+  // Manually pickle a proxy chain with an invalid proxy server.
+  base::Pickle pickle;
+  pickle.WriteInt(-1);  // Dummy deprecated ip_protection_chain_id
+  pickle.WriteInt(1);   // Length of the chain
+  invalid_proxy_server.Persist(&pickle);
+
+  base::PickleIterator iter(pickle);
+  // Unpickling should fail and leave us with an invalid proxy chain.
+  EXPECT_FALSE(ProxyChain::InitFromPickle(iter));
+  // Make sure that we unpickled the invalid proxy server.
+  EXPECT_TRUE(iter.ReachedEnd());
+}
+
+// Multi-proxy chains are not allowed in release builds. If created, they should
+// be considered invalid.
+TEST(ProxyChainTest, MultiProxyChainInvalidWhenDisabled) {
+  if (kAreMultiProxyChainsValid) {
+    GTEST_SKIP() << "Only relevant when multi-proxy chains are invalid.";
+  }
   ProxyChain invalid_chain =
       ProxyChain({ProxyUriToProxyServer("foo:11", ProxyServer::SCHEME_HTTPS),
                   ProxyUriToProxyServer("hoo:11", ProxyServer::SCHEME_HTTPS)});
 
   EXPECT_FALSE(invalid_chain.IsValid());
 }
-#else  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
+
 TEST(ProxyChainTest, MultiProxyChain) {
+  if (!kAreMultiProxyChainsValid) {
+    GTEST_SKIP() << "Only relevant when multi-proxy chains are valid.";
+  }
+
   auto proxy_server1 =
       ProxyUriToProxyServer("foo:333", ProxyServer::SCHEME_HTTPS);
   auto proxy_server2 =
@@ -587,56 +592,24 @@ TEST(ProxyChainTest, MultiProxyChain) {
   ASSERT_EQ(proxy.GetProxyServer(0), proxy_server1);
   ASSERT_EQ(proxy.GetProxyServer(1), proxy_server2);
   ASSERT_EQ(proxy.GetProxyServer(2), proxy_server3);
-
-  // Ensure that proxy chains are equal even if one is for IP Protection.
-  auto regular_proxy_chain = ProxyChain({proxy_server1, proxy_server2});
-  auto ip_protection_proxy_chain =
-      ProxyChain::ForIpProtection({proxy_server1, proxy_server2});
-  EXPECT_TRUE(ip_protection_proxy_chain.is_for_ip_protection());
-  EXPECT_EQ(regular_proxy_chain.proxy_servers(),
-            ip_protection_proxy_chain.proxy_servers());
-}
-
-TEST(ProxyChainTest, MultiProxyChainsCanBeConvertedToForIpProtection) {
-  ProxyChain proxy_chain =
-      ProxyChain({ProxyUriToProxyServer("foo:555", ProxyServer::SCHEME_HTTPS),
-                  ProxyUriToProxyServer("foo:666", ProxyServer::SCHEME_HTTPS)});
-  ProxyChain copied_proxy_chain = proxy_chain;
-
-  // Assert the proxy chain is currently not for ip protection.
-  EXPECT_FALSE(proxy_chain.is_for_ip_protection());
-  EXPECT_EQ(proxy_chain.ip_protection_chain_id(),
-            ProxyChain::kNotIpProtectionChainId);
-
-  // Convert proxy_chain to be for IP protection.
-  proxy_chain =
-      ProxyChain::ForIpProtection(std::move(proxy_chain.proxy_servers()));
-
-  // Assert proxy_chain now shows it is for IP protection while copied proxy
-  // chain still isn't.
-  EXPECT_TRUE(proxy_chain.is_for_ip_protection());
-  EXPECT_EQ(proxy_chain.ip_protection_chain_id(),
-            ProxyChain::kDefaultIpProtectionChainId);
-  EXPECT_FALSE(copied_proxy_chain.is_for_ip_protection());
-  EXPECT_EQ(copied_proxy_chain.ip_protection_chain_id(),
-            ProxyChain::kNotIpProtectionChainId);
-
-  // Ensure servers contained are still equal.
-  EXPECT_EQ(proxy_chain.proxy_servers(), copied_proxy_chain.proxy_servers());
 }
 
 TEST(ProxyChainTest, PickleTwoProxies) {
+  if (!kAreMultiProxyChainsValid) {
+    GTEST_SKIP() << "Only relevant when multi-proxy chains are valid.";
+  }
+
   ProxyChain proxy_chain =
       ProxyChain({ProxyUriToProxyServer("foo:11", ProxyServer::SCHEME_HTTPS),
                   ProxyUriToProxyServer("foo:22", ProxyServer::SCHEME_HTTPS)});
   base::Pickle pickle;
   proxy_chain.Persist(&pickle);
   base::PickleIterator iter(pickle);
-  ProxyChain proxy_chain_from_pickle;
-  proxy_chain_from_pickle.InitFromPickle(&iter);
-  EXPECT_EQ(proxy_chain, proxy_chain_from_pickle);
+  std::optional<ProxyChain> proxy_chain_from_pickle =
+      ProxyChain::InitFromPickle(iter);
+  ASSERT_TRUE(proxy_chain_from_pickle);
+  EXPECT_EQ(proxy_chain, *proxy_chain_from_pickle);
 }
-#endif
 
 }  // namespace
 

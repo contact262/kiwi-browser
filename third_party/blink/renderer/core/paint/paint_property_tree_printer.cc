@@ -15,7 +15,7 @@
 #include "third_party/blink/renderer/core/layout/layout_object.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/page/page.h"
-#include "third_party/blink/renderer/core/paint/fragment_data_iterator.h"
+#include "third_party/blink/renderer/core/paint/fragment_data.h"
 #include "third_party/blink/renderer/core/paint/object_paint_properties.h"
 #include "third_party/blink/renderer/core/view_transition/view_transition.h"
 #include "third_party/blink/renderer/core/view_transition/view_transition_utils.h"
@@ -65,7 +65,7 @@ class FrameViewPropertyTreePrinter : public PropertyTreePrinter {
   }
 
   void CollectNodes(const LayoutObject& object) {
-    for (const FragmentData& fragment : FragmentDataIterator(object)) {
+    for (const FragmentData& fragment : object.FragmentList()) {
       if (const auto* properties = fragment.PaintProperties()) {
         collector_.AddObjectPaintProperties(*properties, *this);
       }
@@ -91,7 +91,7 @@ class TransformNodeCollector : public NodeCollector {
   }
   void AddObjectPaintProperties(const ObjectPaintProperties& properties,
                                 PropertyTreePrinter& printer) const override {
-    properties.AddTransformNodesToPrinter(printer);
+    properties.AddNodesToPrinter<TransformPaintPropertyNodeOrAlias>(printer);
   }
 };
 
@@ -99,7 +99,7 @@ class ClipNodeCollector : public NodeCollector {
  public:
   void AddObjectPaintProperties(const ObjectPaintProperties& properties,
                                 PropertyTreePrinter& printer) const override {
-    properties.AddClipNodesToPrinter(printer);
+    properties.AddNodesToPrinter<ClipPaintPropertyNodeOrAlias>(printer);
   }
 };
 
@@ -107,7 +107,7 @@ class EffectNodeCollector : public NodeCollector {
  public:
   void AddObjectPaintProperties(const ObjectPaintProperties& properties,
                                 PropertyTreePrinter& printer) const override {
-    properties.AddEffectNodesToPrinter(printer);
+    properties.AddNodesToPrinter<EffectPaintPropertyNodeOrAlias>(printer);
   }
 
   void AddOtherProperties(const LocalFrameView& frame_view,
@@ -126,7 +126,7 @@ class ScrollNodeCollector : public NodeCollector {
 
   void AddObjectPaintProperties(const ObjectPaintProperties& properties,
                                 PropertyTreePrinter& printer) const override {
-    properties.AddScrollNodesToPrinter(printer);
+    properties.AddNodesToPrinter<ScrollPaintPropertyNode>(printer);
   }
 };
 
@@ -140,7 +140,7 @@ void SetDebugName(const PaintPropertyNode* node,
                   const String& name,
                   const LayoutObject& object) {
   if (node) {
-    SetDebugName(node, name + " (" + object.DebugName() + ")");
+    SetDebugName(node, StrCat({name, " (", object.DebugName(), ")"}));
   }
 }
 
@@ -166,6 +166,8 @@ void UpdateDebugNames(const LayoutObject& object,
   SetDebugName(properties.StickyTranslation(), "StickyTranslation", object);
   SetDebugName(properties.AnchorPositionScrollTranslation(),
                "AnchorPositionScrollTranslation", object);
+  SetDebugName(properties.ElementCanvasTransform(), "ElementCanvasTransform",
+               object);
   SetDebugName(properties.Translate(), "Translate", object);
   SetDebugName(properties.Rotate(), "Rotate", object);
   SetDebugName(properties.Scale(), "Scale", object);
@@ -174,10 +176,12 @@ void UpdateDebugNames(const LayoutObject& object,
   SetDebugName(properties.Perspective(), "Perspective", object);
   SetDebugName(properties.ReplacedContentTransform(),
                "ReplacedContentTransform", object);
+  SetDebugName(properties.ContentTranslation(), "ContentTranslation", object);
   SetDebugName(properties.ScrollTranslation(), "ScrollTranslation", object);
   SetDebugName(properties.TransformIsolationNode(), "TransformIsolationNode",
                object);
 
+  SetDebugName(properties.ElementCanvasClip(), "ElementCanvasClip", object);
   SetDebugName(properties.ClipPathClip(), "ClipPathClip", object);
   SetDebugName(properties.MaskClip(), "MaskClip", object);
   SetDebugName(properties.CssClip(), "CssClip", object);
@@ -187,8 +191,11 @@ void UpdateDebugNames(const LayoutObject& object,
                "PixelMovingFilterClip", object);
   SetDebugName(properties.OverflowControlsClip(), "OverflowControlsClip",
                object);
+  SetDebugName(properties.LineClampFloatClip(), "LineClampFloatClip", object);
   SetDebugName(properties.BackgroundClip(), "BackgroundClip", object);
   SetDebugName(properties.InnerBorderRadiusClip(), "InnerBorderRadiusClip",
+               object);
+  SetDebugName(properties.InnerBorderShapeClip(), "InnerBorderShapeClip",
                object);
   SetDebugName(properties.OverflowClip(), "OverflowClip", object);
   SetDebugName(properties.ClipIsolationNode(), "ClipIsolationNode", object);
@@ -205,6 +212,10 @@ void UpdateDebugNames(const LayoutObject& object,
   SetDebugName(properties.ElementCaptureEffect(), "ElementCaptureEffect",
                object);
   SetDebugName(properties.EffectIsolationNode(), "EffectIsolationNode", object);
+  SetDebugName(properties.ViewTransitionEffect(), "ViewTransitionEffect",
+               object);
+  SetDebugName(properties.ViewTransitionScopeRootEffect(),
+               "ViewTransitionScopeRootEffect", object);
 
   SetDebugName(properties.Scroll(), "Scroll", object);
 }
@@ -237,22 +248,25 @@ void ShowScrollPropertyTree(const blink::LocalFrameView& rootFrame) {
   LOG(INFO) << "Scroll tree:\n" << ScrollPropertyTreeAsString(rootFrame).Utf8();
 }
 
-String TransformPropertyTreeAsString(const blink::LocalFrameView& rootFrame) {
+blink::String TransformPropertyTreeAsString(
+    const blink::LocalFrameView& rootFrame) {
   return blink::FrameViewPropertyTreePrinter(blink::TransformNodeCollector())
       .TreeAsString(rootFrame);
 }
 
-String ClipPropertyTreeAsString(const blink::LocalFrameView& rootFrame) {
+blink::String ClipPropertyTreeAsString(const blink::LocalFrameView& rootFrame) {
   return blink::FrameViewPropertyTreePrinter(blink::ClipNodeCollector())
       .TreeAsString(rootFrame);
 }
 
-String EffectPropertyTreeAsString(const blink::LocalFrameView& rootFrame) {
+blink::String EffectPropertyTreeAsString(
+    const blink::LocalFrameView& rootFrame) {
   return blink::FrameViewPropertyTreePrinter(blink::EffectNodeCollector())
       .TreeAsString(rootFrame);
 }
 
-String ScrollPropertyTreeAsString(const blink::LocalFrameView& rootFrame) {
+blink::String ScrollPropertyTreeAsString(
+    const blink::LocalFrameView& rootFrame) {
   return blink::FrameViewPropertyTreePrinter(blink::ScrollNodeCollector())
       .TreeAsString(rootFrame);
 }

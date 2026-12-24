@@ -11,12 +11,15 @@
 #include "third_party/blink/renderer/core/animation/animation_test_helpers.h"
 #include "third_party/blink/renderer/core/animation/document_timeline.h"
 #include "third_party/blink/renderer/core/animation/element_animations.h"
+#include "third_party/blink/renderer/core/css/active_style_sheets.h"
 #include "third_party/blink/renderer/core/css/cascade_layer_map.h"
 #include "third_party/blink/renderer/core/css/css_flip_revert_value.h"
 #include "third_party/blink/renderer/core/css/css_image_set_value.h"
 #include "third_party/blink/renderer/core/css/css_image_value.h"
+#include "third_party/blink/renderer/core/css/css_style_declaration.h"
 #include "third_party/blink/renderer/core/css/css_test_helpers.h"
 #include "third_party/blink/renderer/core/css/css_value_list.h"
+#include "third_party/blink/renderer/core/css/media_feature_names.h"
 #include "third_party/blink/renderer/core/css/out_of_flow_data.h"
 #include "third_party/blink/renderer/core/css/parser/css_parser_local_context.h"
 #include "third_party/blink/renderer/core/css/post_style_update_scope.h"
@@ -27,9 +30,10 @@
 #include "third_party/blink/renderer/core/css/resolver/style_resolver_state.h"
 #include "third_party/blink/renderer/core/css/style_change_reason.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
+#include "third_party/blink/renderer/core/css/style_scope_data.h"
 #include "third_party/blink/renderer/core/css/style_sheet_contents.h"
 #include "third_party/blink/renderer/core/dom/document.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
+#include "third_party/blink/renderer/core/dom/dom_token_list.h"
 #include "third_party/blink/renderer/core/dom/pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
 #include "third_party/blink/renderer/core/dom/text.h"
@@ -38,13 +42,17 @@
 #include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
 #include "third_party/blink/renderer/core/html/html_dialog_element.h"
 #include "third_party/blink/renderer/core/html/html_style_element.h"
+#include "third_party/blink/renderer/core/layout/anchor_evaluator_impl.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
+#include "third_party/blink/renderer/core/page/focus_controller.h"
 #include "third_party/blink/renderer/core/style/anchor_specifier_value.h"
 #include "third_party/blink/renderer/core/style/computed_style_constants.h"
+#include "third_party/blink/renderer/core/testing/color_scheme_helper.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/geometry/calculation_value.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
+#include "third_party/blink/renderer/platform/wtf/text/format.h"
 
 namespace blink {
 
@@ -64,7 +72,8 @@ class StyleResolverTest : public PageTestBase {
   }
 
   String ComputedValue(String name, const ComputedStyle& style) {
-    CSSPropertyRef ref(name, GetDocument());
+    AtomicString atomic_name(name);
+    CSSPropertyRef ref(&atomic_name, GetDocument());
     DCHECK(ref.IsValid());
     return ref.GetProperty()
         .CSSValueFromComputedStyle(style, nullptr, false,
@@ -76,6 +85,25 @@ class StyleResolverTest : public PageTestBase {
                      ElementRuleCollector& collector) {
     GetDocument().GetStyleEngine().GetStyleResolver().MatchAllRules(
         state, collector, false /* include_smil_properties */);
+  }
+
+  MatchedPropertiesVector MatchedAuthorProperties(Document& document,
+                                                  Element& element) {
+    StyleResolverState state(GetDocument(), element);
+    SelectorFilter filter;
+    MatchResult match_result;
+    ElementRuleCollector collector(state.ElementContext(), StyleRecalcContext(),
+                                   filter, match_result,
+                                   EInsideLink::kNotInsideLink);
+    MatchAllRules(state, collector);
+
+    MatchedPropertiesVector matched_properties =
+        match_result.GetMatchedProperties();
+    EraseIf(matched_properties,
+            [](const MatchedProperties& matched_properties) {
+              return matched_properties.data_.origin != CascadeOrigin::kAuthor;
+            });
+    return matched_properties;
   }
 
   bool IsUseCounted(mojom::WebFeature feature) {
@@ -112,19 +140,38 @@ class StyleResolverTest : public PageTestBase {
     return style.MaxHeight();
   }
 
-  void UpdateStyleForOutOfFlow(Element& element, AtomicString try_name) {
+  void UpdateStyleAndLayoutTreeForOutOfFlow(Element& element,
+                                            AtomicString try_name) {
     ScopedCSSName* scoped_name =
         MakeGarbageCollected<ScopedCSSName>(try_name, &GetDocument());
-    StyleRulePositionTry* rule =
-        GetStyleEngine().GetPositionTryRule(*scoped_name);
-    CHECK(rule);
-    GetStyleEngine().UpdateStyleForOutOfFlow(
-        element, /* try_set */ &rule->Properties(), kNoTryTactics,
-        /* anchor_evaluator */ nullptr);
+    PositionTryFallback fallback(scoped_name, kNoTryTactics);
+    GetStyleEngine().UpdateStyleAndLayoutTreeForOutOfFlow(
+        element, &fallback, /*anchor_evaluator=*/nullptr,
+        WritingDirectionMode(WritingMode::kHorizontalTb, TextDirection::kLtr));
   }
 
   size_t GetCurrentOldStylesCount() {
     return PostStyleUpdateScope::CurrentAnimationData()->old_styles_.size();
+  }
+
+  // Create unconnected RuleSets for each active stylesheet to observe
+  // the side effects (which should be nothing).
+  void CreateUnconnectedRuleSets(
+      const ActiveStyleSheetVector& active_stylesheets) {
+    for (const ActiveStyleSheet& active_stylesheet : active_stylesheets) {
+      CSSStyleSheet* sheet = active_stylesheet.first.Get();
+      ASSERT_TRUE(sheet);
+      RuleSet* unconnected_ruleset =
+          GetStyleEngine().CreateUnconnectedRuleSet(*sheet, /*mixins=*/{});
+      ASSERT_TRUE(unconnected_ruleset);
+    }
+  }
+
+  void SetInnerText(const char* selector, const char* text) {
+    HTMLElement* element = DynamicTo<HTMLElement>(
+        GetDocument().QuerySelector(AtomicString(selector)));
+    DCHECK(element);
+    element->setInnerText(text);
   }
 };
 
@@ -134,7 +181,7 @@ class StyleResolverTestCQ : public StyleResolverTest {
 };
 
 TEST_F(StyleResolverTest, StyleForTextInDisplayNone) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <body style="display:none">Text</body>
   )HTML");
 
@@ -150,7 +197,7 @@ TEST_F(StyleResolverTest, StyleForTextInDisplayNone) {
 }
 
 TEST_F(StyleResolverTest, AnimationBaseComputedStyle) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       html { font-size: 10px; }
       body { font-size: 20px; }
@@ -161,7 +208,7 @@ TEST_F(StyleResolverTest, AnimationBaseComputedStyle) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
   ElementAnimations& animations = div->EnsureElementAnimations();
   animations.SetAnimationStyleChange(true);
 
@@ -191,20 +238,22 @@ TEST_F(StyleResolverTest, AnimationBaseComputedStyle) {
 }
 
 TEST_F(StyleResolverTest, HasEmUnits) {
-  GetDocument().documentElement()->setInnerHTML("<div id=div>Test</div>");
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(
+      "<div id=div>Test</div>");
   UpdateAllLifecyclePhasesForTest();
   EXPECT_FALSE(StyleForId("div")->HasEmUnits());
 
-  GetDocument().documentElement()->setInnerHTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(
       "<div id=div style='width:1em'>Test</div>");
   UpdateAllLifecyclePhasesForTest();
   EXPECT_TRUE(StyleForId("div")->HasEmUnits());
 }
 
 TEST_F(StyleResolverTest, BaseReusableIfFontRelativeUnitsAbsent) {
-  GetDocument().documentElement()->setInnerHTML("<div id=div>Test</div>");
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(
+      "<div id=div>Test</div>");
   UpdateAllLifecyclePhasesForTest();
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
 
   auto* effect = CreateSimpleKeyframeEffectForTest(
       div, CSSPropertyID::kFontSize, "50px", "100px");
@@ -222,7 +271,7 @@ TEST_F(StyleResolverTest, BaseReusableIfFontRelativeUnitsAbsent) {
 }
 
 TEST_F(StyleResolverTest, AnimationNotMaskedByImportant) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div {
         width: 10px;
@@ -232,7 +281,7 @@ TEST_F(StyleResolverTest, AnimationNotMaskedByImportant) {
     <div id=div></div>
   )HTML");
   UpdateAllLifecyclePhasesForTest();
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
 
   auto* effect = CreateSimpleKeyframeEffectForTest(div, CSSPropertyID::kWidth,
                                                    "50px", "100px");
@@ -261,7 +310,7 @@ TEST_F(StyleResolverTest, AnimationNotMaskedWithoutElementAnimations) {
 }
 
 TEST_F(StyleResolverTest, AnimationNotMaskedWithoutBitset) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div {
         width: 10px;
@@ -271,7 +320,7 @@ TEST_F(StyleResolverTest, AnimationNotMaskedWithoutBitset) {
     <div id=div></div>
   )HTML");
   UpdateAllLifecyclePhasesForTest();
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
 
   auto* effect = CreateSimpleKeyframeEffectForTest(div, CSSPropertyID::kWidth,
                                                    "50px", "100px");
@@ -292,7 +341,7 @@ TEST_F(StyleResolverTest, AnimationNotMaskedWithoutBitset) {
 }
 
 TEST_F(StyleResolverTest, AnimationMaskedByImportant) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div {
         width: 10px;
@@ -302,7 +351,7 @@ TEST_F(StyleResolverTest, AnimationMaskedByImportant) {
     <div id=div></div>
   )HTML");
   UpdateAllLifecyclePhasesForTest();
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
 
   auto* effect = CreateSimpleKeyframeEffectForTest(div, CSSPropertyID::kHeight,
                                                    "50px", "100px");
@@ -323,9 +372,39 @@ TEST_F(StyleResolverTest, AnimationMaskedByImportant) {
   EXPECT_FALSE(StyleResolver::CanReuseBaseComputedStyle(state));
 }
 
+TEST_F(StyleResolverTest, AnimationWithRevertRuleVoidsBase) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      div {
+        height: 10px;
+      }
+    </style>
+    <div id=div></div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  Element* div = GetElementById("div");
+
+  auto* effect = CreateSimpleKeyframeEffectForTest(div, CSSPropertyID::kHeight,
+                                                   "revert-rule", "100px");
+  GetDocument().Timeline().Play(effect);
+  UpdateAllLifecyclePhasesForTest();
+
+  EXPECT_EQ("10px", ComputedValue("height", *StyleForId("div")));
+
+  div->SetNeedsAnimationStyleRecalc();
+  GetDocument().Lifecycle().AdvanceTo(DocumentLifecycle::kInStyleRecalc);
+  const ComputedStyle* style = StyleForId("div");
+  ASSERT_TRUE(style);
+  EXPECT_TRUE(style->GetBaseComputedStyle());
+
+  StyleResolverState state(GetDocument(), *div);
+  // We cannot use the base style due to a revert-rule-dependent animation.
+  EXPECT_FALSE(StyleResolver::CanReuseBaseComputedStyle(state));
+}
+
 TEST_F(StyleResolverTest,
        TransitionRetargetRelativeFontSizeOnParentlessElement) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       html {
         font-size: 20px;
@@ -372,17 +451,95 @@ TEST_F(StyleResolverTest,
             ComputedValue("font-size", *StyleForId("target")));
 }
 
+TEST_F(StyleResolverTest, TransitionOnNewlyInsertedElement) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #target {
+        opacity: 0;
+        transition: opacity 1000s steps(2, start);
+      }
+      #target.visible { opacity: 1; }
+      #no-transition {
+        opacity: 0;
+        transition: none;
+      }
+      #no-transition.visible { opacity: 1; }
+    </style>
+    <div id=target></div>
+    <div id=no-transition></div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* target = GetElementById("target");
+  ASSERT_TRUE(target);
+  // Merely declaring a transition does not require a base computed style.
+  EXPECT_FALSE(target->GetElementAnimations());
+  EXPECT_FALSE(target->GetComputedStyle()->GetBaseComputedStyle());
+  EXPECT_EQ("0", ComputedValue("opacity", *StyleForId("target")));
+
+  Element* no_transition = GetElementById("no-transition");
+  ASSERT_TRUE(no_transition);
+  EXPECT_FALSE(no_transition->GetElementAnimations());
+  EXPECT_FALSE(no_transition->GetComputedStyle()->GetBaseComputedStyle());
+
+  target->setAttribute(html_names::kClassAttr, AtomicString("visible"));
+  no_transition->setAttribute(html_names::kClassAttr, AtomicString("visible"));
+  UpdateAllLifecyclePhasesForTest();
+
+  ElementAnimations* element_animations = target->GetElementAnimations();
+  ASSERT_TRUE(element_animations);
+  EXPECT_EQ(1u, element_animations->Animations().size());
+  EXPECT_TRUE(target->GetComputedStyle()->GetBaseComputedStyle());
+  EXPECT_EQ("0.5", ComputedValue("opacity", *StyleForId("target")));
+
+  EXPECT_FALSE(no_transition->GetElementAnimations());
+  EXPECT_FALSE(no_transition->GetComputedStyle()->GetBaseComputedStyle());
+  EXPECT_EQ("1", ComputedValue("opacity", *StyleForId("no-transition")));
+}
+
+TEST_F(StyleResolverTest, TransitionWithIncrementalInlineStyle) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #target {
+        transition: opacity 1000s steps(2, start);
+      }
+    </style>
+    <div id=target style="opacity: 0"></div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* target = GetElementById("target");
+  ASSERT_TRUE(target);
+  EXPECT_FALSE(target->GetElementAnimations());
+  EXPECT_FALSE(target->GetComputedStyle()->GetBaseComputedStyle());
+  EXPECT_EQ("0", ComputedValue("opacity", *StyleForId("target")));
+
+  // Mutating an existing independent inline property via CSSStyleDeclaration
+  // sets kIndependentStyleChange, which must still fall back to full
+  // cascade resolution when a transition can start.
+  target->style()->setProperty(GetDocument().GetExecutionContext(), "opacity",
+                               "1", "", ASSERT_NO_EXCEPTION);
+  EXPECT_EQ(kIndependentStyleChange, target->GetStyleChangeType());
+  UpdateAllLifecyclePhasesForTest();
+
+  ElementAnimations* element_animations = target->GetElementAnimations();
+  ASSERT_TRUE(element_animations);
+  EXPECT_EQ(1u, element_animations->Animations().size());
+  EXPECT_TRUE(target->GetComputedStyle()->GetBaseComputedStyle());
+  EXPECT_EQ("0.5", ComputedValue("opacity", *StyleForId("target")));
+}
+
 class StyleResolverFontRelativeUnitTest
     : public testing::WithParamInterface<const char*>,
       public StyleResolverTest {};
 
 TEST_P(StyleResolverFontRelativeUnitTest,
        BaseNotReusableIfFontRelativeUnitPresent) {
-  GetDocument().documentElement()->setInnerHTML(
-      String::Format("<div id=div style='width:1%s'>Test</div>", GetParam()));
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(
+      Format("<div id=div style='width:1{}'>Test</div>", GetParam()));
   UpdateAllLifecyclePhasesForTest();
 
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
   auto* effect = CreateSimpleKeyframeEffectForTest(
       div, CSSPropertyID::kFontSize, "50px", "100px");
   GetDocument().Timeline().Play(effect);
@@ -402,11 +559,11 @@ TEST_P(StyleResolverFontRelativeUnitTest,
 
 TEST_P(StyleResolverFontRelativeUnitTest,
        BaseReusableIfNoFontAffectingAnimation) {
-  GetDocument().documentElement()->setInnerHTML(
-      String::Format("<div id=div style='width:1%s'>Test</div>", GetParam()));
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(
+      Format("<div id=div style='width:1{}'>Test</div>", GetParam()));
   UpdateAllLifecyclePhasesForTest();
 
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
   auto* effect = CreateSimpleKeyframeEffectForTest(div, CSSPropertyID::kHeight,
                                                    "50px", "100px");
   GetDocument().Timeline().Play(effect);
@@ -461,7 +618,7 @@ const CSSImageSetValue& GetBackgroundImageSetValue(const Element* element) {
 }  // namespace
 
 TEST_F(StyleResolverTest, BackgroundImageFetch) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #none {
         display: none;
@@ -540,28 +697,21 @@ TEST_F(StyleResolverTest, BackgroundImageFetch) {
   GetDocument().documentElement()->AppendChild(frameset1);
   GetDocument().documentElement()->AppendChild(frameset2);
 
-  GetDocument()
-      .getElementById(AtomicString("host"))
-      ->AttachShadowRootForTesting(ShadowRootMode::kOpen);
+  GetElementById("host")->AttachShadowRootForTesting(ShadowRootMode::kOpen);
   UpdateAllLifecyclePhasesForTest();
 
-  auto* none = GetDocument().getElementById(AtomicString("none"));
-  auto* inside_none = GetDocument().getElementById(AtomicString("inside-none"));
-  auto* none_image_set =
-      GetDocument().getElementById(AtomicString("none-image-set"));
-  auto* hidden = GetDocument().getElementById(AtomicString("hidden"));
-  auto* inside_hidden =
-      GetDocument().getElementById(AtomicString("inside-hidden"));
-  auto* contents = GetDocument().getElementById(AtomicString("contents"));
-  auto* inside_contents =
-      GetDocument().getElementById(AtomicString("inside-contents"));
-  auto* non_slotted = GetDocument().getElementById(AtomicString("non-slotted"));
-  auto* no_pseudo = GetDocument().getElementById(AtomicString("no-pseudo"));
-  auto* first_line = GetDocument().getElementById(AtomicString("first-line"));
-  auto* first_line_span =
-      GetDocument().getElementById(AtomicString("first-line-span"));
-  auto* first_line_none =
-      GetDocument().getElementById(AtomicString("first-line-none"));
+  auto* none = GetElementById("none");
+  auto* inside_none = GetElementById("inside-none");
+  auto* none_image_set = GetElementById("none-image-set");
+  auto* hidden = GetElementById("hidden");
+  auto* inside_hidden = GetElementById("inside-hidden");
+  auto* contents = GetElementById("contents");
+  auto* inside_contents = GetElementById("inside-contents");
+  auto* non_slotted = GetElementById("non-slotted");
+  auto* no_pseudo = GetElementById("no-pseudo");
+  auto* first_line = GetElementById("first-line");
+  auto* first_line_span = GetElementById("first-line-span");
+  auto* first_line_none = GetElementById("first-line-none");
 
   inside_none->EnsureComputedStyle();
   non_slotted->EnsureComputedStyle();
@@ -574,33 +724,44 @@ TEST_F(StyleResolverTest, BackgroundImageFetch) {
       first_line_none->EnsureComputedStyle(kPseudoIdFirstLine);
 
   ASSERT_TRUE(before_style);
-  EXPECT_TRUE(GetBackgroundImageValue(*before_style).IsCachePending())
+  EXPECT_TRUE(GetBackgroundImageValue(*before_style)
+                  .IsCachePending(GetDocument().Fetcher()))
       << "No fetch for non-generated ::before";
   ASSERT_TRUE(first_line_style);
-  EXPECT_FALSE(GetBackgroundImageValue(*first_line_style).IsCachePending())
+  EXPECT_FALSE(GetBackgroundImageValue(*first_line_style)
+                   .IsCachePending(GetDocument().Fetcher()))
       << "Fetched by layout of ::first-line";
   ASSERT_TRUE(first_line_span_style);
-  EXPECT_TRUE(GetBackgroundImageValue(*first_line_span_style).IsCachePending())
+  EXPECT_TRUE(GetBackgroundImageValue(*first_line_span_style)
+                  .IsCachePending(GetDocument().Fetcher()))
       << "No fetch for inline with ::first-line";
   ASSERT_TRUE(first_line_none_style);
-  EXPECT_TRUE(GetBackgroundImageValue(*first_line_none_style).IsCachePending())
+  EXPECT_TRUE(GetBackgroundImageValue(*first_line_none_style)
+                  .IsCachePending(GetDocument().Fetcher()))
       << "No fetch for display:none with ::first-line";
-  EXPECT_TRUE(GetBackgroundImageValue(none).IsCachePending())
+  EXPECT_TRUE(
+      GetBackgroundImageValue(none).IsCachePending(GetDocument().Fetcher()))
       << "No fetch for display:none";
-  EXPECT_TRUE(GetBackgroundImageValue(inside_none).IsCachePending())
+  EXPECT_TRUE(GetBackgroundImageValue(inside_none)
+                  .IsCachePending(GetDocument().Fetcher()))
       << "No fetch inside display:none";
-  EXPECT_TRUE(GetBackgroundImageSetValue(none_image_set).IsCachePending(1.0f))
+  EXPECT_TRUE(GetBackgroundImageSetValue(none_image_set)
+                  .IsCachePending(GetDocument().Fetcher(), 1.0f))
       << "No fetch for display:none";
-  EXPECT_FALSE(GetBackgroundImageValue(hidden).IsCachePending())
+  EXPECT_FALSE(
+      GetBackgroundImageValue(hidden).IsCachePending(GetDocument().Fetcher()))
       << "Fetch for visibility:hidden";
-  EXPECT_FALSE(GetBackgroundImageValue(inside_hidden).IsCachePending())
+  EXPECT_FALSE(GetBackgroundImageValue(inside_hidden)
+                   .IsCachePending(GetDocument().Fetcher()))
       << "Fetch for inherited visibility:hidden";
-  EXPECT_FALSE(GetBackgroundImageValue(contents).IsCachePending())
+  EXPECT_FALSE(
+      GetBackgroundImageValue(contents).IsCachePending(GetDocument().Fetcher()))
       << "Fetch for display:contents";
-  EXPECT_FALSE(GetBackgroundImageValue(inside_contents).IsCachePending())
+  EXPECT_FALSE(GetBackgroundImageValue(inside_contents)
+                   .IsCachePending(GetDocument().Fetcher()))
       << "Fetch for image inherited from display:contents";
-  EXPECT_TRUE(GetBackgroundImageValue(non_slotted).IsCachePending())
-      << "No fetch for element outside the flat tree";
+
+  EXPECT_EQ(non_slotted->GetComputedStyle(), nullptr);
 
   // Added two frameset elements to hit the MatchedPropertiesCache for the
   // second one. Frameset adjusts style to display:block in StyleAdjuster, but
@@ -608,20 +769,18 @@ TEST_F(StyleResolverTest, BackgroundImageFetch) {
   // MatchedPropertiesCache leaving the cached style with StylePendingImage
   // unless we also check for LayoutObjectIsNeeded in
   // StyleResolverState::LoadPendingImages.
-  EXPECT_FALSE(GetBackgroundImageValue(frameset1).IsCachePending())
+  EXPECT_FALSE(GetBackgroundImageValue(frameset1).IsCachePending(
+      GetDocument().Fetcher()))
       << "Fetch for display:none frameset";
-  EXPECT_FALSE(GetBackgroundImageValue(frameset2).IsCachePending())
+  EXPECT_FALSE(GetBackgroundImageValue(frameset2).IsCachePending(
+      GetDocument().Fetcher()))
       << "Fetch for display:none frameset - cached";
 }
 
 TEST_F(StyleResolverTest, FetchForAtPage) {
-  // Without PageMarginBoxes enabled, only a thimbleful of properties are
-  // supported, and background-image is not one of them.
-  ScopedPageMarginBoxesForTest enable(true);
-
   // The background-image property applies in an @page context, according to
   // https://drafts.csswg.org/css-page-3/#page-property-list
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       @page {
         background-image: url(bg-img.png);
@@ -630,22 +789,49 @@ TEST_F(StyleResolverTest, FetchForAtPage) {
   )HTML");
 
   UpdateAllLifecyclePhasesForTest();
-  const ComputedStyle* page_style =
+  const ComputedStyle& page_style =
       GetDocument().GetStyleResolver().StyleForPage(0, g_empty_atom);
-  ASSERT_TRUE(page_style);
   const CSSValue* computed_value = ComputedStyleUtils::ComputedPropertyValue(
-      GetCSSPropertyBackgroundImage(), *page_style);
+      GetCSSPropertyBackgroundImage(), page_style);
 
   const CSSValueList* bg_img_list = To<CSSValueList>(computed_value);
-  EXPECT_FALSE(To<CSSImageValue>(bg_img_list->Item(0)).IsCachePending());
+  EXPECT_FALSE(To<CSSImageValue>(bg_img_list->Item(0))
+                   .IsCachePending(GetDocument().Fetcher()));
+}
+
+TEST_F(StyleResolverTest, SingleAxisAdjustOverflow) {
+  auto run_test = [&](String overflow_style, EOverflow expected_x,
+                      EOverflow expected_y) {
+    StringBuilder builder;
+    builder.Append("<div id='target' style='overflow-x: ");
+    builder.Append(overflow_style);
+    builder.Append("; overflow-y: scroll;'></div>");
+    SetBodyInnerHTML(builder.ToString());
+    const auto* style = StyleForId("target");
+    EXPECT_EQ(expected_x, style->OverflowX());
+    EXPECT_EQ(expected_y, style->OverflowY());
+  };
+
+  {
+    ScopedSingleAxisScrollContainersForTest single_axis_feature(false);
+    run_test("clip", EOverflow::kHidden, EOverflow::kScroll);
+    run_test("visible", EOverflow::kAuto, EOverflow::kScroll);
+  }
+
+  // The MPC is not automatically reset when we manually flip a feature flag.
+  GetDocument().GetStyleResolver().InvalidateMatchedPropertiesCache();
+
+  {
+    ScopedSingleAxisScrollContainersForTest single_axis_feature(true);
+    run_test("clip", EOverflow::kClip, EOverflow::kScroll);
+    run_test("visible", EOverflow::kAuto, EOverflow::kScroll);
+  }
 }
 
 TEST_F(StyleResolverTest, NoFetchForAtPage) {
-  ScopedPageMarginBoxesForTest enable(true);
-
   // The list-style-image property doesn't apply in an @page context, since
   // it's not in https://drafts.csswg.org/css-page-3/#page-property-list
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       @page {
         list-style-image: url(bg-img.png);
@@ -654,11 +840,10 @@ TEST_F(StyleResolverTest, NoFetchForAtPage) {
   )HTML");
 
   UpdateAllLifecyclePhasesForTest();
-  const ComputedStyle* page_style =
+  const ComputedStyle& page_style =
       GetDocument().GetStyleResolver().StyleForPage(0, g_empty_atom);
-  ASSERT_TRUE(page_style);
   const CSSValue* computed_value = ComputedStyleUtils::ComputedPropertyValue(
-      GetCSSPropertyListStyleImage(), *page_style);
+      GetCSSPropertyListStyleImage(), page_style);
   const auto* keyword = DynamicTo<CSSIdentifierValue>(computed_value);
   ASSERT_TRUE(keyword);
   EXPECT_EQ(keyword->GetValueID(), CSSValueID::kNone);
@@ -668,9 +853,7 @@ TEST_F(StyleResolverTest, NoFetchForAtPage) {
 // test for it. See https://drafts.csswg.org/css-page-3/#page-property-list for
 // applicable properties within a page context.
 TEST_F(StyleResolverTest, PageComputedStyle) {
-  ScopedPageMarginBoxesForTest enable(true);
-
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       html {
         font-size: 32px;
@@ -701,86 +884,41 @@ TEST_F(StyleResolverTest, PageComputedStyle) {
   )HTML");
 
   UpdateAllLifecyclePhasesForTest();
-  const ComputedStyle* style =
+  const ComputedStyle& style =
       GetDocument().GetStyleResolver().StyleForPage(0, g_empty_atom);
-  ASSERT_TRUE(style);
 
-  EXPECT_EQ(style->GetPageSizeType(), PageSizeType::kFixed);
-  gfx::SizeF page_size = style->PageSize();
+  EXPECT_EQ(style.GetPageSizeType(), PageSizeType::kFixed);
+  gfx::SizeF page_size = style.PageSize();
   EXPECT_EQ(page_size.width(), 100);
   EXPECT_EQ(page_size.height(), 150);
 
-  EXPECT_EQ(style->MarginTop(), Length::Fixed(11));
-  EXPECT_EQ(style->MarginRight(), Length::Fixed(12));
-  EXPECT_EQ(style->MarginBottom(), Length::Fixed(66));
-  EXPECT_EQ(style->MarginLeft(), Length::Fixed(66));
-  EXPECT_EQ(style->GetPageOrientation(), PageOrientation::kRotateLeft);
+  EXPECT_EQ(style.MarginTop(), Length::Fixed(11));
+  EXPECT_EQ(style.MarginRight(), Length::Fixed(12));
+  EXPECT_EQ(style.MarginBottom(), Length::Fixed(66));
+  EXPECT_EQ(style.MarginLeft(), Length::Fixed(66));
+  EXPECT_EQ(style.GetPageOrientation(), PageOrientation::kRotateLeft);
 
-  EXPECT_EQ(style->PaddingTop(), Length::Fixed(7));
+  EXPECT_EQ(style.PaddingTop(), Length::Fixed(7));
 
-  EXPECT_EQ(style->Width(), Length::Auto());
+  EXPECT_EQ(style.Width(), Length::Auto());
 
-  EXPECT_EQ(style->LineHeight(), Length::Fixed(64));
-  EXPECT_EQ(style->FontSize(), 32);
+  EXPECT_EQ(style.LineHeight(), Length::Fixed(64));
+  EXPECT_EQ(style.FontSize(), 32);
   String font_family = ComputedStyleUtils::ValueForFontFamily(
-                           style->GetFontDescription().Family())
+                           style.GetFontDescription().Family())
                            ->CssText();
   EXPECT_EQ(
       font_family,
       R"(cursive, fantasy, monospace, sans-serif, serif, UnquotedFont, "QuotedFont\",")");
 
   // Non-applicable properties:
-  EXPECT_TRUE(style->HasAutoColumnCount());
-  EXPECT_TRUE(style->HasAutoColumnWidth());
-  EXPECT_FALSE(style->ColumnGap().has_value());
-}
-
-TEST_F(StyleResolverTest, PageComputedStyleLimited) {
-  ScopedPageMarginBoxesForTest enable(false);
-
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
-    <style>
-      html {
-        margin: 77px;
-      }
-      body {
-        /* Note: @page inherits from html, but not body. */
-        margin: 13px;
-      }
-      @page {
-        size: 100px 150px;
-        margin: inherit;
-        margin-top: 11px;
-        margin-inline-end: 12px;
-        page-orientation: rotate-left;
-        padding-top: 7px;
-      }
-    </style>
-    <body></body>
-  )HTML");
-
-  UpdateAllLifecyclePhasesForTest();
-  const ComputedStyle* style =
-      GetDocument().GetStyleResolver().StyleForPage(0, g_empty_atom);
-  ASSERT_TRUE(style);
-
-  EXPECT_EQ(style->GetPageSizeType(), PageSizeType::kFixed);
-  gfx::SizeF page_size = style->PageSize();
-  EXPECT_EQ(page_size.width(), 100);
-  EXPECT_EQ(page_size.height(), 150);
-
-  EXPECT_EQ(style->MarginTop(), Length::Fixed(11));
-  EXPECT_EQ(style->MarginRight(), Length::Fixed(12));
-  EXPECT_EQ(style->MarginBottom(), Length::Fixed(77));
-  EXPECT_EQ(style->MarginLeft(), Length::Fixed(77));
-  EXPECT_EQ(style->GetPageOrientation(), PageOrientation::kRotateLeft);
-
-  // The padding-top declaration should be ignored.
-  EXPECT_EQ(style->PaddingTop(), Length::Fixed(0));
+  EXPECT_TRUE(style.HasAutoColumnCount());
+  EXPECT_TRUE(style.HasAutoColumnWidth());
+  EXPECT_FALSE(style.ColumnGap().has_value());
 }
 
 TEST_F(StyleResolverTest, NoFetchForHighlightPseudoElements) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       body::target-text, body::selection {
         color: green;
@@ -848,7 +986,7 @@ TEST_F(StyleResolverTest, NoFetchForHighlightPseudoElements) {
 }
 
 TEST_F(StyleResolverTest, CSSMarkerPseudoElement) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       b::before {
         content: "[before]";
@@ -891,7 +1029,7 @@ TEST_F(StyleResolverTest, CSSMarkerPseudoElement) {
     EXPECT_FALSE(li_style->HasAnyPseudoElementStyles());
     // Check that UA's ::before::marker rule doesn't set HasPseudoElementStyle.
     // For performance reason we do not SetHasPseudoElementStyle() for ::marker
-    // pseudo element selectors from UA stylesheets for now.
+    // pseudo-element selectors from UA stylesheets for now.
     const ComputedStyle* before_style = before->GetComputedStyle();
     EXPECT_FALSE(before_style->HasPseudoElementStyle(kPseudoIdMarker));
     EXPECT_FALSE(before_style->HasAnyPseudoElementStyles());
@@ -946,7 +1084,7 @@ TEST_F(StyleResolverTest, ApplyInheritedOnlyCustomPropertyChange) {
   // properties changed, and that we therefore need to apply the non-inherited
   // properties as well.
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #parent1 { --a: 10px; }
       #parent2 { --a: 20px; }
@@ -978,18 +1116,18 @@ TEST_F(StyleResolverTest, CssRulesForElementIncludedRules) {
 }
 
 TEST_F(StyleResolverTest, NestedPseudoElement) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div::before { content: "Hello"; display: list-item; }
       div::before::marker { color: green; }
     </style>
   )HTML");
   UpdateAllLifecyclePhasesForTest();
-  // Don't crash when calculating style for nested pseudo elements.
+  // Don't crash when calculating style for nested pseudo-elements.
 }
 
 TEST_F(StyleResolverTest, CascadedValuesForElement) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #div {
         top: 1em;
@@ -1011,7 +1149,7 @@ TEST_F(StyleResolverTest, CascadedValuesForElement) {
   UpdateAllLifecyclePhasesForTest();
 
   auto& resolver = GetDocument().GetStyleResolver();
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
   ASSERT_TRUE(div);
 
   auto map = resolver.CascadedValuesForElement(div, kPseudoIdNone);
@@ -1039,7 +1177,7 @@ TEST_F(StyleResolverTest, CascadedValuesForElement) {
 }
 
 TEST_F(StyleResolverTest, CascadedValuesForPseudoElement) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #div::before {
         top: 1em;
@@ -1053,7 +1191,7 @@ TEST_F(StyleResolverTest, CascadedValuesForPseudoElement) {
   UpdateAllLifecyclePhasesForTest();
 
   auto& resolver = GetDocument().GetStyleResolver();
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
   ASSERT_TRUE(div);
 
   auto map = resolver.CascadedValuesForElement(div, kPseudoIdBefore);
@@ -1064,7 +1202,7 @@ TEST_F(StyleResolverTest, CascadedValuesForPseudoElement) {
 }
 
 TEST_F(StyleResolverTestCQ, CascadedValuesForElementInContainer) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #container { container-type: inline-size; }
       @container (min-width: 1px) {
@@ -1083,7 +1221,7 @@ TEST_F(StyleResolverTestCQ, CascadedValuesForElementInContainer) {
   UpdateAllLifecyclePhasesForTest();
 
   auto& resolver = GetDocument().GetStyleResolver();
-  Element* inner = GetDocument().getElementById(AtomicString("inner"));
+  Element* inner = GetElementById("inner");
   ASSERT_TRUE(inner);
 
   auto map = resolver.CascadedValuesForElement(inner, kPseudoIdNone);
@@ -1094,7 +1232,7 @@ TEST_F(StyleResolverTestCQ, CascadedValuesForElementInContainer) {
 }
 
 TEST_F(StyleResolverTestCQ, CascadedValuesForPseudoElementInContainer) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #container { container-type: inline-size; }
       @container (min-width: 1px) {
@@ -1113,7 +1251,7 @@ TEST_F(StyleResolverTestCQ, CascadedValuesForPseudoElementInContainer) {
   UpdateAllLifecyclePhasesForTest();
 
   auto& resolver = GetDocument().GetStyleResolver();
-  Element* inner = GetDocument().getElementById(AtomicString("inner"));
+  Element* inner = GetElementById("inner");
   ASSERT_TRUE(inner);
 
   auto map = resolver.CascadedValuesForElement(inner, kPseudoIdBefore);
@@ -1123,112 +1261,37 @@ TEST_F(StyleResolverTestCQ, CascadedValuesForPseudoElementInContainer) {
   EXPECT_EQ("1em", map.at(top)->CssText());
 }
 
-TEST_F(StyleResolverTest, EnsureComputedStyleSlotFallback) {
-  GetDocument().body()->setInnerHTML(R"HTML(
-    <div id="host"><span></span></div>
-  )HTML");
-
-  ShadowRoot& shadow_root =
-      GetDocument()
-          .getElementById(AtomicString("host"))
-          ->AttachShadowRootForTesting(ShadowRootMode::kOpen);
-  shadow_root.setInnerHTML(R"HTML(
-    <style>
-      slot { color: red }
-    </style>
-    <slot><span id="fallback"></span></slot>
-  )HTML");
-  Element* fallback = shadow_root.getElementById(AtomicString("fallback"));
-  ASSERT_TRUE(fallback);
-
-  UpdateAllLifecyclePhasesForTest();
-
-  // Elements outside the flat tree does not get styles computed during the
-  // lifecycle update.
-  EXPECT_FALSE(fallback->GetComputedStyle());
-
-  // We are currently allowed to query the computed style of elements outside
-  // the flat tree, but slot fallback does not inherit from the slot.
-  const ComputedStyle* fallback_style = fallback->EnsureComputedStyle();
-  ASSERT_TRUE(fallback_style);
-  EXPECT_EQ(Color::kBlack,
-            fallback_style->VisitedDependentColor(GetCSSPropertyColor()));
-}
-
-TEST_F(StyleResolverTest, EnsureComputedStyleOutsideFlatTree) {
-  GetDocument().documentElement()->setHTMLUnsafe(R"HTML(
-    <div id=host>
-      <template shadowrootmode=open>
-      </template>
-      <div id=a>
-        <div id=b>
-          <div id=c>
-            <div id=d>
-              <div id=e>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  )HTML");
-  UpdateAllLifecyclePhasesForTest();
-
-  Element* host = GetElementById("host");
-  ASSERT_TRUE(host);
-  ASSERT_TRUE(host->GetShadowRoot());
-
-  Element* a = GetElementById("a");
-  Element* b = GetElementById("b");
-  Element* c = GetElementById("c");
-  Element* d = GetElementById("d");
-  Element* e = GetElementById("e");
-  ASSERT_TRUE(a);
-  ASSERT_TRUE(b);
-  ASSERT_TRUE(c);
-  ASSERT_TRUE(d);
-  ASSERT_TRUE(e);
-
-  EXPECT_FALSE(a->GetComputedStyle());
-  EXPECT_FALSE(b->GetComputedStyle());
-  EXPECT_FALSE(c->GetComputedStyle());
-  EXPECT_FALSE(d->GetComputedStyle());
-  EXPECT_FALSE(e->GetComputedStyle());
-
-  c->EnsureComputedStyle();
-
-  const ComputedStyle* a_style = a->GetComputedStyle();
-  const ComputedStyle* b_style = b->GetComputedStyle();
-  const ComputedStyle* c_style = c->GetComputedStyle();
-
-  ASSERT_TRUE(a_style);
-  ASSERT_TRUE(b_style);
-  ASSERT_TRUE(c_style);
-  EXPECT_FALSE(d->GetComputedStyle());
-  EXPECT_FALSE(e->GetComputedStyle());
-
-  // Dirty style of #a.
-  a->SetInlineStyleProperty(CSSPropertyID::kZIndex, "42");
-
-  // Note that there is no call to UpdateAllLifecyclePhasesForTest here,
-  // because #a is outside the flat tree, hence that process would anyway not
-  // reach #a.
-
-  // Ensuring the style of some deep descendant must discover that some ancestor
-  // is marked for recalc.
-  e->EnsureComputedStyle();
-  EXPECT_TRUE(a->GetComputedStyle());
-  EXPECT_TRUE(b->GetComputedStyle());
-  EXPECT_TRUE(c->GetComputedStyle());
-  EXPECT_TRUE(d->GetComputedStyle());
-  EXPECT_TRUE(e->GetComputedStyle());
-  EXPECT_NE(a_style, a->GetComputedStyle());
-  EXPECT_NE(b_style, b->GetComputedStyle());
-  EXPECT_NE(c_style, c->GetComputedStyle());
+TEST_F(StyleResolverTest, EnsureComputedStyleForExistingScrollMarkerGroup) {
+  SetBodyInnerHTML(R"HTML(
+      <style>
+        #scroller {
+          overflow: auto;
+          width: 100px;
+          height: 100px;
+          scroll-marker-group: before;
+        }
+        #scroller::scroll-marker-group {
+          background: green;
+        }
+      </style>
+      <div id="scroller"></div>
+    )HTML");
+  Element* scroller = GetElementById("scroller");
+  PseudoElement* smg =
+      scroller->GetPseudoElement(kPseudoIdScrollMarkerGroupBefore);
+  ASSERT_TRUE(smg);
+  const ComputedStyle* smg_style = smg->GetComputedStyle();
+  const ComputedStyle* smg_ensured_style =
+      scroller->EnsureComputedStyle(kPseudoIdScrollMarkerGroup);
+  EXPECT_TRUE(smg_style);
+  EXPECT_EQ(smg_style, smg_ensured_style)
+      << "Ensuring ComputedStyle for kPseudoIdScrollMarkerGroup should "
+         "retrieve the style directly from the generated before or after group "
+         "when present";
 }
 
 TEST_F(StyleResolverTest, ComputeValueStandardProperty) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #target { --color: green }
     </style>
@@ -1236,7 +1299,7 @@ TEST_F(StyleResolverTest, ComputeValueStandardProperty) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
 
   // Unable to parse a variable reference with css_test_helpers::ParseLonghand.
@@ -1255,13 +1318,58 @@ TEST_F(StyleResolverTest, ComputeValueStandardProperty) {
   EXPECT_EQ("rgb(0, 128, 0)", computed_value->CssText());
 }
 
+TEST_F(StyleResolverTest, ComputedValueRootElement) {
+  UpdateAllLifecyclePhasesForTest();
+  Element* target = GetDocument().documentElement();
+  ASSERT_TRUE(target);
+  CSSPropertyID property_id = CSSPropertyID::kFontSize;
+  const CSSValue* parsed_value = css_test_helpers::ParseLonghand(
+      GetDocument(), GetCSSPropertyFontSize(), "calc(40px + 2px)");
+  ASSERT_TRUE(parsed_value);
+  const CSSValue* computed_value = StyleResolver::ComputeValue(
+      target, CSSPropertyName(property_id), *parsed_value);
+  ASSERT_TRUE(computed_value);
+  EXPECT_EQ("42px", computed_value->CssText());
+}
+
+TEST_F(StyleResolverTest, ComputedValueFontSizeRelative) {
+  Element* target = GetDocument().documentElement();
+  ASSERT_TRUE(target);
+  target->SetInlineStyleProperty(CSSPropertyID::kFontSize, "30px");
+  UpdateAllLifecyclePhasesForTest();
+  CSSPropertyID property_id = CSSPropertyID::kWidth;
+  const CSSValue* parsed_value = css_test_helpers::ParseLonghand(
+      GetDocument(), GetCSSPropertyWidth(), "2em");
+  ASSERT_TRUE(parsed_value);
+  const CSSValue* computed_value = StyleResolver::ComputeValue(
+      target, CSSPropertyName(property_id), *parsed_value);
+  ASSERT_TRUE(computed_value);
+  EXPECT_EQ("60px", computed_value->CssText());
+}
+
+TEST_F(StyleResolverTest, ComputedValueLineHeight) {
+  Element* target = GetDocument().documentElement();
+  ASSERT_TRUE(target);
+  target->SetInlineStyleProperty(CSSPropertyID::kLineHeight, "50px");
+  UpdateAllLifecyclePhasesForTest();
+  CSSPropertyID property_id = CSSPropertyID::kWidth;
+  const CSSValue* parsed_value = css_test_helpers::ParseLonghand(
+      GetDocument(), GetCSSPropertyWidth(), "2lh");
+  ASSERT_TRUE(parsed_value);
+  const CSSValue* computed_value = StyleResolver::ComputeValue(
+      target, CSSPropertyName(property_id), *parsed_value);
+  ASSERT_TRUE(computed_value);
+  EXPECT_EQ("100px", computed_value->CssText());
+}
+
 namespace {
 
 const CSSValue* ParseCustomProperty(Document& document,
                                     const CustomProperty& property,
                                     const String& value) {
   const auto* context = MakeGarbageCollected<CSSParserContext>(document);
-  CSSParserLocalContext local_context;
+  CSSParserLocalContext local_context =
+      CSSParserLocalContext::CreateWithoutPropertyForTest();
 
   return property.Parse(value, *context, local_context);
 }
@@ -1269,7 +1377,7 @@ const CSSValue* ParseCustomProperty(Document& document,
 }  // namespace
 
 TEST_F(StyleResolverTest, ComputeValueCustomProperty) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #target { --color: green }
     </style>
@@ -1277,12 +1385,12 @@ TEST_F(StyleResolverTest, ComputeValueCustomProperty) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
 
   AtomicString custom_property_name("--color");
   const CSSValue* parsed_value = ParseCustomProperty(
-      GetDocument(), CustomProperty(custom_property_name, GetDocument()),
+      GetDocument(), CustomProperty(&custom_property_name, GetDocument()),
       "blue");
   ASSERT_TRUE(parsed_value);
   const CSSValue* computed_value = StyleResolver::ComputeValue(
@@ -1292,7 +1400,7 @@ TEST_F(StyleResolverTest, ComputeValueCustomProperty) {
 }
 
 TEST_F(StyleResolverTest, TreeScopedReferences) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #host { animation-name: anim }
     </style>
@@ -1301,10 +1409,10 @@ TEST_F(StyleResolverTest, TreeScopedReferences) {
     </host>
   )HTML");
 
-  Element* host = GetDocument().getElementById(AtomicString("host"));
+  Element* host = GetElementById("host");
   ASSERT_TRUE(host);
   ShadowRoot& root = host->AttachShadowRootForTesting(ShadowRootMode::kOpen);
-  root.setInnerHTML(R"HTML(
+  root.SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       ::slotted(span) { animation-name: anim-slotted }
       :host { font-family: myfont }
@@ -1318,7 +1426,7 @@ TEST_F(StyleResolverTest, TreeScopedReferences) {
   ASSERT_TRUE(inner_host);
   ShadowRoot& inner_root =
       inner_host->AttachShadowRootForTesting(ShadowRootMode::kOpen);
-  inner_root.setInnerHTML(R"HTML(
+  inner_root.SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       ::slotted(span) { animation-name: anim-inner-slotted }
     </style>
@@ -1357,7 +1465,7 @@ TEST_F(StyleResolverTest, TreeScopedReferences) {
   }
 
   {
-    auto* span = GetDocument().getElementById(AtomicString("slotted"));
+    auto* span = GetElementById("slotted");
     StyleResolverState state(GetDocument(), *span);
     SelectorFilter filter;
     MatchResult match_result;
@@ -1381,8 +1489,407 @@ TEST_F(StyleResolverTest, TreeScopedReferences) {
   }
 }
 
+TEST_F(StyleResolverTest, QuietlySwapActiveStyleSheets) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      div { z-index: 1; }
+    </style>
+    <div id=div>Test</div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* div = GetElementById("div");
+  ASSERT_TRUE(div);
+
+  // Before swap:
+  {
+    MatchedPropertiesVector matched_properties =
+        MatchedAuthorProperties(GetDocument(), *div);
+    ASSERT_EQ(1u, matched_properties.size());
+    EXPECT_EQ("1", matched_properties.back().properties->GetPropertyValue(
+                       CSSPropertyID::kZIndex));
+  }
+
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+
+  RuleSet* alt_rule_set = css_test_helpers::CreateRuleSet(GetDocument(), R"CSS(
+    div { z-index: 2; }
+    div:is(div) { z-index: 3; }
+  )CSS");
+
+  ActiveStyleSheetVector active_stylesheets =
+      scoped_resolver->GetActiveStyleSheets();
+  ASSERT_EQ(1u, active_stylesheets.size());
+  active_stylesheets.front().second = alt_rule_set;
+
+  // Quietly swapping out the active stylesheets should not make anything dirty.
+  EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
+  scoped_resolver->QuietlySwapActiveStyleSheets(active_stylesheets);
+  EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
+
+  // After the swap, we should be able to match rules against the swapped
+  // stylesheet vector.
+  {
+    MatchedPropertiesVector matched_properties =
+        MatchedAuthorProperties(GetDocument(), *div);
+    ASSERT_EQ(2u, matched_properties.size());
+    EXPECT_EQ("2", matched_properties[0].properties->GetPropertyValue(
+                       CSSPropertyID::kZIndex));
+    EXPECT_EQ("3", matched_properties[1].properties->GetPropertyValue(
+                       CSSPropertyID::kZIndex));
+  }
+
+  // Restore the original active stylesheets:
+  EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
+  scoped_resolver->QuietlySwapActiveStyleSheets(active_stylesheets);
+  EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
+
+  {
+    MatchedPropertiesVector matched_properties =
+        MatchedAuthorProperties(GetDocument(), *div);
+    ASSERT_EQ(1u, matched_properties.size());
+    EXPECT_EQ("1", matched_properties.back().properties->GetPropertyValue(
+                       CSSPropertyID::kZIndex));
+  }
+}
+
+TEST_F(StyleResolverTest, QuietlySwapActiveStyleSheets_ImplicitScope) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <div id=outer>
+      Test
+      <style id=inner></style>
+    </div>
+    <div id=aside>
+      <style>
+        @scope {
+          .foo {}
+        }
+      </style>
+      <style>
+        @scope {
+          .bar {}
+        }
+      </style>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* outer = GetElementById("outer");
+  ASSERT_TRUE(outer);
+  Element* inner = GetElementById("inner");
+  ASSERT_TRUE(inner);
+  Element* aside = GetElementById("aside");
+  ASSERT_TRUE(aside);
+
+  // Before swap:
+  ASSERT_TRUE(aside->GetStyleScopeData());
+  EXPECT_EQ(2u, aside->GetStyleScopeData()->GetTriggeredScopes().size());
+
+  // Create a "fake" stylesheet owned by #inner, and quietly swap to that.
+  const auto* context = MakeGarbageCollected<CSSParserContext>(GetDocument());
+  auto* contents = MakeGarbageCollected<StyleSheetContents>(context);
+
+  contents->ParseString(R"CSS(
+    @scope {
+      div {}
+    }
+  )CSS",
+                        /*allow_imports=*/false);
+
+  auto* sheet =
+      MakeGarbageCollected<CSSStyleSheet>(contents, /*owner_node=*/*inner);
+
+  MediaQueryEvaluator* mq_evaluator =
+      MakeGarbageCollected<MediaQueryEvaluator>(&GetFrame());
+  RuleSet& rule_set = contents->EnsureRuleSet(*mq_evaluator, /*mixins=*/{});
+
+  ActiveStyleSheetVector active_stylesheets;
+  active_stylesheets.push_back(std::make_pair(sheet, &rule_set));
+
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  scoped_resolver->QuietlySwapActiveStyleSheets(active_stylesheets);
+
+  // After swap:
+  ASSERT_TRUE(aside->GetStyleScopeData());
+  EXPECT_EQ(0u, aside->GetStyleScopeData()->GetTriggeredScopes().size());
+
+  ASSERT_TRUE(outer->GetStyleScopeData());
+  EXPECT_EQ(1u, outer->GetStyleScopeData()->GetTriggeredScopes().size());
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_LayeredPageRule) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @page { margin-top: 100px; }
+      }
+      @layer foo {
+        @page { margin-top: 50px; }
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  gfx::SizeF page_size(400, 400);
+  GetDocument().GetFrame()->StartPrinting(WebPrintParams(page_size));
+  GetDocument().View()->UpdateLifecyclePhasesForPrinting();
+
+  // "bar" wins:
+  EXPECT_EQ(100, GetDocument().GetPageDescription(/*page_index=*/0).margin_top);
+  GetDocument().GetFrame()->EndPrinting();
+  UpdateAllLifecyclePhasesForTest();
+
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+
+  // This should have no side effects.
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+
+  // Add a layer that should not matter.
+  SetInnerText("#style", "@layer { div {} }");
+
+  // The result should be the same if we print again:
+  GetDocument().GetFrame()->StartPrinting(WebPrintParams(page_size));
+  GetDocument().View()->UpdateLifecyclePhasesForPrinting();
+  EXPECT_EQ(100, GetDocument().GetPageDescription(/*page_index=*/0).margin_top);
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_LayeredFontFaceRule) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @font-face { font-family: foo; src: url('a.woff'); }
+      }
+      @layer foo {
+        @font-face { font-family: foo; src: url('b.woff'); }
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  // This should have no side effects:
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+  // Add a layer that causes a rebuild of the CascadeLayer map:
+  SetInnerText("#style", "@layer { div {} }");
+  // Don't crash:
+  UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_LayeredFontFeatureValues) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @font-feature-values name { fancy: 1; }
+      }
+      @layer foo {
+        @font-feature-values name { fancy: 2; }
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  // This should have no side effects:
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+  // Add a layer that causes a rebuild of the CascadeLayer map:
+  SetInnerText("#style", "@layer { div {} }");
+  // Don't crash:
+  UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_LayeredKeyframes) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @keyframes anim {}
+      }
+      @layer foo {
+        @keyframes anim {}
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  // This should have no side effects:
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+  // Add a layer that causes a rebuild of the CascadeLayer map:
+  SetInnerText("#style", "@layer { div {} }");
+  // Don't crash:
+  UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_LayeredPropertyRules) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @property --x {
+          syntax: "<length>";
+          inherits: false;
+          initial-value: 0px;
+        }
+      }
+      @layer foo {
+        @property --x {
+          syntax: "<length>";
+          inherits: false;
+          initial-value: 1px;
+        }
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  // This should have no side effects:
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+  // Add a layer that causes a rebuild of the CascadeLayer map:
+  SetInnerText("#style", "@layer { div {} }");
+  // Don't crash:
+  UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_CounterStyleRules) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @counter-style cs {
+          system: fixed;
+          symbols: A B C;
+          suffix: " ";
+        }
+      }
+      @layer foo {
+        @counter-style cs {
+          system: fixed;
+          symbols: X Y Z;
+          suffix: " ";
+        }
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  // This should have no side effects:
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+  // Add a layer that causes a rebuild of the CascadeLayer map:
+  SetInnerText("#style", "@layer { div {} }");
+  // Don't crash:
+  UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_ViewTransitionRules) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @view-transition {
+          types: --foo;
+        }
+      }
+      @layer foo {
+        @view-transition {
+          types: --bar;
+        }
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  // This should have no side effects:
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+  // Add a layer that causes a rebuild of the CascadeLayer map:
+  SetInnerText("#style", "@layer { div {} }");
+  // Don't crash:
+  UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_PositionTryRules) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @position-try --pt { left: 1px; }
+      }
+      @layer foo {
+        @position-try --pt { left: 2px; }
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  // This should have no side effects:
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+  // Add a layer that causes a rebuild of the CascadeLayer map:
+  SetInnerText("#style", "@layer { div {} }");
+  // Don't crash:
+  UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(StyleResolverTest, CreateUnconnectedRuleSets_FunctionRules) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+    </style>
+    <style id=style></style>
+    <style>
+      @layer bar {
+        @function --a() { result: 1; }
+      }
+      @layer foo {
+        @function --a() { result: 2; }
+      }
+    </style>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+  ScopedStyleResolver* scoped_resolver = GetDocument().GetScopedStyleResolver();
+  ASSERT_TRUE(scoped_resolver);
+  // This should have no side effects:
+  CreateUnconnectedRuleSets(scoped_resolver->GetActiveStyleSheets());
+  // Add a layer that causes a rebuild of the CascadeLayer map:
+  SetInnerText("#style", "@layer { div {} }");
+  // Don't crash:
+  UpdateAllLifecyclePhasesForTest();
+}
+
 TEST_F(StyleResolverTest, InheritStyleImagesFromDisplayContents) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #parent {
         display: contents;
@@ -1414,7 +1921,7 @@ TEST_F(StyleResolverTest, InheritStyleImagesFromDisplayContents) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* child = GetDocument().getElementById(AtomicString("child"));
+  auto* child = GetElementById("child");
   auto* style = child->GetComputedStyle();
   ASSERT_TRUE(style);
 
@@ -1461,7 +1968,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotCounted1) {
   EXPECT_FALSE(GetDocument().IsUseCounted(
       WebFeature::kTextShadowNotNoneInHighlightPseudo));
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       * {
         text-shadow: 5px 5px green;
@@ -1471,7 +1978,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotCounted1) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   const auto* element_style = target->GetComputedStyle();
   ASSERT_TRUE(element_style);
@@ -1498,7 +2005,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotCounted2) {
   EXPECT_FALSE(GetDocument().IsUseCounted(
       WebFeature::kTextShadowNotNoneInHighlightPseudo));
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       * {
         text-shadow: 5px 5px green;
@@ -1512,7 +2019,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotCounted2) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   const auto* element_style = target->GetComputedStyle();
   ASSERT_TRUE(element_style);
@@ -1539,7 +2046,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudotNone) {
   EXPECT_FALSE(GetDocument().IsUseCounted(
       WebFeature::kTextShadowNotNoneInHighlightPseudo));
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       * {
         text-shadow: 5px 5px green;
@@ -1552,7 +2059,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudotNone) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   const auto* element_style = target->GetComputedStyle();
   ASSERT_TRUE(element_style);
@@ -1579,7 +2086,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotNone1) {
   EXPECT_FALSE(GetDocument().IsUseCounted(
       WebFeature::kTextShadowNotNoneInHighlightPseudo));
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       ::selection {
         text-shadow: 5px 5px green;
@@ -1589,7 +2096,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotNone1) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   const auto* element_style = target->GetComputedStyle();
   ASSERT_TRUE(element_style);
@@ -1616,7 +2123,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotNone2) {
   EXPECT_FALSE(GetDocument().IsUseCounted(
       WebFeature::kTextShadowNotNoneInHighlightPseudo));
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       * {
         text-shadow: 5px 5px green;
@@ -1629,7 +2136,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotNone2) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   const auto* element_style = target->GetComputedStyle();
   ASSERT_TRUE(element_style);
@@ -1651,7 +2158,7 @@ TEST_F(StyleResolverTest, TextShadowInHighlightPseudoNotNone2) {
 }
 
 TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueries) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #a { color: red; }
       @container (min-width: 0px) {
@@ -1669,11 +2176,11 @@ TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueries) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* a = GetDocument().getElementById(AtomicString("a"));
-  auto* b = GetDocument().getElementById(AtomicString("b"));
-  auto* c = GetDocument().getElementById(AtomicString("c"));
-  auto* d = GetDocument().getElementById(AtomicString("d"));
-  auto* e = GetDocument().getElementById(AtomicString("e"));
+  auto* a = GetElementById("a");
+  auto* b = GetElementById("b");
+  auto* c = GetElementById("c");
+  auto* d = GetElementById("d");
+  auto* e = GetElementById("e");
 
   ASSERT_TRUE(a);
   ASSERT_TRUE(b);
@@ -1695,7 +2202,7 @@ TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueries) {
 }
 
 TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueriesPseudo) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       main { container-type: size; width: 100px; }
       #a::before { content: "before"; }
@@ -1710,7 +2217,7 @@ TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueriesPseudo) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* a = GetDocument().getElementById(AtomicString("a"));
+  auto* a = GetElementById("a");
   auto* before = a->GetPseudoElement(kPseudoIdBefore);
   auto* after = a->GetPseudoElement(kPseudoIdAfter);
 
@@ -1726,7 +2233,7 @@ TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueriesPseudo) {
 // Verify that the ComputedStyle::DependsOnSizeContainerQuery flag does
 // not end up in the MatchedPropertiesCache (MPC).
 TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueriesMPC) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       @container (min-width: 9999999px) {
         #a { color: green; }
@@ -1748,8 +2255,8 @@ TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueriesMPC) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* a = GetDocument().getElementById(AtomicString("a"));
-  auto* b = GetDocument().getElementById(AtomicString("b"));
+  auto* a = GetElementById("a");
+  auto* b = GetElementById("b");
 
   ASSERT_TRUE(a);
   ASSERT_TRUE(b);
@@ -1759,7 +2266,7 @@ TEST_F(StyleResolverTestCQ, DependsOnSizeContainerQueriesMPC) {
 }
 
 TEST_F(StyleResolverTestCQ, DependsOnStyleContainerQueries) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #a { color: red; }
       @container style(--foo: bar) {
@@ -1777,11 +2284,11 @@ TEST_F(StyleResolverTestCQ, DependsOnStyleContainerQueries) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* a = GetDocument().getElementById(AtomicString("a"));
-  auto* b = GetDocument().getElementById(AtomicString("b"));
-  auto* c = GetDocument().getElementById(AtomicString("c"));
-  auto* d = GetDocument().getElementById(AtomicString("d"));
-  auto* e = GetDocument().getElementById(AtomicString("e"));
+  auto* a = GetElementById("a");
+  auto* b = GetElementById("b");
+  auto* c = GetElementById("c");
+  auto* d = GetElementById("d");
+  auto* e = GetElementById("e");
 
   ASSERT_TRUE(a);
   ASSERT_TRUE(b);
@@ -1802,25 +2309,68 @@ TEST_F(StyleResolverTestCQ, DependsOnStyleContainerQueries) {
   EXPECT_FALSE(e->ComputedStyleRef().DependsOnSizeContainerQueries());
 }
 
+TEST_F(StyleResolverTest, AffectedByFunctionalMedia) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @function --a() {
+        result: 10px;
+      }
+      @function --b() {
+        result: 10px;
+        @media (width) {
+          result: 20px;
+        }
+      }
+      #a { width: --a(); }
+      #b { width: --b(); }
+    </style>
+    <div id=a></div>
+    <div id=b></div>
+  )HTML");
+
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* a = GetElementById("a");
+  Element* b = GetElementById("b");
+
+  ASSERT_TRUE(a);
+  ASSERT_TRUE(b);
+
+  EXPECT_FALSE(a->ComputedStyleRef().AffectedByFunctionalMedia());
+  EXPECT_TRUE(b->ComputedStyleRef().AffectedByFunctionalMedia());
+}
+
 TEST_F(StyleResolverTest, AnchorQueriesMPC) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       .anchor {
         position: absolute;
         width: 100px;
         height: 100px;
       }
-      #anchor1 { left: 100px; }
-      #anchor2 { left: 150px; }
+      #anchor1 {
+        anchor-name: --anchor1;
+        left: 100px;
+      }
+      #anchor2 {
+        anchor-name: --anchor2;
+        left: 150px;
+      }
       .anchored {
         position: absolute;
         left: anchor(left);
       }
+      #a {
+        position-anchor: --anchor1;
+      }
+      #b {
+        position-anchor: --anchor2;
+      }
     </style>
     <div class=anchor id=anchor1>X</div>
     <div class=anchor id=anchor2>Y</div>
-    <div class=anchored id=a anchor=anchor1>A</div>
-    <div class=anchored id=b anchor=anchor2>B</div>
+    <div class=anchored id=a>A</div>
+    <div class=anchored id=b>B</div>
   )HTML");
 
   UpdateAllLifecyclePhasesForTest();
@@ -1828,8 +2378,8 @@ TEST_F(StyleResolverTest, AnchorQueriesMPC) {
   // #a and #b have identical styles, but the implicit anchor makes
   // the anchor() queries give two different answers.
 
-  auto* a = GetDocument().getElementById(AtomicString("a"));
-  auto* b = GetDocument().getElementById(AtomicString("b"));
+  auto* a = GetElementById("a");
+  auto* b = GetElementById("b");
 
   ASSERT_TRUE(a);
   ASSERT_TRUE(b);
@@ -1843,7 +2393,7 @@ TEST_F(StyleResolverTest, AnchorQueryNoOldStyle) {
   // StyleResolver::ResolveStyle.
   PostStyleUpdateScope post_style_update_scope(GetDocument());
 
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #anchored {
         position: absolute;
@@ -1862,7 +2412,7 @@ TEST_F(StyleResolverTest, AnchorQueryStoreOldStyle) {
   // StyleResolver::ResolveStyle.
   PostStyleUpdateScope post_style_update_scope(GetDocument());
 
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #anchored {
         position: absolute;
@@ -1878,7 +2428,7 @@ TEST_F(StyleResolverTest, AnchorQueryStoreOldStyle) {
 }
 
 TEST_F(StyleResolverTest, AnchorQueryBaseComputedStyle) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #div {
         position: absolute;
@@ -1888,7 +2438,7 @@ TEST_F(StyleResolverTest, AnchorQueryBaseComputedStyle) {
     <div id=div>A</div>
   )HTML");
   UpdateAllLifecyclePhasesForTest();
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
 
   // Create a situation where the base computed style optimization
   // would normally be used.
@@ -1906,7 +2456,7 @@ TEST_F(StyleResolverTest, AnchorQueryBaseComputedStyle) {
 }
 
 TEST_F(StyleResolverTest, NoCascadeLayers) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #a { color: green; }
       .b { font-size: 16px; }
@@ -1916,8 +2466,7 @@ TEST_F(StyleResolverTest, NoCascadeLayers) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  StyleResolverState state(GetDocument(),
-                           *GetDocument().getElementById(AtomicString("a")));
+  StyleResolverState state(GetDocument(), *GetElementById("a"));
   SelectorFilter filter;
   MatchResult match_result;
   ElementRuleCollector collector(state.ElementContext(), StyleRecalcContext(),
@@ -1953,7 +2502,7 @@ TEST_F(StyleResolverTest, NoCascadeLayers) {
 }
 
 TEST_F(StyleResolverTest, CascadeLayersInDifferentSheets) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       @layer foo, bar;
       @layer bar {
@@ -1970,8 +2519,7 @@ TEST_F(StyleResolverTest, CascadeLayersInDifferentSheets) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  StyleResolverState state(GetDocument(),
-                           *GetDocument().getElementById(AtomicString("a")));
+  StyleResolverState state(GetDocument(), *GetElementById("a"));
   SelectorFilter filter;
   MatchResult match_result;
   ElementRuleCollector collector(state.ElementContext(), StyleRecalcContext(),
@@ -2014,7 +2562,7 @@ TEST_F(StyleResolverTest, CascadeLayersInDifferentSheets) {
 }
 
 TEST_F(StyleResolverTest, CascadeLayersInDifferentTreeScopes) {
-  GetDocument().documentElement()->setHTMLUnsafe(R"HTML(
+  GetDocument().documentElement()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
     <style>
       @layer foo {
         #host { color: green; }
@@ -2033,8 +2581,7 @@ TEST_F(StyleResolverTest, CascadeLayersInDifferentTreeScopes) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  StyleResolverState state(GetDocument(),
-                           *GetDocument().getElementById(AtomicString("host")));
+  StyleResolverState state(GetDocument(), *GetElementById("host"));
   SelectorFilter filter;
   MatchResult match_result;
   ElementRuleCollector collector(state.ElementContext(), StyleRecalcContext(),
@@ -2062,9 +2609,8 @@ TEST_F(StyleResolverTest, CascadeLayersInDifferentTreeScopes) {
   EXPECT_TRUE(properties[2].properties->HasProperty(CSSPropertyID::kFontSize));
   EXPECT_EQ(0u, properties[2].data_.layer_order);
   EXPECT_EQ(properties[2].data_.origin, CascadeOrigin::kAuthor);
-  EXPECT_EQ(
-      match_result.ScopeFromTreeOrder(properties[2].data_.tree_order),
-      GetDocument().getElementById(AtomicString("host"))->GetShadowRoot());
+  EXPECT_EQ(match_result.ScopeFromTreeOrder(properties[2].data_.tree_order),
+            GetElementById("host")->GetShadowRoot());
 
   // @layer foo { #host { color: green } }
   EXPECT_TRUE(properties[3].properties->HasProperty(CSSPropertyID::kColor));
@@ -2075,7 +2621,7 @@ TEST_F(StyleResolverTest, CascadeLayersInDifferentTreeScopes) {
 
 // https://crbug.com/1313357
 TEST_F(StyleResolverTest, CascadeLayersAfterModifyingAnotherSheet) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       @layer {
         target { color: red; }
@@ -2087,10 +2633,8 @@ TEST_F(StyleResolverTest, CascadeLayersAfterModifyingAnotherSheet) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  GetDocument()
-      .getElementById(AtomicString("addrule"))
-      ->appendChild(
-          GetDocument().createTextNode("target { font-size: 10px; }"));
+  GetElementById("addrule")->appendChild(
+      GetDocument().createTextNode("target { font-size: 10px; }"));
 
   UpdateAllLifecyclePhasesForTest();
 
@@ -2123,18 +2667,16 @@ TEST_F(StyleResolverTest, CascadeLayersAfterModifyingAnotherSheet) {
 
 // https://crbug.com/1326791
 TEST_F(StyleResolverTest, CascadeLayersAddLayersWithImportantDeclarations) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style id="addrule"></style>
     <target></target>
   )HTML");
 
   UpdateAllLifecyclePhasesForTest();
 
-  GetDocument()
-      .getElementById(AtomicString("addrule"))
-      ->appendChild(GetDocument().createTextNode(
-          "@layer { target { font-size: 20px !important; } }"
-          "@layer { target { font-size: 10px !important; } }"));
+  GetElementById("addrule")->appendChild(GetDocument().createTextNode(
+      "@layer { target { font-size: 20px !important; } }"
+      "@layer { target { font-size: 10px !important; } }"));
 
   UpdateAllLifecyclePhasesForTest();
 
@@ -2170,6 +2712,79 @@ TEST_F(StyleResolverTest, CascadeLayersAddLayersWithImportantDeclarations) {
   EXPECT_EQ(properties[1].data_.origin, CascadeOrigin::kAuthor);
 }
 
+TEST_F(StyleResolverTest, CascadeLayeredPageRule) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo, bar;
+      @layer bar {
+        @page { margin-top: 100px; }
+      }
+      @layer foo {
+        @page { margin-top: 50px; }
+      }
+    </style>
+  )HTML");
+
+  gfx::SizeF page_size(400, 400);
+  GetDocument().GetFrame()->StartPrinting(WebPrintParams(page_size));
+  GetDocument().View()->UpdateLifecyclePhasesForPrinting();
+
+  WebPrintPageDescription description =
+      GetDocument().GetPageDescription(/*page_index=*/0);
+
+  // "bar" wins:
+  EXPECT_EQ(100, description.margin_top);
+}
+
+TEST_F(StyleResolverTest, CascadeLayeredPageRuleVsSpecificity) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo {
+        @page { margin-top: 50px; }
+      }
+      @layer foo {
+        @page :first { margin-top: 100px; }
+      }
+    </style>
+  )HTML");
+
+  gfx::SizeF page_size(400, 400);
+  GetDocument().GetFrame()->StartPrinting(WebPrintParams(page_size));
+  GetDocument().View()->UpdateLifecyclePhasesForPrinting();
+
+  WebPrintPageDescription description =
+      GetDocument().GetPageDescription(/*page_index=*/0);
+
+  // The rules are in the same layer, but the latter one has higher
+  // specificity.
+  EXPECT_EQ(100, description.margin_top);
+}
+
+// Same as previous test, but the first rule has higher specificity.
+TEST_F(StyleResolverTest, CascadeLayeredPageRuleVsSpecificity_Reverse) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      @layer foo {
+        @page :first { margin-top: 100px; }
+      }
+      @layer foo {
+        @page { margin-top: 50px; }
+      }
+    </style>
+  )HTML");
+
+  gfx::SizeF page_size(400, 400);
+  GetDocument().GetFrame()->StartPrinting(WebPrintParams(page_size));
+  GetDocument().View()->UpdateLifecyclePhasesForPrinting();
+
+  WebPrintPageDescription description =
+      GetDocument().GetPageDescription(/*page_index=*/0);
+
+  // The rules are in the same layer, but the former one has higher
+  // specificity.
+  EXPECT_EQ(100, description.margin_top);
+}
+
 TEST_F(StyleResolverTest, BodyPropagationLayoutImageContain) {
   GetDocument().documentElement()->setAttribute(
       html_names::kStyleAttr,
@@ -2181,7 +2796,7 @@ TEST_F(StyleResolverTest, BodyPropagationLayoutImageContain) {
   UpdateAllLifecyclePhasesForTest();
 
   EXPECT_EQ(Color::kTransparent,
-            GetDocument().GetLayoutView()->StyleRef().VisitedDependentColor(
+            GetDocument().GetLayoutView()->Style().VisitedDependentColor(
                 GetCSSPropertyBackgroundColor()));
 }
 
@@ -2189,7 +2804,7 @@ TEST_F(StyleResolverTest, IsInertWithAttributeAndDialog) {
   Document& document = GetDocument();
   NonThrowableExceptionState exception_state;
 
-  document.body()->setInnerHTML(R"HTML(
+  document.body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <div inert>
       div_text
       <dialog>dialog_text</dialog>
@@ -2207,7 +2822,7 @@ TEST_F(StyleResolverTest, IsInertWithAttributeAndDialog) {
   EXPECT_FALSE(html->GetComputedStyle()->IsInert());
   EXPECT_FALSE(body->GetComputedStyle()->IsInert());
   EXPECT_TRUE(div->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(div_text->GetLayoutObject()->Style().IsInert());
   EXPECT_EQ(dialog->GetComputedStyle(), nullptr);
   EXPECT_EQ(dialog_text->GetLayoutObject(), nullptr);
 
@@ -2217,7 +2832,7 @@ TEST_F(StyleResolverTest, IsInertWithAttributeAndDialog) {
   EXPECT_FALSE(html->GetComputedStyle()->IsInert());
   EXPECT_FALSE(body->GetComputedStyle()->IsInert());
   EXPECT_FALSE(div->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(div_text->GetLayoutObject()->Style().IsInert());
   EXPECT_EQ(dialog->GetComputedStyle(), nullptr);
   EXPECT_EQ(dialog_text->GetLayoutObject(), nullptr);
 
@@ -2227,9 +2842,9 @@ TEST_F(StyleResolverTest, IsInertWithAttributeAndDialog) {
   EXPECT_TRUE(html->GetComputedStyle()->IsInert());
   EXPECT_TRUE(body->GetComputedStyle()->IsInert());
   EXPECT_TRUE(div->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(div_text->GetLayoutObject()->Style().IsInert());
   EXPECT_FALSE(dialog->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(dialog_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(dialog_text->GetLayoutObject()->Style().IsInert());
 
   div->SetBooleanAttribute(html_names::kInertAttr, true);
   UpdateAllLifecyclePhasesForTest();
@@ -2237,9 +2852,9 @@ TEST_F(StyleResolverTest, IsInertWithAttributeAndDialog) {
   EXPECT_TRUE(html->GetComputedStyle()->IsInert());
   EXPECT_TRUE(body->GetComputedStyle()->IsInert());
   EXPECT_TRUE(div->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(div_text->GetLayoutObject()->Style().IsInert());
   EXPECT_FALSE(dialog->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(dialog_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(dialog_text->GetLayoutObject()->Style().IsInert());
 
   dialog->close();
   UpdateAllLifecyclePhasesForTest();
@@ -2247,7 +2862,7 @@ TEST_F(StyleResolverTest, IsInertWithAttributeAndDialog) {
   EXPECT_FALSE(html->GetComputedStyle()->IsInert());
   EXPECT_FALSE(body->GetComputedStyle()->IsInert());
   EXPECT_TRUE(div->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(div_text->GetLayoutObject()->Style().IsInert());
   EXPECT_EQ(dialog->GetComputedStyle(), nullptr);
   EXPECT_EQ(dialog_text->GetLayoutObject(), nullptr);
 }
@@ -2256,7 +2871,7 @@ TEST_F(StyleResolverTest, IsInertWithDialogs) {
   Document& document = GetDocument();
   NonThrowableExceptionState exception_state;
 
-  document.body()->setInnerHTML(R"HTML(
+  document.body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <dialog>
       dialog1_text
       <dialog>dialog2_text</dialog>
@@ -2298,7 +2913,7 @@ TEST_F(StyleResolverTest, IsInertWithDialogs) {
     EXPECT_TRUE(html->GetComputedStyle()->IsInert());
     EXPECT_TRUE(body->GetComputedStyle()->IsInert());
     EXPECT_FALSE(dialog1->GetComputedStyle()->IsInert());
-    EXPECT_FALSE(dialog1_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_FALSE(dialog1_text->GetLayoutObject()->Style().IsInert());
     EXPECT_EQ(dialog2->GetComputedStyle(), nullptr);
     EXPECT_EQ(dialog2_text->GetLayoutObject(), nullptr);
     EXPECT_TRUE(div->GetComputedStyle()->IsInert());
@@ -2314,9 +2929,9 @@ TEST_F(StyleResolverTest, IsInertWithDialogs) {
     EXPECT_TRUE(html->GetComputedStyle()->IsInert());
     EXPECT_TRUE(body->GetComputedStyle()->IsInert());
     EXPECT_TRUE(dialog1->GetComputedStyle()->IsInert());
-    EXPECT_TRUE(dialog1_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_TRUE(dialog1_text->GetLayoutObject()->Style().IsInert());
     EXPECT_FALSE(dialog2->GetComputedStyle()->IsInert());
-    EXPECT_FALSE(dialog2_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_FALSE(dialog2_text->GetLayoutObject()->Style().IsInert());
     EXPECT_TRUE(div->GetComputedStyle()->IsInert());
     EXPECT_EQ(dialog3->GetComputedStyle(), nullptr);
     EXPECT_EQ(dialog3_text->GetLayoutObject(), nullptr);
@@ -2330,12 +2945,12 @@ TEST_F(StyleResolverTest, IsInertWithDialogs) {
     EXPECT_TRUE(html->GetComputedStyle()->IsInert());
     EXPECT_TRUE(body->GetComputedStyle()->IsInert());
     EXPECT_TRUE(dialog1->GetComputedStyle()->IsInert());
-    EXPECT_TRUE(dialog1_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_TRUE(dialog1_text->GetLayoutObject()->Style().IsInert());
     EXPECT_TRUE(dialog2->GetComputedStyle()->IsInert());
-    EXPECT_TRUE(dialog2_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_TRUE(dialog2_text->GetLayoutObject()->Style().IsInert());
     EXPECT_TRUE(div->GetComputedStyle()->IsInert());
     EXPECT_FALSE(dialog3->GetComputedStyle()->IsInert());
-    EXPECT_FALSE(dialog3_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_FALSE(dialog3_text->GetLayoutObject()->Style().IsInert());
   };
   ExpectState3();
 
@@ -2371,7 +2986,7 @@ static void ExitFullscreen(Document& document) {
 
 TEST_F(StyleResolverTest, IsInertWithFullscreen) {
   Document& document = GetDocument();
-  document.body()->setInnerHTML(R"HTML(
+  document.body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <div>
       div_text
       <span>span_text</span>
@@ -2392,11 +3007,11 @@ TEST_F(StyleResolverTest, IsInertWithFullscreen) {
     EXPECT_FALSE(html->GetComputedStyle()->IsInert());
     EXPECT_FALSE(body->GetComputedStyle()->IsInert());
     EXPECT_FALSE(div->GetComputedStyle()->IsInert());
-    EXPECT_FALSE(div_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_FALSE(div_text->GetLayoutObject()->Style().IsInert());
     EXPECT_FALSE(span->GetComputedStyle()->IsInert());
-    EXPECT_FALSE(span_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_FALSE(span_text->GetLayoutObject()->Style().IsInert());
     EXPECT_FALSE(p->GetComputedStyle()->IsInert());
-    EXPECT_FALSE(p_text->GetLayoutObject()->StyleRef().IsInert());
+    EXPECT_FALSE(p_text->GetLayoutObject()->Style().IsInert());
   };
   ExpectState0();
 
@@ -2406,11 +3021,11 @@ TEST_F(StyleResolverTest, IsInertWithFullscreen) {
   EXPECT_TRUE(html->GetComputedStyle()->IsInert());
   EXPECT_TRUE(body->GetComputedStyle()->IsInert());
   EXPECT_FALSE(div->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(div_text->GetLayoutObject()->Style().IsInert());
   EXPECT_FALSE(span->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(span_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(span_text->GetLayoutObject()->Style().IsInert());
   EXPECT_TRUE(p->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(p_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(p_text->GetLayoutObject()->Style().IsInert());
 
   EnterFullscreen(document, *span);
   UpdateAllLifecyclePhasesForTest();
@@ -2418,11 +3033,11 @@ TEST_F(StyleResolverTest, IsInertWithFullscreen) {
   EXPECT_TRUE(html->GetComputedStyle()->IsInert());
   EXPECT_TRUE(body->GetComputedStyle()->IsInert());
   EXPECT_TRUE(div->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(div_text->GetLayoutObject()->Style().IsInert());
   EXPECT_FALSE(span->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(span_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(span_text->GetLayoutObject()->Style().IsInert());
   EXPECT_TRUE(p->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(p_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(p_text->GetLayoutObject()->Style().IsInert());
 
   EnterFullscreen(document, *p);
   UpdateAllLifecyclePhasesForTest();
@@ -2430,11 +3045,11 @@ TEST_F(StyleResolverTest, IsInertWithFullscreen) {
   EXPECT_TRUE(html->GetComputedStyle()->IsInert());
   EXPECT_TRUE(body->GetComputedStyle()->IsInert());
   EXPECT_TRUE(div->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(div_text->GetLayoutObject()->Style().IsInert());
   EXPECT_TRUE(span->GetComputedStyle()->IsInert());
-  EXPECT_TRUE(span_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_TRUE(span_text->GetLayoutObject()->Style().IsInert());
   EXPECT_FALSE(p->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(p_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(p_text->GetLayoutObject()->Style().IsInert());
 
   ExitFullscreen(document);
   UpdateAllLifecyclePhasesForTest();
@@ -2444,7 +3059,7 @@ TEST_F(StyleResolverTest, IsInertWithFullscreen) {
 
 TEST_F(StyleResolverTest, IsInertWithFrameAndFullscreen) {
   Document& document = GetDocument();
-  document.body()->setInnerHTML(R"HTML(
+  document.body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <div>div_text</div>
   )HTML");
   Element* html = document.documentElement();
@@ -2456,7 +3071,7 @@ TEST_F(StyleResolverTest, IsInertWithFrameAndFullscreen) {
   EXPECT_FALSE(html->GetComputedStyle()->IsInert());
   EXPECT_FALSE(body->GetComputedStyle()->IsInert());
   EXPECT_FALSE(div->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(div_text->GetLayoutObject()->Style().IsInert());
 
   EnterFullscreen(document, *div);
   UpdateAllLifecyclePhasesForTest();
@@ -2464,7 +3079,7 @@ TEST_F(StyleResolverTest, IsInertWithFrameAndFullscreen) {
   EXPECT_TRUE(html->GetComputedStyle()->IsInert());
   EXPECT_TRUE(body->GetComputedStyle()->IsInert());
   EXPECT_FALSE(div->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(div_text->GetLayoutObject()->Style().IsInert());
 
   EnterFullscreen(document, *body);
   UpdateAllLifecyclePhasesForTest();
@@ -2472,7 +3087,7 @@ TEST_F(StyleResolverTest, IsInertWithFrameAndFullscreen) {
   EXPECT_TRUE(html->GetComputedStyle()->IsInert());
   EXPECT_FALSE(body->GetComputedStyle()->IsInert());
   EXPECT_FALSE(div->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(div_text->GetLayoutObject()->Style().IsInert());
 
   EnterFullscreen(document, *html);
   UpdateAllLifecyclePhasesForTest();
@@ -2480,7 +3095,7 @@ TEST_F(StyleResolverTest, IsInertWithFrameAndFullscreen) {
   EXPECT_FALSE(html->GetComputedStyle()->IsInert());
   EXPECT_FALSE(body->GetComputedStyle()->IsInert());
   EXPECT_FALSE(div->GetComputedStyle()->IsInert());
-  EXPECT_FALSE(div_text->GetLayoutObject()->StyleRef().IsInert());
+  EXPECT_FALSE(div_text->GetLayoutObject()->Style().IsInert());
   ExitFullscreen(document);
 }
 
@@ -2488,7 +3103,7 @@ TEST_F(StyleResolverTest, IsInertWithBackdrop) {
   Document& document = GetDocument();
   NonThrowableExceptionState exception_state;
 
-  document.documentElement()->setInnerHTML(R"HTML(
+  document.documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>:root:fullscreen::backdrop { --enable: true }</style>
     <dialog></dialog>
   )HTML");
@@ -2544,7 +3159,7 @@ TEST_F(StyleResolverTest, IsInertWithDialogAndFullscreen) {
   Document& document = GetDocument();
   NonThrowableExceptionState exception_state;
 
-  document.body()->setInnerHTML(R"HTML(
+  document.body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <div></div>
     <dialog></dialog>
   )HTML");
@@ -2626,7 +3241,7 @@ TEST_F(StyleResolverTest, IsInertWithDialogAndFullscreen) {
 }
 
 TEST_F(StyleResolverTestCQ, StyleRulesForElementContainerQuery) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #container { container-type: inline-size }
       @container (min-width: 1px) {
@@ -2643,7 +3258,7 @@ TEST_F(StyleResolverTestCQ, StyleRulesForElementContainerQuery) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* target = GetDocument().getElementById(AtomicString("target"));
+  auto* target = GetElementById("target");
   auto& resolver = GetDocument().GetStyleResolver();
 
   auto* rule_list =
@@ -2653,6 +3268,33 @@ TEST_F(StyleResolverTestCQ, StyleRulesForElementContainerQuery) {
       << "The empty #target rule in the container query should be collected";
   EXPECT_TRUE(rule_list->at(0)->Properties().IsEmpty())
       << "Check that it is in fact the empty rule";
+}
+
+TEST_F(StyleResolverTest, StyleRulesForSVGUseInstanceElement) {
+  SetBodyInnerHTML(R"HTML(
+      <style>
+        rect { fill: green; }
+      </style>
+      <svg>
+        <defs>
+          <rect id="rect" width="100" height="100"></rect>
+        </defs>
+        <use id="use" href="#rect"></use>
+      </svg>
+    )HTML");
+
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* use = GetElementById("use");
+  ShadowRoot* shadow_root = use->UserAgentShadowRoot();
+  Element* rect = shadow_root->getElementById(AtomicString("rect"));
+
+  RuleIndexList* rule_list =
+      GetDocument().GetStyleResolver().PseudoCSSRulesForElement(
+          rect, kPseudoIdNone, g_null_atom, StyleResolver::kAuthorCSSRules);
+  ASSERT_TRUE(rule_list);
+  EXPECT_EQ(rule_list->size(), 1u)
+      << "The rule from the corresponding element's scope should be collected";
 }
 
 TEST_F(StyleResolverTest, LegacyOverlapPerspectiveOrigin_Single) {
@@ -3016,20 +3658,20 @@ TEST_F(StyleResolverTest, PositionTryStylesBasic_Cascade) {
   EXPECT_EQ(Length::Auto(), GetTop(*base_style));
   EXPECT_EQ(Length::Auto(), GetLeft(*base_style));
 
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f1"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f1"));
   const ComputedStyle* try1 = target->GetComputedStyle();
   ASSERT_TRUE(try1);
   EXPECT_EQ(Length::Auto(), GetTop(*try1));
   EXPECT_EQ(Length::Fixed(100), GetLeft(*try1));
 
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f2"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f2"));
   const ComputedStyle* try2 = target->GetComputedStyle();
   ASSERT_TRUE(try2);
   EXPECT_EQ(Length::Fixed(100), GetTop(*try2));
   EXPECT_EQ(Length::Auto(), GetLeft(*try2));
 
   // Shorthand should also work
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f3"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f3"));
   const ComputedStyle* try3 = target->GetComputedStyle();
   ASSERT_TRUE(try3);
   EXPECT_EQ(Length::Fixed(50), GetTop(*try3));
@@ -3065,7 +3707,7 @@ TEST_F(StyleResolverTest, PositionTryStylesResolveLogicalProperties_Cascade) {
   EXPECT_EQ(Length::Fixed(50), GetRight(*base_style));
 
   // 'inset-inline-start' should resolve to 'bottom'
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f1"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f1"));
   const ComputedStyle* try1 = target->GetComputedStyle();
   ASSERT_TRUE(try1);
   EXPECT_EQ(Length::Fixed(50), GetTop(*try1));
@@ -3074,7 +3716,7 @@ TEST_F(StyleResolverTest, PositionTryStylesResolveLogicalProperties_Cascade) {
   EXPECT_EQ(Length::Fixed(50), GetRight(*try1));
 
   // 'inset-block' with two parameters should set 'right' and then 'left'
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f2"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f2"));
   const ComputedStyle* try2 = target->GetComputedStyle();
   ASSERT_TRUE(try2);
   EXPECT_EQ(Length::Fixed(50), GetTop(*try2));
@@ -3104,7 +3746,7 @@ TEST_F(StyleResolverTest, PositionTryStylesResolveRelativeLengthUnits_Cascade) {
   EXPECT_EQ(Length::Auto(), GetTop(*base_style));
 
   // '2em' should resolve to '40px'
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f1"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f1"));
   const ComputedStyle* try1 = target->GetComputedStyle();
   ASSERT_TRUE(try1);
   EXPECT_EQ(Length::Fixed(40), GetTop(*try1));
@@ -3135,7 +3777,7 @@ TEST_F(StyleResolverTest, PositionTryStylesInBeforePseudoElement_Cascade) {
   EXPECT_EQ(Length::Auto(), GetTop(*base_style));
 
   // 'position-try-fallbacks' applies to ::before pseudo-element.
-  UpdateStyleForOutOfFlow(*before, AtomicString("--f1"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*before, AtomicString("--f1"));
   const ComputedStyle* try1 = before->GetComputedStyle();
   ASSERT_TRUE(try1);
   EXPECT_EQ(Length::Fixed(50), GetTop(*try1));
@@ -3173,7 +3815,7 @@ TEST_F(StyleResolverTest, PositionTryStylesCSSWideKeywords_Cascade) {
   EXPECT_EQ(Length::Fixed(50), GetBottom(*base_style));
   EXPECT_EQ(Length::Fixed(50), GetRight(*base_style));
 
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f1"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f1"));
   const ComputedStyle* try1 = target->GetComputedStyle();
   ASSERT_TRUE(try1);
   EXPECT_EQ(Length::Auto(), GetTop(*try1));
@@ -3181,7 +3823,7 @@ TEST_F(StyleResolverTest, PositionTryStylesCSSWideKeywords_Cascade) {
   EXPECT_EQ(Length::Fixed(50), GetBottom(*try1));
   EXPECT_EQ(Length::Fixed(50), GetRight(*try1));
 
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f2"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f2"));
   const ComputedStyle* try2 = target->GetComputedStyle();
   ASSERT_TRUE(try2);
   EXPECT_EQ(Length::Fixed(50), GetTop(*try2));
@@ -3189,7 +3831,7 @@ TEST_F(StyleResolverTest, PositionTryStylesCSSWideKeywords_Cascade) {
   EXPECT_EQ(Length::Fixed(50), GetBottom(*try2));
   EXPECT_EQ(Length::Fixed(50), GetRight(*try2));
 
-  UpdateStyleForOutOfFlow(*target, AtomicString("--f3"));
+  UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--f3"));
   const ComputedStyle* try3 = target->GetComputedStyle();
   ASSERT_TRUE(try3);
   EXPECT_EQ(Length::Fixed(50), GetTop(*try3));
@@ -3221,7 +3863,7 @@ TEST_F(StyleResolverTest, PositionTryPropertyValueChange_Cascade) {
     EXPECT_EQ(Length::Auto(), GetTop(*base_style));
     EXPECT_EQ(Length::Auto(), GetLeft(*base_style));
 
-    UpdateStyleForOutOfFlow(*target, AtomicString("--foo"));
+    UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--foo"));
     const ComputedStyle* fallback = target->GetComputedStyle();
     ASSERT_TRUE(fallback);
     EXPECT_EQ(Length::Fixed(100), GetTop(*fallback));
@@ -3237,7 +3879,7 @@ TEST_F(StyleResolverTest, PositionTryPropertyValueChange_Cascade) {
     EXPECT_EQ(Length::Auto(), GetTop(*base_style));
     EXPECT_EQ(Length::Auto(), GetLeft(*base_style));
 
-    UpdateStyleForOutOfFlow(*target, AtomicString("--bar"));
+    UpdateStyleAndLayoutTreeForOutOfFlow(*target, AtomicString("--bar"));
     const ComputedStyle* fallback = target->GetComputedStyle();
     ASSERT_TRUE(fallback);
     ASSERT_TRUE(fallback);
@@ -3306,9 +3948,8 @@ TEST_F(StyleResolverTest, TrySet_Basic) {
   )CSS");
   ASSERT_TRUE(try_set);
 
-  const ComputedStyle* try_style = StyleForId(
-      "div",
-      StyleRecalcContext{.try_set = try_set, .is_interleaved_oof = true});
+  const ComputedStyle* try_style =
+      StyleForId("div", StyleRecalcContext{.try_set = try_set});
   ASSERT_TRUE(try_style);
   EXPECT_EQ("20px", ComputedValue("left", *try_style));
   EXPECT_EQ("30px", ComputedValue("right", *try_style));
@@ -3338,9 +3979,8 @@ TEST_F(StyleResolverTest, TrySet_RevertLayer) {
   )CSS");
   ASSERT_TRUE(try_set);
 
-  const ComputedStyle* try_style = StyleForId(
-      "div",
-      StyleRecalcContext{.try_set = try_set, .is_interleaved_oof = true});
+  const ComputedStyle* try_style =
+      StyleForId("div", StyleRecalcContext{.try_set = try_set});
   ASSERT_TRUE(try_style);
   EXPECT_EQ("10px", ComputedValue("left", *try_style));
   EXPECT_EQ("30px", ComputedValue("right", *try_style));
@@ -3370,9 +4010,8 @@ TEST_F(StyleResolverTest, TrySet_Revert) {
   )CSS");
   ASSERT_TRUE(try_set);
 
-  const ComputedStyle* try_style = StyleForId(
-      "div",
-      StyleRecalcContext{.try_set = try_set, .is_interleaved_oof = true});
+  const ComputedStyle* try_style =
+      StyleForId("div", StyleRecalcContext{.try_set = try_set});
   ASSERT_TRUE(try_style);
   EXPECT_EQ("auto", ComputedValue("left", *try_style));
   EXPECT_EQ("30px", ComputedValue("right", *try_style));
@@ -3403,9 +4042,8 @@ TEST_F(StyleResolverTest, TrySet_NonAbsPos) {
   )CSS");
   ASSERT_TRUE(try_set);
 
-  const ComputedStyle* try_style = StyleForId(
-      "div",
-      StyleRecalcContext{.try_set = try_set, .is_interleaved_oof = true});
+  const ComputedStyle* try_style =
+      StyleForId("div", StyleRecalcContext{.try_set = try_set});
   ASSERT_TRUE(try_style);
   EXPECT_EQ("10px", ComputedValue("left", *try_style));
   EXPECT_EQ("auto", ComputedValue("right", *try_style));
@@ -3439,9 +4077,8 @@ TEST_F(StyleResolverTest, TrySet_NonAbsPosDynamic) {
   ASSERT_TRUE(try_set);
 
   div->SetInlineStyleProperty(CSSPropertyID::kPosition, "static");
-  const ComputedStyle* try_style = StyleForId(
-      "div",
-      StyleRecalcContext{.try_set = try_set, .is_interleaved_oof = true});
+  const ComputedStyle* try_style =
+      StyleForId("div", StyleRecalcContext{.try_set = try_set});
   ASSERT_TRUE(try_style);
   EXPECT_EQ("10px", ComputedValue("left", *try_style));
   EXPECT_EQ("auto", ComputedValue("right", *try_style));
@@ -3484,10 +4121,21 @@ TEST_F(StyleResolverTest, TryTacticsSet_Flip) {
           CSSPropertyID::kLeft, TryTacticTransform()));
   ASSERT_TRUE(try_tactics_set);
 
-  const ComputedStyle* try_style =
-      StyleForId("div", StyleRecalcContext{.try_set = try_set,
-                                           .try_tactics_set = try_tactics_set,
-                                           .is_interleaved_oof = true});
+  AnchorEvaluatorImpl anchor_evaluator(
+      *div->GetLayoutBox(),
+      /*anchor_map=*/nullptr,
+      /*implicit_anchor=*/nullptr,
+      /*containing_block=*/nullptr,
+      /*actual_containing_block=*/nullptr,
+      /*grid_layout_data=*/nullptr,
+      {WritingMode::kHorizontalTb, TextDirection::kLtr},
+      /*container_size=*/LogicalSize(),
+      /*container_rect=*/LogicalRect(),
+      /*scroll_rect=*/std::nullopt);
+  const ComputedStyle* try_style = StyleForId(
+      "div", StyleRecalcContext{.anchor_evaluator = &anchor_evaluator,
+                                .try_set = try_set,
+                                .try_tactics_set = try_tactics_set});
   ASSERT_TRUE(try_style);
   EXPECT_EQ("200px", ComputedValue("left", *try_style));
   EXPECT_EQ("100px", ComputedValue("right", *try_style));
@@ -3519,7 +4167,7 @@ TEST_F(StyleResolverTest,
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* element = GetDocument().getElementById(AtomicString("target"));
+  auto* element = GetElementById("target");
   ASSERT_TRUE(element);
   auto* before = element->GetPseudoElement(kPseudoIdBefore);
   ASSERT_TRUE(before);
@@ -3540,8 +4188,32 @@ TEST_F(StyleResolverTest,
 
   // Element::RecalcOwnStyle should detect that the style change on the
   // "target" ancestor node requires re-computing the base style for the
-  // pseudo element and skip the optimization for animation style change.
+  // pseudo-element and skip the optimization for animation style change.
   UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(StyleResolverTest, CustomScrollbarStyleAfterInitialStyleInvalidation) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      ::-webkit-scrollbar { width: 12px; }
+      ::-webkit-scrollbar-thumb { background: #888; }
+      ::-webkit-scrollbar-thumb:window-inactive { background: #ccc; }
+      body { height: 200vh; overflow: scroll; }
+    </style>
+    <div>content</div>
+  )HTML");
+
+  UpdateAllLifecyclePhasesForTest();
+
+  // Invalidate the initial style (simulates what happens during a zoom or
+  // settings change).
+  GetDocument().GetStyleEngine().InvalidateInitialStyle();
+
+  // Trigger a window active state change, which forces custom scrollbars
+  // to be invalidated and then re-resolved.
+  // This should not crash.
+  GetPage().GetFocusController().SetActive(false);
+  GetPage().GetFocusController().SetActive(true);
 }
 
 TEST_F(StyleResolverTestCQ, ContainerUnitContext) {
@@ -3552,31 +4224,37 @@ TEST_F(StyleResolverTestCQ, ContainerUnitContext) {
         width: 200px;
         height: 200px;
       }
+      #between {
+        width: 150px;
+        height: 150px;
+      }
       #div {
         width: 100px;
         height: 100px;
       }
     </style>
     <div id="container">
-      <div id="div"></div>
+      <div id="between">
+        <div id="div"></div>
+      </div>
     </div>
   )HTML");
 
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
   ASSERT_TRUE(div);
 
   // Don't provide a StyleRecalcContext here.
   StyleResolverState state(GetDocument(), *div);
 
   // To make UpdateLengthConversionData happen.
-  state.SetStyle(div->ComputedStyleRef());
+  state.CreateNewClonedStyle(div->ComputedStyleRef());
 
   EXPECT_DOUBLE_EQ(200.0, state.CssToLengthConversionData().ContainerWidth());
   EXPECT_DOUBLE_EQ(200.0, state.CssToLengthConversionData().ContainerHeight());
 }
 
 TEST_F(StyleResolverTest, ScopedAnchorName) {
-  GetDocument().documentElement()->setHTMLUnsafe(R"HTML(
+  GetDocument().documentElement()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
     <div id="outer-anchor" style="anchor-name: --outer"></div>
     <style>#host::part(anchor) { anchor-name: --part; }</style>
     <div id="host">
@@ -3611,7 +4289,7 @@ TEST_F(StyleResolverTest, ScopedAnchorName) {
 }
 
 TEST_F(StyleResolverTest, ScopedPositionAnchor) {
-  GetDocument().documentElement()->setHTMLUnsafe(R"HTML(
+  GetDocument().documentElement()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
     <div id="outer-anchor" style="position-anchor: --outer"></div>
     <style>#host::part(anchor) { position-anchor: --part; }</style>
     <div id="host">
@@ -3633,20 +4311,20 @@ TEST_F(StyleResolverTest, ScopedPositionAnchor) {
 
   EXPECT_EQ(*MakeGarbageCollected<ScopedCSSName>(AtomicString("--outer"),
                                                  &GetDocument()),
-            *outer_anchor->ComputedStyleRef().PositionAnchor());
+            outer_anchor->ComputedStyleRef().PositionAnchor().GetName());
   EXPECT_EQ(
       *MakeGarbageCollected<ScopedCSSName>(AtomicString("--host"), shadow),
-      *host->ComputedStyleRef().PositionAnchor());
+      host->ComputedStyleRef().PositionAnchor().GetName());
   EXPECT_EQ(*MakeGarbageCollected<ScopedCSSName>(AtomicString("--part"),
                                                  &GetDocument()),
-            *part->ComputedStyleRef().PositionAnchor());
+            part->ComputedStyleRef().PositionAnchor().GetName());
   EXPECT_EQ(
       *MakeGarbageCollected<ScopedCSSName>(AtomicString("--inner"), shadow),
-      *inner_anchor->ComputedStyleRef().PositionAnchor());
+      inner_anchor->ComputedStyleRef().PositionAnchor().GetName());
 }
 
 TEST_F(StyleResolverTest, NoAnchorFunction) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div {
         left: 10px;
@@ -3657,13 +4335,13 @@ TEST_F(StyleResolverTest, NoAnchorFunction) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* div = GetDocument().getElementById(AtomicString("div"));
+  auto* div = GetElementById("div");
   ASSERT_TRUE(div);
   EXPECT_FALSE(div->ComputedStyleRef().HasAnchorFunctions());
 }
 
 TEST_F(StyleResolverTest, HasAnchorFunction) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div {
         left: anchor(--a left);
@@ -3674,13 +4352,13 @@ TEST_F(StyleResolverTest, HasAnchorFunction) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* div = GetDocument().getElementById(AtomicString("div"));
+  auto* div = GetElementById("div");
   ASSERT_TRUE(div);
   EXPECT_TRUE(div->ComputedStyleRef().HasAnchorFunctions());
 }
 
 TEST_F(StyleResolverTest, HasAnchorFunctionImplicit) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div {
         left: anchor(left);
@@ -3691,13 +4369,13 @@ TEST_F(StyleResolverTest, HasAnchorFunctionImplicit) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* div = GetDocument().getElementById(AtomicString("div"));
+  auto* div = GetElementById("div");
   ASSERT_TRUE(div);
   EXPECT_TRUE(div->ComputedStyleRef().HasAnchorFunctions());
 }
 
 TEST_F(StyleResolverTest, HasAnchorSizeFunction) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div {
         width: anchor-size(--a width);
@@ -3708,13 +4386,13 @@ TEST_F(StyleResolverTest, HasAnchorSizeFunction) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* div = GetDocument().getElementById(AtomicString("div"));
+  auto* div = GetElementById("div");
   ASSERT_TRUE(div);
   EXPECT_TRUE(div->ComputedStyleRef().HasAnchorFunctions());
 }
 
 TEST_F(StyleResolverTest, HasAnchorSizeFunctionImplicit) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       div {
         width: anchor-size(width);
@@ -3725,13 +4403,13 @@ TEST_F(StyleResolverTest, HasAnchorSizeFunctionImplicit) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* div = GetDocument().getElementById(AtomicString("div"));
+  auto* div = GetElementById("div");
   ASSERT_TRUE(div);
   EXPECT_TRUE(div->ComputedStyleRef().HasAnchorFunctions());
 }
 
 TEST_F(StyleResolverTestCQ, CanAffectAnimationsMPC) {
-  GetDocument().documentElement()->setInnerHTML(R"HTML(
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       #a { transition: color 1s; }
       @container (width > 100000px) {
@@ -3745,9 +4423,9 @@ TEST_F(StyleResolverTestCQ, CanAffectAnimationsMPC) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  auto* a = GetDocument().getElementById(AtomicString("a"));
-  auto* b = GetDocument().getElementById(AtomicString("b"));
-  auto* c = GetDocument().getElementById(AtomicString("c"));
+  auto* a = GetElementById("a");
+  auto* b = GetElementById("b");
+  auto* c = GetElementById("c");
 
   ASSERT_TRUE(a);
   ASSERT_TRUE(b);
@@ -3758,7 +4436,7 @@ TEST_F(StyleResolverTestCQ, CanAffectAnimationsMPC) {
   EXPECT_FALSE(c->ComputedStyleRef().CanAffectAnimations());
 }
 
-TEST_F(StyleResolverTest, CssRulesForElementIncludeStartingStyle) {
+TEST_F(StyleResolverTest, CssRulesForElementExcludeStartingStyle) {
   SetBodyInnerHTML(R"HTML(
     <style>
       @starting-style {
@@ -3772,20 +4450,20 @@ TEST_F(StyleResolverTest, CssRulesForElementIncludeStartingStyle) {
     </div>
   )HTML");
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(target->GetComputedStyle(), nullptr);
-  EXPECT_NE(GetStyleEngine().GetStyleResolver().CssRulesForElement(target),
+  EXPECT_EQ(GetStyleEngine().GetStyleResolver().CssRulesForElement(target),
             nullptr);
 
   GetElementById("wrapper")->removeAttribute(html_names::kHiddenAttr);
   UpdateAllLifecyclePhasesForTest();
 
   EXPECT_NE(target->GetComputedStyle(), nullptr);
-  EXPECT_NE(GetStyleEngine().GetStyleResolver().CssRulesForElement(target),
+  EXPECT_EQ(GetStyleEngine().GetStyleResolver().CssRulesForElement(target),
             nullptr);
 }
 
-TEST_F(StyleResolverTest, PseudoCSSRulesForElementIncludeStartingStyle) {
+TEST_F(StyleResolverTest, PseudoCSSRulesForElementExcludeStartingStyle) {
   SetBodyInnerHTML(R"HTML(
     <style>
       @starting-style {
@@ -3803,7 +4481,7 @@ TEST_F(StyleResolverTest, PseudoCSSRulesForElementIncludeStartingStyle) {
     </div>
   )HTML");
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(target->GetComputedStyle(), nullptr);
   EXPECT_EQ(target->GetPseudoElement(kPseudoIdBefore), nullptr);
 
@@ -3811,7 +4489,7 @@ TEST_F(StyleResolverTest, PseudoCSSRulesForElementIncludeStartingStyle) {
       GetStyleEngine().GetStyleResolver().PseudoCSSRulesForElement(
           target, kPseudoIdBefore, g_null_atom);
   ASSERT_NE(pseudo_rules, nullptr);
-  EXPECT_EQ(pseudo_rules->size(), 2u);
+  EXPECT_EQ(pseudo_rules->size(), 1u);
 
   GetElementById("wrapper")->removeAttribute(html_names::kHiddenAttr);
   UpdateAllLifecyclePhasesForTest();
@@ -3822,10 +4500,8 @@ TEST_F(StyleResolverTest, PseudoCSSRulesForElementIncludeStartingStyle) {
   pseudo_rules = GetStyleEngine().GetStyleResolver().PseudoCSSRulesForElement(
       target, kPseudoIdBefore, g_null_atom);
   ASSERT_NE(pseudo_rules, nullptr);
-  EXPECT_EQ(pseudo_rules->size(), 2u);
-  EXPECT_EQ(pseudo_rules->at(0).first->cssText(),
-            "#target::before { color: red; }");
-  EXPECT_EQ(pseudo_rules->at(1).first->cssText(),
+  EXPECT_EQ(pseudo_rules->size(), 1u);
+  EXPECT_EQ(pseudo_rules->at(0).rule->cssText(),
             "#target::before { content: \"X\"; color: green; }");
 }
 
@@ -3954,7 +4630,7 @@ TEST_F(StyleResolverTest, TextSizeAdjustUseCounter) {
   EXPECT_FALSE(IsUseCounted(WebFeature::kTextSizeAdjustNotAuto));
   EXPECT_FALSE(IsUseCounted(WebFeature::kTextSizeAdjustPercentNot100));
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       .text-size-adjust-100 { text-size-adjust: 100%; }
       .text-size-adjust-101 { text-size-adjust: 101%; }
@@ -3966,7 +4642,7 @@ TEST_F(StyleResolverTest, TextSizeAdjustUseCounter) {
   EXPECT_FALSE(IsUseCounted(WebFeature::kTextSizeAdjustNotAuto));
   EXPECT_FALSE(IsUseCounted(WebFeature::kTextSizeAdjustPercentNot100));
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   target->setAttribute(html_names::kClassAttr,
                        AtomicString("text-size-adjust-100"));
   UpdateAllLifecyclePhasesForTest();
@@ -3980,6 +4656,604 @@ TEST_F(StyleResolverTest, TextSizeAdjustUseCounter) {
 
   EXPECT_TRUE(IsUseCounted(WebFeature::kTextSizeAdjustNotAuto));
   EXPECT_TRUE(IsUseCounted(WebFeature::kTextSizeAdjustPercentNot100));
+}
+
+TEST_F(StyleResolverTest, UseCountPseudoElementImplicitAnchor) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style id=style></style>
+    <div id=div></div>
+  )HTML");
+
+  HTMLElement* style_element = To<HTMLElement>(GetElementById("style"));
+
+  auto set_sheet_text = [this, style_element](const String& sheet_text) {
+    GetDocument().ClearUseCounterForTesting(
+        WebFeature::kCSSPseudoElementUsesImplicitAnchor);
+    style_element->setInnerText(sheet_text);
+    UpdateAllLifecyclePhasesForTest();
+  };
+
+  // Static positioned element can not be anchor positioned.
+  set_sheet_text(R"HTML(
+    #div::before {
+      content: "";
+      position-anchor: auto;
+      position-area: top left;
+      left: anchor(right);
+    }
+  )HTML");
+  EXPECT_FALSE(IsUseCounted(WebFeature::kCSSPseudoElementUsesImplicitAnchor));
+
+  // Non-auto position-anchor means implicit anchor is not used.
+  set_sheet_text(R"HTML(
+    #div::before {
+      content: "";
+      position: absolute;
+      position-anchor: auto;
+      position-anchor: --a;
+      position-area: top left;
+      left: anchor(right);
+    }
+  )HTML");
+  EXPECT_FALSE(IsUseCounted(WebFeature::kCSSPseudoElementUsesImplicitAnchor));
+
+  // ::before element not generated without content property.
+  set_sheet_text(R"HTML(
+    #div::before {
+      position: absolute;
+      position-anchor: auto;
+      position-area: top left;
+      left: anchor(right);
+    }
+  )HTML");
+  EXPECT_FALSE(IsUseCounted(WebFeature::kCSSPseudoElementUsesImplicitAnchor));
+
+  // anchor-center using implicit anchor.
+  set_sheet_text(R"HTML(
+    #div::before {
+      content: "";
+      position: absolute;
+      position-anchor: auto;
+      justify-self: anchor-center;
+    }
+  )HTML");
+  EXPECT_TRUE(IsUseCounted(WebFeature::kCSSPseudoElementUsesImplicitAnchor));
+
+  // position-area using implicit anchor.
+  set_sheet_text(R"HTML(
+    #div::before {
+      content: "";
+      position: fixed;
+      position-anchor: auto;
+      position-area: inline-start;
+    }
+  )HTML");
+  EXPECT_TRUE(IsUseCounted(WebFeature::kCSSPseudoElementUsesImplicitAnchor));
+
+  // position-area using implicit anchor.
+  set_sheet_text(R"HTML(
+    #div::before {
+      content: "";
+      position: fixed;
+      position-anchor: auto;
+      top: anchor(bottom);
+    }
+  )HTML");
+  EXPECT_TRUE(IsUseCounted(WebFeature::kCSSPseudoElementUsesImplicitAnchor));
+
+  // Strictly not using implicit anchor, but too complicated to separate for use
+  // counting.
+  set_sheet_text(R"HTML(
+    #div::before {
+      content: "";
+      position: absolute;
+      position-anchor: auto;
+      top: anchor(--a bottom);
+    }
+  )HTML");
+  EXPECT_TRUE(IsUseCounted(WebFeature::kCSSPseudoElementUsesImplicitAnchor));
+
+  // If position-anchor is initial, we aren't using the implicit anchor (with
+  // the CSSPositionAnchorNone feature enabled).
+  set_sheet_text(R"HTML(
+    #div::before {
+      content: "";
+      position: absolute;
+      left: anchor(right);
+    }
+  )HTML");
+  EXPECT_FALSE(IsUseCounted(WebFeature::kCSSPseudoElementUsesImplicitAnchor));
+}
+
+TEST_F(StyleResolverTest, FindContainerForElement_LayoutSiblings) {
+  GetDocument().documentElement()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #outer {
+        container-type: scroll-state inline-size anchored;
+        width: 200px;
+        height: 200px;
+      }
+      #scroller {
+        container-type: scroll-state inline-size anchored;
+        width: 100px;
+        height: 100px;
+        overflow: scroll;
+        scroll-marker-group: before;
+      }
+      #scroller::scroll-marker-group { background: lime; }
+      #scroller::scroll-button(left) { content: "X"; }
+    </style>
+    <div id="outer">
+      <div id="scroller"></div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  ContainerSelector size_selector(g_null_atom, kPhysicalAxesNone,
+                                  kLogicalAxesInline,
+                                  /*scroll_state=*/false,
+                                  /*anchored_query=*/false);
+  ContainerSelector scroll_state_selector(g_null_atom, kPhysicalAxesNone,
+                                          kLogicalAxesNone,
+                                          /*scroll_state=*/true,
+                                          /*anchored_query=*/false);
+  ContainerSelector anchored_selector(g_null_atom, kPhysicalAxesNone,
+                                      kLogicalAxesNone,
+                                      /*scroll_state=*/false,
+                                      /*anchored_query=*/true);
+
+  Element* outer = GetElementById("outer");
+  Element* scroller = GetElementById("scroller");
+  Element* group = scroller->GetPseudoElement(kPseudoIdScrollMarkerGroupBefore);
+  Element* button =
+      scroller->GetPseudoElement(kPseudoIdScrollButtonInlineStart);
+
+  EXPECT_EQ(StyleResolver::FindContainerForElement(group, size_selector),
+            outer);
+  EXPECT_EQ(
+      StyleResolver::FindContainerForElement(group, scroll_state_selector),
+      scroller);
+  EXPECT_EQ(StyleResolver::FindContainerForElement(group, anchored_selector),
+            scroller);
+  EXPECT_EQ(StyleResolver::FindContainerForElement(button, size_selector),
+            outer);
+  EXPECT_EQ(
+      StyleResolver::FindContainerForElement(button, scroll_state_selector),
+      scroller);
+  EXPECT_EQ(StyleResolver::FindContainerForElement(button, anchored_selector),
+            scroller);
+}
+
+TEST_F(StyleResolverTest, FindContainerForElement_SkeletonPseudo) {
+  ScopedDeclarativeSkeletonsForTest enable(true);
+
+  Element* root = GetDocument().documentElement();
+  root->SetInlineStyleProperty(CSSPropertyID::kContainerType, "inline-size");
+  root->SetInlineStyleProperty(CSSPropertyID::kContainerName, "--root");
+  UpdateAllLifecyclePhasesForTest();
+
+  ContainerSelector size_selector(g_null_atom, kPhysicalAxesNone,
+                                  kLogicalAxesInline,
+                                  /*scroll_state=*/false,
+                                  /*anchored_query=*/false);
+  ContainerSelector named_selector(AtomicString("--root"), kPhysicalAxesNone,
+                                   kLogicalAxesNone,
+                                   /*scroll_state=*/false,
+                                   /*anchored_query=*/false);
+
+  PseudoElement& skeleton =
+      GetDocument().documentElement()->EnsureSkeletonPseudo();
+
+  EXPECT_EQ(StyleResolver::FindContainerForElement(&skeleton, size_selector),
+            nullptr);
+  EXPECT_EQ(StyleResolver::FindContainerForElement(&skeleton, named_selector),
+            nullptr);
+}
+
+TEST_F(StyleResolverTest, IncrementalStyleResetsColorIsDerivedFromParent) {
+  SetBodyInnerHTML(R"HTML(
+    <div id="target"
+         style="color: color-mix(in srgb, currentColor 50%, red)"></div>
+  )HTML");
+  Element* target = GetElementById("target");
+  EXPECT_TRUE(target->GetComputedStyle()->ColorIsDerivedFromParent());
+
+  // Incremental style starts from a copy of the old style.
+  target->style()->setProperty(GetDocument().GetExecutionContext(), "color",
+                               "blue", "", ASSERT_NO_EXCEPTION);
+  EXPECT_EQ(kIndependentStyleChange, target->GetStyleChangeType());
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_FALSE(target->GetComputedStyle()->ColorIsDerivedFromParent());
+}
+
+TEST_F(StyleResolverTest, PreserveParentColorSkipsFastPath) {
+  ColorSchemeHelper color_scheme_helper(GetDocument());
+  color_scheme_helper.SetInForcedColors(GetDocument(), true);
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #parent.on { color: rgb(200, 0, 0); }
+      #preserve { forced-color-adjust: preserve-parent-color; }
+    </style>
+    <div id="parent"><div id="preserve"></div></div>
+  )HTML");
+  auto color_of = [&](const char* id) {
+    return GetElementById(id)->GetComputedStyle()->VisitedDependentColor(
+        GetCSSPropertyColor());
+  };
+  GetElementById("parent")->classList().Add(AtomicString("on"));
+  UpdateAllLifecyclePhasesForTest();
+  // The parent's used color is forced, not its computed rgb(200, 0, 0).
+  EXPECT_EQ(color_of("parent"), color_of("preserve"));
+}
+
+TEST_F(StyleResolverTest, PrecomputeHover) {
+  ScopedCompositeHoverStyleForTest precompute(true);
+
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #t1 { color: red; }
+      #t1:hover { color: green; }
+      #t2 { color: red; }
+      #t2:hover { color: green; }
+      #t2:hover { background-color: lime; }
+      #t3 { color: green !important; }
+      #t3:hover { color: red; }
+      #t4 { color: red; }
+      :hover #t4:hover { color: green; }
+      #t5 { text-decoration-line: underline; }
+      #t5:hover { text-decoration-line: overline; }
+      #t6 { text-decoration-line: underline; }
+      #t6:hover { text-decoration-style: dotted; }
+      #t7 { text-decoration-line: underline; }
+      #t7:hover { text-decoration-thickness: 100px; }
+      #t8 { text-decoration-line: underline; }
+      #t8:hover { text-decoration-line: none; }
+      #t9 {
+        text-decoration-line: underline;
+        text-decoration-style: dotted;
+        text-decoration-thickness: 5px;
+        text-decoration-color: transparent;
+      }
+      #t9:hover {
+        text-decoration-line: overline;
+        text-decoration-style: dashed;
+        text-decoration-thickness: 10px;
+        text-decoration-color: currentcolor;
+      }
+    </style>
+    <div id="t1"></div>
+    <div id="t2"></div>
+    <div id="t3"></div>
+    <div id="t4"></div>
+    <div id="t5"></div>
+    <div id="t6"></div>
+    <div id="t7"></div>
+    <div id="t8"></div>
+    <div id="t9"></div>
+  )HTML");
+
+  UpdateAllLifecyclePhasesForTest();
+
+  const ComputedStyle* t1_style = GetElementById("t1")->GetComputedStyle();
+  const ComputedStyle* t2_style = GetElementById("t2")->GetComputedStyle();
+  const ComputedStyle* t3_style = GetElementById("t3")->GetComputedStyle();
+  const ComputedStyle* t4_style = GetElementById("t4")->GetComputedStyle();
+  const ComputedStyle* t5_style = GetElementById("t5")->GetComputedStyle();
+  const ComputedStyle* t6_style = GetElementById("t6")->GetComputedStyle();
+  const ComputedStyle* t7_style = GetElementById("t7")->GetComputedStyle();
+  const ComputedStyle* t8_style = GetElementById("t8")->GetComputedStyle();
+  const ComputedStyle* t9_style = GetElementById("t9")->GetComputedStyle();
+  const ComputedStyle* t1_hover =
+      t1_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  const ComputedStyle* t2_hover =
+      t2_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  const ComputedStyle* t3_hover =
+      t3_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  const ComputedStyle* t4_hover =
+      t4_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  const ComputedStyle* t5_hover =
+      t5_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  const ComputedStyle* t6_hover =
+      t6_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  const ComputedStyle* t7_hover =
+      t7_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  const ComputedStyle* t8_hover =
+      t8_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  const ComputedStyle* t9_hover =
+      t9_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+
+  EXPECT_EQ(t1_style->VisitedDependentColor(GetCSSPropertyColor()),
+            Color(255, 0, 0));
+
+  ASSERT_TRUE(t1_hover);
+  EXPECT_EQ(t1_hover->VisitedDependentColor(GetCSSPropertyColor()),
+            Color(0, 128, 0));
+
+  EXPECT_EQ(t2_style->VisitedDependentColor(GetCSSPropertyColor()),
+            Color(255, 0, 0));
+  EXPECT_FALSE(t2_hover);
+
+  EXPECT_EQ(t3_style->VisitedDependentColor(GetCSSPropertyColor()),
+            Color(0, 128, 0));
+  ASSERT_TRUE(t3_hover);
+  EXPECT_EQ(t3_hover->VisitedDependentColor(GetCSSPropertyColor()),
+            Color(0, 128, 0));
+
+  EXPECT_EQ(t4_style->VisitedDependentColor(GetCSSPropertyColor()),
+            Color(255, 0, 0));
+  EXPECT_FALSE(t4_hover);
+
+  EXPECT_FALSE(t5_hover);
+  EXPECT_FALSE(t6_hover);
+  EXPECT_FALSE(t7_hover);
+
+  EXPECT_EQ(t8_style->GetTextDecorationLine(), TextDecorationLine::kUnderline);
+  ASSERT_TRUE(t8_hover);
+  EXPECT_EQ(t8_hover->GetTextDecorationLine(), TextDecorationLine::kNone);
+
+  EXPECT_TRUE(t9_hover);
+}
+
+TEST_F(StyleResolverTest, PrecomputeHoverAncestor) {
+  ScopedCompositeHoverStyleForTest precompute(true);
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #outer-affected:hover { color: purple; }
+      :hover > #outer-affected-descendant { color: purple; }
+      :hover + #outer-affected-sibling { color: purple; }
+      #foo:hover + #outer-not-affected { color: purple; }
+      .precomp:hover { color: color-mix(pink, currentColor); }
+    </style>
+    <div>
+      <div id="outer-affected">
+        <div>
+          <div class="precomp"></div>
+        </div>
+      </div>
+      <div>
+        <div id="outer-affected-descendant">
+          <div>
+            <div class="precomp"></div>
+          </div>
+        </div>
+      </div>
+      <div></div>
+      <div id="outer-affected-sibling">
+        <div>
+          <div class="precomp"></div>
+        </div>
+      </div>
+      <div id="outer-not-affected">
+        <div>
+          <div class="precomp"></div>
+        </div>
+      </div>
+    </div>
+  )HTML");
+
+  Element* outer_affected = GetDocument().querySelector(
+      AtomicString("#outer-affected .precomp"), ASSERT_NO_EXCEPTION);
+  Element* outer_affected_descendant = GetDocument().querySelector(
+      AtomicString("#outer-affected-descendant .precomp"), ASSERT_NO_EXCEPTION);
+  Element* outer_affected_sibling = GetDocument().querySelector(
+      AtomicString("#outer-affected-sibling .precomp"), ASSERT_NO_EXCEPTION);
+  Element* outer_not_affected = GetDocument().querySelector(
+      AtomicString("#outer-not-affected .precomp"), ASSERT_NO_EXCEPTION);
+
+  EXPECT_FALSE(outer_affected->ComputedStyleRef().GetCachedPseudoElementStyle(
+      kPseudoIdPrecomputedHover));
+  EXPECT_FALSE(
+      outer_affected_descendant->ComputedStyleRef().GetCachedPseudoElementStyle(
+          kPseudoIdPrecomputedHover));
+  // The sibling :hover case should not block precomputation, but we don't
+  // separate between different combinators when tracking non-subject :hover
+  // selectors
+  EXPECT_FALSE(
+      outer_affected_sibling->ComputedStyleRef().GetCachedPseudoElementStyle(
+          kPseudoIdPrecomputedHover));
+  EXPECT_TRUE(
+      outer_not_affected->ComputedStyleRef().GetCachedPseudoElementStyle(
+          kPseudoIdPrecomputedHover));
+}
+
+TEST_F(StyleResolverTest, PrecomputeHoverAncestorInvalidation) {
+  ScopedCompositeHoverStyleForTest precompute(true);
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #outer-affected.dynamic:hover { border-width: 10px; }
+      #hovered-parent.dynamic:hover > #outer-affected-descendant { border-width: 10px; }
+      #hovered-sibling.dynamic:hover + #outer-affected-sibling { border-width: 10px; }
+      .precomp:hover { color: green; }
+    </style>
+    <div>
+      <div id="outer-affected">
+        <div>
+          <div class="precomp"></div>
+        </div>
+      </div>
+      <div id="hovered-parent">
+        <div id="outer-affected-descendant">
+          <div>
+            <div class="precomp"></div>
+          </div>
+        </div>
+      </div>
+      <div id="hovered-sibling"></div>
+      <div id="outer-affected-sibling">
+        <div>
+          <div class="precomp"></div>
+        </div>
+      </div>
+    </div>
+  )HTML");
+
+  Element* hovered_parent = GetElementById("hovered-parent");
+  Element* hovered_sibling = GetElementById("hovered-sibling");
+  Element* hovered_subject = GetElementById("outer-affected");
+
+  Element* outer_affected_precomp = GetDocument().querySelector(
+      AtomicString("#outer-affected .precomp"), ASSERT_NO_EXCEPTION);
+  Element* outer_affected_descendant_precomp = GetDocument().querySelector(
+      AtomicString("#outer-affected-descendant .precomp"), ASSERT_NO_EXCEPTION);
+  Element* outer_affected_sibling_precomp = GetDocument().querySelector(
+      AtomicString("#outer-affected-sibling .precomp"), ASSERT_NO_EXCEPTION);
+
+  EXPECT_TRUE(
+      outer_affected_precomp->ComputedStyleRef().GetCachedPseudoElementStyle(
+          kPseudoIdPrecomputedHover));
+  EXPECT_TRUE(outer_affected_descendant_precomp->ComputedStyleRef()
+                  .GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover));
+  EXPECT_TRUE(outer_affected_sibling_precomp->ComputedStyleRef()
+                  .GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover));
+
+  hovered_parent->setAttribute(html_names::kClassAttr, AtomicString("dynamic"));
+  hovered_sibling->setAttribute(html_names::kClassAttr,
+                                AtomicString("dynamic"));
+  hovered_subject->setAttribute(html_names::kClassAttr,
+                                AtomicString("dynamic"));
+  UpdateAllLifecyclePhasesForTest();
+
+  EXPECT_FALSE(
+      outer_affected_precomp->ComputedStyleRef().GetCachedPseudoElementStyle(
+          kPseudoIdPrecomputedHover));
+  EXPECT_FALSE(outer_affected_descendant_precomp->ComputedStyleRef()
+                   .GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover));
+  EXPECT_FALSE(outer_affected_sibling_precomp->ComputedStyleRef()
+                   .GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover));
+}
+
+TEST_F(StyleResolverTest, PrecomputeHoverTextDecoration) {
+  ScopedCompositeHoverStyleForTest precompute(true);
+
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #link:hover { text-decoration: underline dotted green; }
+    </style>
+    <a id="link"><span id="span">Link</span></a>
+  )HTML");
+
+  // The link is the decorating box of the decoration that its :hover style
+  // applies. The decoration has no lines until the link is hovered.
+  const ComputedStyle* style = GetElementById("link")->GetComputedStyle();
+  EXPECT_FALSE(style->IsDecoratingBox());
+  EXPECT_TRUE(style->IsDecoratingBoxIncludingPrecomputedHover());
+  ASSERT_EQ(style->AppliedTextDecorations().size(), 1u);
+  EXPECT_EQ(style->AppliedTextDecorations()[0].Lines(),
+            TextDecorationLine::kNone);
+  EXPECT_EQ(style->TextDecorationsInEffect(), TextDecorationLine::kNone);
+  EXPECT_FALSE(style->LastAppliedTextDecoration());
+
+  // It propagates to the descendants, for which it has no lines either.
+  const ComputedStyle* span_style = GetElementById("span")->GetComputedStyle();
+  EXPECT_EQ(span_style->AppliedTextDecorationData(),
+            style->AppliedTextDecorationData());
+  EXPECT_FALSE(span_style->IsDecoratingBoxIncludingPrecomputedHover());
+  EXPECT_EQ(span_style->TextDecorationsInEffect(), TextDecorationLine::kNone);
+  EXPECT_FALSE(span_style->LastAppliedTextDecoration());
+}
+
+TEST_F(StyleResolverTest, PrecomputeHoverTextDecorationOnlyIfAdded) {
+  ScopedCompositeHoverStyleForTest precompute(true);
+
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      .underline { text-decoration: underline red; }
+      #color:hover { text-decoration-color: green; }
+      #removed:hover { text-decoration: none; }
+      #no-decoration:hover { text-decoration-color: green; }
+    </style>
+    <div id="color" class="underline"></div>
+    <div id="removed" class="underline"></div>
+    <div id="no-decoration"></div>
+  )HTML");
+
+  // The :hover styles are precomputed, but only a decoration that a :hover
+  // style adds changes the applied text decorations.
+  for (const char* id : {"color", "removed"}) {
+    SCOPED_TRACE(id);
+    const ComputedStyle* style = GetElementById(id)->GetComputedStyle();
+    EXPECT_TRUE(style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover));
+    EXPECT_TRUE(style->HasAppliedTextDecorations());
+    ASSERT_EQ(style->AppliedTextDecorations().size(), 1u);
+    const AppliedTextDecoration& decoration =
+        style->AppliedTextDecorations()[0];
+    EXPECT_EQ(decoration.Lines(), TextDecorationLine::kUnderline);
+    EXPECT_EQ(decoration.GetColor(), Color(255, 0, 0));
+  }
+  const ComputedStyle* style =
+      GetElementById("no-decoration")->GetComputedStyle();
+  EXPECT_TRUE(style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover));
+  EXPECT_FALSE(style->HasAppliedTextDecorations());
+}
+
+TEST_F(StyleResolverTest, PrecomputeHoverTextDecorationPropagation) {
+  ScopedCompositeHoverStyleForTest precompute(true);
+
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #link:hover { text-decoration: underline; }
+      #inline-block { display: inline-block; }
+      #float { float: left; }
+      #abspos { position: absolute; }
+    </style>
+    <a id="link">
+      <span id="span">Text <em id="em">text</em></span>
+      <div id="block"><span id="block-child">Block</span></div>
+      <span id="inline-block"><span id="inline-block-child">Text</span></span>
+      <span id="float">Float</span>
+      <span id="abspos">Abspos</span>
+    </a>
+  )HTML");
+
+  const AppliedTextDecorationVector* decorations =
+      GetElementById("link")->GetComputedStyle()->AppliedTextDecorationData();
+
+  // The decoration propagates to in-flow descendants, including blocks, like
+  // the other applied text decorations, sharing the same instance.
+  for (const char* id : {"span", "em", "block", "block-child"}) {
+    SCOPED_TRACE(id);
+    const ComputedStyle* style = GetElementById(id)->GetComputedStyle();
+    EXPECT_TRUE(style->HasAppliedTextDecorations());
+    EXPECT_EQ(style->AppliedTextDecorationData(), decorations);
+  }
+
+  // It doesn't propagate to atomic inlines, floats and out-of-flow positioned
+  // descendants.
+  for (const char* id :
+       {"inline-block", "inline-block-child", "float", "abspos"}) {
+    SCOPED_TRACE(id);
+    EXPECT_FALSE(
+        GetElementById(id)->GetComputedStyle()->HasAppliedTextDecorations());
+  }
+}
+
+TEST_F(StyleResolverTest, PrecomputeHoverTextDecorationInvalidation) {
+  ScopedCompositeHoverStyleForTest precompute(true);
+
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      .underline:hover { text-decoration: underline; }
+    </style>
+    <a id="link"><span id="span">Text</span></a>
+  )HTML");
+
+  Element* link = GetElementById("link");
+  Element* span = GetElementById("span");
+  EXPECT_FALSE(span->GetComputedStyle()->HasAppliedTextDecorations());
+
+  // Only the precomputed :hover style of the link changes, but the decoration
+  // still needs to propagate to the descendants.
+  link->classList().Add(AtomicString("underline"));
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_TRUE(link->GetComputedStyle()->HasAppliedTextDecorations());
+  EXPECT_TRUE(span->GetComputedStyle()->HasAppliedTextDecorations());
+  EXPECT_EQ(span->GetComputedStyle()->AppliedTextDecorationData(),
+            link->GetComputedStyle()->AppliedTextDecorationData());
+
+  link->classList().Remove(AtomicString("underline"));
+  UpdateAllLifecyclePhasesForTest();
+  EXPECT_FALSE(link->GetComputedStyle()->HasAppliedTextDecorations());
+  EXPECT_FALSE(span->GetComputedStyle()->HasAppliedTextDecorations());
 }
 
 }  // namespace blink

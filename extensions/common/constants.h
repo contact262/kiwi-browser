@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <string_view>
 
+#include "base/containers/span.h"
 #include "base/files/file_path.h"
+#include "base/time/time.h"
 #include "build/chromeos_buildflags.h"
 #include "extensions/common/extensions_export.h"
 
@@ -21,6 +23,16 @@ inline constexpr char kExtensionScheme[] = "chrome-extension";
 // URL used to indicate that an extension resource load request was invalid.
 inline constexpr char kExtensionInvalidRequestURL[] =
     "chrome-extension://invalid/";
+
+// The path of the ES module containing dynamic strings in component extensions.
+inline constexpr char kDynamicStringsJsPath[] = "/strings.m.js";
+
+// The template used to generate the ES module containing dynamic strings.
+inline constexpr char kDynamicStringsModuleTemplate[] =
+    "import {loadTimeData} from "
+    "'chrome://resources/js/load_time_data.js';\n"
+    "loadTimeData.data = %s;\n"
+    "export {loadTimeData};\n";
 
 // The name of the manifest inside an extension.
 inline constexpr base::FilePath::CharType kManifestFilename[] =
@@ -99,8 +111,8 @@ inline constexpr base::FilePath::CharType kExtensionFileExtension[] =
 inline constexpr base::FilePath::CharType kExtensionKeyFileExtension[] =
     FILE_PATH_LITERAL(".pem");
 
-// Default frequency for auto updates, if turned on (5 hours).
-inline constexpr int kDefaultUpdateFrequencySeconds = 60 * 60 * 5;
+// Default frequency for auto updates, if turned on.
+inline constexpr base::TimeDelta kDefaultUpdateFrequency = base::Hours(5);
 
 // The name of the directory inside the profile where per-app local settings
 // are stored.
@@ -161,8 +173,8 @@ inline constexpr char kMimeTypePng[] = "image/png";
 inline constexpr char kWebStoreAppId[] = "ahfgeienlihckogmohjhadlkjgocpleb";
 
 // The key used for signing some pieces of data from the webstore.
-EXTENSIONS_EXPORT extern const uint8_t kWebstoreSignaturesPublicKey[];
-EXTENSIONS_EXPORT extern const size_t kWebstoreSignaturesPublicKeySize;
+EXTENSIONS_EXPORT extern const base::span<const uint8_t>
+    kWebstoreSignaturesPublicKey;
 
 // A preference for storing the extension's update URL data.
 inline constexpr char kUpdateURLData[] = "update_url_data";
@@ -220,19 +232,30 @@ enum class AppLaunchSource {
 // application.
 // Do not remove items or re-order this enum as it is used in preferences
 // and histograms.
+// TODO(crbug.com/420858216): Add add "class" to declaration.
 enum LaunchType {
-  LAUNCH_TYPE_INVALID = -1,
-  LAUNCH_TYPE_FIRST = 0,
-  LAUNCH_TYPE_PINNED = LAUNCH_TYPE_FIRST,
-  LAUNCH_TYPE_REGULAR = 1,
-  LAUNCH_TYPE_FULLSCREEN = 2,
-  LAUNCH_TYPE_WINDOW = 3,
-  NUM_LAUNCH_TYPES,
+  kInvalid = -1,
+  kFirst = 0,
+  kPinned = kFirst,
+  kRegular = 1,
+  kFullscreen = 2,
+  kWindow = 3,
+  kNumLaunchTypes,
 
   // Launch an app in the in the way a click on the NTP would,
   // if no user pref were set.  Update this constant to change
   // the default for the NTP and chrome.management.launchApp().
-  LAUNCH_TYPE_DEFAULT = LAUNCH_TYPE_REGULAR
+  kDefault = kRegular,
+
+  // TODO(crbug.com/420858216): Remove these legacy values/names.
+  LAUNCH_TYPE_INVALID = kInvalid,
+  LAUNCH_TYPE_FIRST = kFirst,
+  LAUNCH_TYPE_PINNED = kPinned,
+  LAUNCH_TYPE_REGULAR = kRegular,
+  LAUNCH_TYPE_FULLSCREEN = kFullscreen,
+  LAUNCH_TYPE_WINDOW = kWindow,
+  NUM_LAUNCH_TYPES = kNumLaunchTypes,
+  LAUNCH_TYPE_DEFAULT = kDefault
 };
 
 }  // namespace extensions
@@ -255,6 +278,10 @@ inline constexpr ExtensionIcons EXTENSION_ICON_LARGE = 128;
 inline constexpr ExtensionIcons EXTENSION_ICON_MEDIUM = 48;
 inline constexpr ExtensionIcons EXTENSION_ICON_SMALL = 32;
 inline constexpr ExtensionIcons EXTENSION_ICON_SMALLISH = 24;
+// TODO(crbug.com/539516970): This size is used for Android, but the icon for
+// 20dp isn't provided by the developers, so we are sacrificing some quality due
+// to downscaling.
+inline constexpr ExtensionIcons EXTENSION_ICON_MINI = 20;
 inline constexpr ExtensionIcons EXTENSION_ICON_BITTY = 16;
 inline constexpr ExtensionIcons EXTENSION_ICON_INVALID = 0;
 
@@ -271,9 +298,11 @@ inline constexpr char kChromeVoxExtensionId[] =
 // The extension id of the PDF extension.
 inline constexpr char kPdfExtensionId[] = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
 
+#if BUILDFLAG(IS_CHROMEOS)
 // The extension id of the Office Viewer component extension.
 inline constexpr char kQuickOfficeComponentExtensionId[] =
     "bpmcpldpdmajfigpchkicefoigmkfalc";
+#endif
 
 // The extension id of the Office Viewer extension on the internal webstore.
 inline constexpr char kQuickOfficeInternalExtensionId[] =
@@ -287,14 +316,41 @@ inline constexpr char kQuickOfficeExtensionId[] =
 inline constexpr char kMimeHandlerPrivateTestExtensionId[] =
     "oickdpebdnfbgkcaoklfcdhjniefkcji";
 
+// The extension id used for testing component extensions access to
+// chrome://resources.
+inline constexpr char kChromeResourcesTestExtensionId[] =
+    "gappgneknoemdkoefaaiaefeamkamdpf";
+
+// The extension id of the component extension used to render Indigo's image
+// replacement.
+inline constexpr char kIndigoExtensionId[] = "gcgachbpjjonjloecffgdajegokngglh";
+
+// The extension id of the AIM Eligibility component extension.
+inline constexpr char kAimEligibilityExtensionId[] =
+    "kabpfonokkamggpgbldambnmkliehlbh";
+
+// The extension id of the New Tab Page component extension.
+inline constexpr char kNewTabPageExtensionId[] =
+    "hejfefaejbacaldempbfhnjlknekjbja";
+
+// The extension id of the Contextual Tasks component extension.
+inline constexpr char kContextualTasksExtensionId[] =
+    "glbjnfimcajjenihimblfaponejbkoph";
+
 // The extension id of the Files Manager application.
 inline constexpr char kFilesManagerAppId[] = "hhaomjibdihmijegdhdafkllkbggdgoj";
+
+// The extension id of the Files Manager SWA.
+inline constexpr char kFilesManagerSWAId[] = "fkiggjmkendpmbegkagpmagjepfkpmeb";
 
 // The extension id of the Calculator application.
 inline constexpr char kCalculatorAppId[] = "joodangkbfjnajiiifokapkpmhfnpleo";
 
 // The extension id of the demo Calendar application.
 inline constexpr char kCalendarDemoAppId[] = "fpgfohogebplgnamlafljlcidjedbdeb";
+
+// The extension id of the Camera application.
+inline constexpr char kCameraAppId[] = "njfbnohfdkmbmnjapinfcopialeghnmh";
 
 // The extension id of the GMail application.
 inline constexpr char kGmailAppId[] = "pjkljhegncpnkpknbcohdijeoejaedia";
@@ -347,13 +403,23 @@ inline constexpr char kClipchampAppId[] = "pfepfhbcedkbjdkanpimmmdjfgoddhkg";
 // The extension id of the GeForce NOW PWA.
 inline constexpr char kGeForceNowAppId[] = "egmafekfmcnknbdlbfbhafbllplmjlhn";
 
-// The extension id of the Zoom PWA.
-inline constexpr char kZoomAppId[] = "jldpdkiafafcejhceeincjmlkmibemgj";
+// The extension id of the Zoom PWA. We used to have
+// jldpdkiafafcejhceeincjmlkmibemgj for Zoom with its old url https://zoom.us/.
+// However, nowadays, it always redirect to https://www.zoom.com/ so its
+// extension id becomes ddamjdmghnhnicfnliimfobemngigiom.
+inline constexpr char kZoomAppId[] = "ddamjdmghnhnicfnliimfobemngigiom";
 
 // The extension id of the Sumo PWA.
-inline constexpr char kSumoAppId[] = "mfknjekfflbfdchhohffdpkokgfbfmdc";
+inline constexpr char kSumoAppId[] = "genadphlobhbpdnafiphnppelkagmghm";
 
-// The extension id of the Sumo PWA.
+// The extension id of Gemini App if installed manually.
+inline constexpr char kGeminiAppId[] = "caidcmannjgahlnbpmidmiecjcoiiigg";
+
+// The extension id of Gemini App if added by policy.
+inline constexpr char kGeminiAppByPolicyId[] =
+    "gdfaincndogidkdcdkhapmbffkckdkhn";
+
+// The extension id of the Adobe Spark PWA.
 inline constexpr char kAdobeSparkAppId[] = "magefboookdoiehjohjmbjmkepngibhm";
 
 // The extension id of the Google Docs application.
@@ -364,6 +430,10 @@ inline constexpr char kGoogleSheetsAppId[] = "felcaaldnbdncclmgdcncolpebgiejap";
 
 // The extension id of the Google Slides application.
 inline constexpr char kGoogleSlidesAppId[] = "aapocclcgogkmnckokdopfmhonfmgoek";
+
+// The extension id of the in-app payments support application.
+inline constexpr char kInAppPaymentsSupportAppId[] =
+    "nmmhkkegccagdldgiimedpiccmgmieda";
 
 #if BUILDFLAG(IS_CHROMEOS)
 // The id of the testing extension allowed in the signin profile.
@@ -440,6 +510,9 @@ inline constexpr char kNewAttractLoopAppId[] =
 inline constexpr char kNewHighlightsAppId[] =
     "enchmnkoajljphdmahljlebfmpkkbnkj";
 
+// The extension id of 2024 Demo Mode App.
+inline constexpr char kDemoModeSWA[] = "bmpphkbpdoljalglilnffmikoggpdolg";
+
 // Returns true if this app is one of Demo Mode Chrome Apps, including
 // attract loop and highlights apps.
 EXTENSIONS_EXPORT bool IsDemoModeChromeApp(std::string_view extension_id);
@@ -459,6 +532,10 @@ EXTENSIONS_EXPORT bool IsPreinstalledAppId(std::string_view app_id);
 // Error message when enterprise policy blocks scripting of webpage.
 inline constexpr char kPolicyBlockedScripting[] =
     "This page cannot be scripted due to an ExtensionsSettings policy.";
+
+// Error message when extension tries to allow 3PCs in incognito.
+inline constexpr char kCookiesAllowedIncognitoErrorMessage[] =
+    "Third-party cookies are blocked in incognito and cannot be re-allowed.";
 
 // Error message when access to incognito preferences is denied.
 inline constexpr char kIncognitoErrorMessage[] =
@@ -487,6 +564,14 @@ inline constexpr char kDocsOfflineExtensionId[] =
 
 // This is used extensively, generally as a key in a dictionary.
 inline constexpr char kId[] = "id";
+
+// The key name of extension request timestamp used by the
+// enterprise_reporting::kCloudExtensionRequestIds preference.
+inline constexpr char kExtensionRequestTimestamp[] = "timestamp";
+
+// The key name of the extension workflow request justification used by the
+// enterprise_reporting::kCloudExtensionRequestIds preference.
+inline constexpr char kExtensionWorkflowJustification[] = "justification";
 
 }  // namespace extension_misc
 

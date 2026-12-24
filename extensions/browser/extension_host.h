@@ -15,6 +15,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
+#include "base/scoped_observation.h"
 #include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
@@ -24,6 +25,7 @@
 #include "extensions/common/extension_id.h"
 #include "extensions/common/mojom/view_type.mojom.h"
 #include "extensions/common/stack_frame.h"
+#include "ui/base/mojom/window_open_disposition.mojom-forward.h"
 
 namespace base {
 class ElapsedTimer;
@@ -32,7 +34,6 @@ class ElapsedTimer;
 namespace content {
 class BrowserContext;
 class RenderProcessHost;
-class SiteInstance;
 }  // namespace content
 
 namespace extensions {
@@ -40,6 +41,7 @@ class Extension;
 class ExtensionHostDelegate;
 class ExtensionHostObserver;
 class ExtensionHostQueue;
+class ExtensionRegistry;
 
 enum class EventDispatchSource;
 
@@ -59,7 +61,7 @@ class ExtensionHost : public DeferredStartRenderHost,
   using CloseHandler = base::OnceCallback<void(ExtensionHost*)>;
 
   ExtensionHost(const Extension* extension,
-                content::SiteInstance* site_instance,
+                content::BrowserContext* browser_context,
                 const GURL& url,
                 mojom::ViewType host_type);
 
@@ -150,7 +152,7 @@ class ExtensionHost : public DeferredStartRenderHost,
       content::WebContents* source,
       std::unique_ptr<content::WebContents> new_contents,
       const GURL& target_url,
-      WindowOpenDisposition disposition,
+      ui::mojom::WindowOpenDisposition disposition,
       const blink::mojom::WindowFeatures& window_features,
       bool user_gesture,
       bool* was_blocked) override;
@@ -162,7 +164,6 @@ class ExtensionHost : public DeferredStartRenderHost,
   bool CheckMediaAccessPermission(content::RenderFrameHost* render_frame_host,
                                   const url::Origin& security_origin,
                                   blink::mojom::MediaStreamType type) override;
-  bool IsNeverComposited(content::WebContents* web_contents) override;
   content::PictureInPictureResult EnterPictureInPicture(
       content::WebContents* web_contents) override;
   void ExitPictureInPicture() override;
@@ -221,10 +222,6 @@ class ExtensionHost : public DeferredStartRenderHost,
 
   // DeferredStartRenderHost:
   void CreateRendererNow() override;
-
-  // Message handlers.
-  void OnIncrementLazyKeepaliveCount();
-  void OnDecrementLazyKeepaliveCount();
 
   void MaybeNotifyRenderProcessReady();
   void NotifyRenderProcessReady();
@@ -288,7 +285,10 @@ class ExtensionHost : public DeferredStartRenderHost,
   // Whether the close handler has been previously invoked.
   bool called_close_handler_ = false;
 
-  base::ObserverList<ExtensionHostObserver>::Unchecked observer_list_;
+  base::ObserverList<ExtensionHostObserver> observer_list_;
+
+  base::ScopedObservation<ExtensionRegistry, ExtensionRegistryObserver>
+      extension_registry_observation_{this};
 
   base::WeakPtrFactory<ExtensionHost> weak_ptr_factory_{this};
 };

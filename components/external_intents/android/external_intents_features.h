@@ -9,10 +9,10 @@
 
 namespace external_intents {
 
+BASE_DECLARE_FEATURE(kExternalIntentFilter);
 BASE_DECLARE_FEATURE(kExternalNavigationDebugLogs);
-BASE_DECLARE_FEATURE(kBlockFrameRenavigations);
-BASE_DECLARE_FEATURE(kBlockIntentsToSelf);
-BASE_DECLARE_FEATURE(kTrustedClientGestureBypass);
+BASE_DECLARE_FEATURE(kDontClobberTabsWithChromeAppId);
+BASE_DECLARE_FEATURE(kWebApkSelfOwnedRendererNavLaunch);
 
 }  // namespace external_intents
 

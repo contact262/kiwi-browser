@@ -19,39 +19,40 @@
  * Boston, MA 02110-1301, USA.
  */
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CSS_STYLE_RULE_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_STYLE_RULE_H_
 
 #include <limits>
 
 #include "base/bits.h"
-#include "base/memory/scoped_refptr.h"
+#include "base/compiler_specific.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/types/pass_key.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/css/container_query.h"
+#include "third_party/blink/renderer/core/css/container_query_set.h"
 #include "third_party/blink/renderer/core/css/css_property_value_set.h"
 #include "third_party/blink/renderer/core/css/css_selector_list.h"
 #include "third_party/blink/renderer/core/css/css_syntax_definition.h"
 #include "third_party/blink/renderer/core/css/css_variable_data.h"
 #include "third_party/blink/renderer/core/css/media_list.h"
+#include "third_party/blink/renderer/core/css/mixin_parameter_bindings.h"
 #include "third_party/blink/renderer/core/css/parser/css_at_rule_id.h"
+#include "third_party/blink/renderer/core/css/parser/css_lazy_parsing_state.h"
 #include "third_party/blink/renderer/core/css/parser/css_nesting_type.h"
 #include "third_party/blink/renderer/core/css/style_scope.h"
+#include "third_party/blink/renderer/core/route_matching/navigation_preposition.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/wtf/casting.h"
 
 namespace blink {
 
-class CascadeLayer;
 class CSSRule;
 class CSSStyleSheet;
+class MixinParameterBindings;
 class ExecutionContext;
-class StyleSheetContents;
+class NavigationQuery;
+class ResourceFetcher;
 
 class CORE_EXPORT StyleRuleBase : public GarbageCollected<StyleRuleBase> {
  public:
@@ -67,11 +68,13 @@ class CORE_EXPORT StyleRuleBase : public GarbageCollected<StyleRuleBase> {
     kPage,
     kPageMargin,
     kProperty,
+    kNavigation,
     kKeyframes,
     kKeyframe,
     kLayerBlock,
     kLayerStatement,
     kNestedDeclarations,
+    kFunctionDeclarations,
     kNamespace,
     kContainer,
     kCounterStyle,
@@ -81,8 +84,13 @@ class CORE_EXPORT StyleRuleBase : public GarbageCollected<StyleRuleBase> {
     kViewTransition,
     kFunction,
     kMixin,
+    kResult,
+    kPrivate,
     kApplyMixin,
+    kContents,
     kPositionTry,
+    kCustomMedia,
+    kLocation,
   };
 
   // Name of a cascade layer as given by an @layer rule, split at '.' into a
@@ -108,6 +116,9 @@ class CORE_EXPORT StyleRuleBase : public GarbageCollected<StyleRuleBase> {
   bool IsKeyframeRule() const { return GetType() == kKeyframe; }
   bool IsLayerBlockRule() const { return GetType() == kLayerBlock; }
   bool IsLayerStatementRule() const { return GetType() == kLayerStatement; }
+  bool IsFunctionDeclarationsRule() const {
+    return GetType() == kFunctionDeclarations;
+  }
   bool IsNestedDeclarationsRule() const {
     return GetType() == kNestedDeclarations;
   }
@@ -116,6 +127,8 @@ class CORE_EXPORT StyleRuleBase : public GarbageCollected<StyleRuleBase> {
   bool IsPageRule() const { return GetType() == kPage; }
   bool IsPageRuleMargin() const { return GetType() == kPageMargin; }
   bool IsPropertyRule() const { return GetType() == kProperty; }
+  bool IsLocationRule() const { return GetType() == kLocation; }
+  bool IsNavigationRule() const { return GetType() == kNavigation; }
   bool IsStyleRule() const { return GetType() == kStyle; }
   bool IsScopeRule() const { return GetType() == kScope; }
   bool IsSupportsRule() const { return GetType() == kSupports; }
@@ -128,10 +141,12 @@ class CORE_EXPORT StyleRuleBase : public GarbageCollected<StyleRuleBase> {
   }
   bool IsFunctionRule() const { return GetType() == kFunction; }
   bool IsMixinRule() const { return GetType() == kMixin; }
+  bool IsResultRule() const { return GetType() == kResult; }
+  bool IsPrivateRule() const { return GetType() == kPrivate; }
   bool IsApplyMixinRule() const { return GetType() == kApplyMixin; }
+  bool IsContentsRule() const { return GetType() == kContents; }
   bool IsPositionTryRule() const { return GetType() == kPositionTry; }
-
-  StyleRuleBase* Copy() const;
+  bool IsCustomMediaRule() const { return GetType() == kCustomMedia; }
 
   // FIXME: There shouldn't be any need for the null parent version.
   CSSRule* CreateCSSOMWrapper(
@@ -142,10 +157,11 @@ class CORE_EXPORT StyleRuleBase : public GarbageCollected<StyleRuleBase> {
                               CSSRule* parent_rule,
                               bool trigger_use_counters = false) const;
 
-  // Move this rule to being a child of new_parent, updating parent
-  // pointers in the selector. This happens only when we need to reallocate a
-  // StyleRule because its selector changed.
-  void Reparent(StyleRule* new_parent);
+  // Makes a new deep copy of the StyleRule under the new parent
+  // and with the given custom @env bindings. For new_parent,
+  // see CSSSelector::Renest().
+  StyleRuleBase* Clone(StyleRule* new_parent,
+                       const MixinParameterBindings* mixin_parameter_bindings);
 
   void Trace(Visitor*) const;
   void TraceAfterDispatch(blink::Visitor* visitor) const {}
@@ -166,40 +182,48 @@ class CORE_EXPORT StyleRuleBase : public GarbageCollected<StyleRuleBase> {
 
 // A single rule from a stylesheet. Contains a selector list (one or more
 // complex selectors) and a collection of style properties to be applied where
-// those selectors match. These are output by CSSParserImpl.
+// those selectors match. These are output by CSSParserImpl. A kPrivate
+// StyleRule (@private) has no selectors.
 //
 // Note that since this we generate so many StyleRule objects, and all of them
-// have at least one selector, the selector list is not allocated separately as
-// on a CSSSelectorList. Instead, we put the CSSSelectors immediately after the
-// StyleRule object. This both saves memory (since we don't need the pointer,
-// or any of the extra allocation overhead), and makes it likely that the
-// CSSSelectors are on the same cache line as the StyleRule. (On the flip side,
-// it makes it unlikely that the CSSSelector's RareData is on the same cache
-// line as the CSSSelector itself, but it is still overall a good tradeoff
-// for us.) StyleRule provides an API that is a subset of CSSSelectorList,
-// partially implemented using its static member functions.
+// have at least one selector except for private rules, the selector list is not
+// allocated separately as on a CSSSelectorList. Instead, we put the
+// CSSSelectors immediately after the StyleRule object. This both saves memory
+// (since we don't need the pointer, or any of the extra allocation overhead),
+// and makes it likely that the CSSSelectors are on the same cache line as the
+// StyleRule. (On the flip side, it makes it unlikely that the CSSSelector's
+// RareData is on the same cache line as the CSSSelector itself, but it is still
+// overall a good tradeoff for us.) StyleRule provides an API that is a subset
+// of CSSSelectorList, partially implemented using its static member functions.
 class CORE_EXPORT StyleRule : public StyleRuleBase {
   static AdditionalBytes AdditionalBytesForSelectors(size_t flattened_size) {
     constexpr size_t padding_bytes =
         base::bits::AlignUp(sizeof(StyleRule), alignof(CSSSelector)) -
         sizeof(StyleRule);
-    return AdditionalBytes{(sizeof(CSSSelector) * flattened_size) +
-                           padding_bytes};
+    return AdditionalBytes{base::checked_cast<uint32_t>(
+        (sizeof(CSSSelector) * flattened_size) + padding_bytes)};
   }
 
  public:
   // Use these to allocate the right amount of memory for the StyleRule.
-  static StyleRule* Create(base::span<CSSSelector> selectors,
-                           CSSPropertyValueSet* properties) {
+  static StyleRule* Create(
+      base::span<CSSSelector> selectors,
+      CSSPropertyValueSet* properties,
+      const MixinParameterBindings* mixin_parameter_bindings = nullptr) {
     return MakeGarbageCollected<StyleRule>(
         AdditionalBytesForSelectors(selectors.size()),
-        base::PassKey<StyleRule>(), selectors, properties);
+        base::PassKey<StyleRule>(), selectors, properties,
+        mixin_parameter_bindings);
   }
+  // Creates a StyleRule whose declaration block (starting at byte offset
+  // `lazy_offset` of the sheet text held by `lazy_state`) is parsed on
+  // demand, the first time Properties() is called.
   static StyleRule* Create(base::span<CSSSelector> selectors,
-                           CSSLazyPropertyParser* lazy_property_parser) {
+                           CSSLazyParsingState* lazy_state,
+                           wtf_size_t lazy_offset) {
     return MakeGarbageCollected<StyleRule>(
         AdditionalBytesForSelectors(selectors.size()),
-        base::PassKey<StyleRule>(), selectors, lazy_property_parser);
+        base::PassKey<StyleRule>(), selectors, lazy_state, lazy_offset);
   }
 
   // See comment on the corresponding constructor.
@@ -217,25 +241,32 @@ class CORE_EXPORT StyleRule : public StyleRuleBase {
         base::PassKey<StyleRule>(), selectors, std::move(other));
   }
 
+  static StyleRule* CreatePrivateRule(CSSPropertyValueSet* properties) {
+    return MakeGarbageCollected<StyleRule>(
+        AdditionalBytesForSelectors(0), base::PassKey<StyleRule>(), properties);
+  }
+
   // Constructors. Note that these expect that the StyleRule has been
   // allocated on the Oilpan heap, with <flattened_size> * sizeof(CSSSelector)
   // additional bytes after the StyleRule (flattened_size is the number of
   // selectors). Do not call them directly; they are public only so that
   // MakeGarbageCollected() can call them. Instead, use Create() above or
-  // Copy() below, as appropriate.
+  // Clone() below, as appropriate.
   StyleRule(base::PassKey<StyleRule>,
             base::span<CSSSelector> selector_vector,
-            CSSPropertyValueSet*);
+            CSSPropertyValueSet*,
+            const MixinParameterBindings*);
   StyleRule(base::PassKey<StyleRule>,
             base::span<CSSSelector> selector_vector,
-            CSSLazyPropertyParser*);
+            CSSLazyParsingState*,
+            wtf_size_t lazy_offset);
   // If you use this constructor, the object will not be fully constructed until
   // you call SetProperties().
   StyleRule(base::PassKey<StyleRule>, base::span<CSSSelector> selector_vector);
   StyleRule(base::PassKey<StyleRule>,
             base::span<CSSSelector> selector_vector,
             StyleRule&&);
-  StyleRule(const StyleRule&, size_t flattened_size);
+  StyleRule(base::PassKey<StyleRule>, CSSPropertyValueSet*);
   StyleRule(const StyleRule&) = delete;
   ~StyleRule();
 
@@ -245,12 +276,14 @@ class CORE_EXPORT StyleRule : public StyleRuleBase {
   }
 
   // Partial subset of the CSSSelector API.
-  const CSSSelector* FirstSelector() const { return SelectorArray(); }
+  const CSSSelector* FirstSelector() const {
+    return IsPrivateRule() ? nullptr : SelectorArray();
+  }
   const CSSSelector& SelectorAt(wtf_size_t index) const {
-    return SelectorArray()[index];
+    return UNSAFE_BUFFERS(SelectorArray()[index]);
   }
   CSSSelector& MutableSelectorAt(wtf_size_t index) {
-    return SelectorArray()[index];
+    return UNSAFE_BUFFERS(SelectorArray()[index]);
   }
   wtf_size_t SelectorIndex(const CSSSelector& selector) const {
     return static_cast<wtf_size_t>(&selector - FirstSelector());
@@ -264,51 +297,50 @@ class CORE_EXPORT StyleRule : public StyleRuleBase {
     return SelectorIndex(*next);
   }
   String SelectorsText() const {
-    return CSSSelectorList::SelectorsText(FirstSelector());
+    return IsPrivateRule() ? String()
+                           : CSSSelectorList::SelectorsText(FirstSelector());
   }
 
   const CSSPropertyValueSet& Properties() const;
   MutableCSSPropertyValueSet& MutableProperties();
 
-  StyleRule* Copy() const {
-    const CSSSelector* selector_array = SelectorArray();
-    size_t flattened_size = 1;
-    while (!selector_array[flattened_size - 1].IsLastInSelectorList()) {
-      ++flattened_size;
-    }
-    return MakeGarbageCollected<StyleRule>(
-        AdditionalBytesForSelectors(flattened_size), *this, flattened_size);
-  }
-
   static unsigned AverageSizeInBytes();
 
   // Helper function to avoid parsing lazy properties when not needed.
-  bool PropertiesHaveFailedOrCanceledSubresources() const;
+  bool PropertiesHaveFailedOrCanceledSubresources(ResourceFetcher*) const;
 
   void TraceAfterDispatch(blink::Visitor*) const;
 
-  const HeapVector<Member<StyleRuleBase>>* ChildRules() const {
+  const GCedHeapVector<Member<StyleRuleBase>>* ChildRules() const {
     return child_rules_.Get();
   }
-  HeapVector<Member<StyleRuleBase>>* ChildRules() { return child_rules_.Get(); }
+  GCedHeapVector<Member<StyleRuleBase>>* ChildRules() {
+    return child_rules_.Get();
+  }
+  // See StyleSheetContents::ReplaceRuleIfExists() for an explanation
+  // of `position_hint` and the return value.
+  wtf_size_t ReplaceChildRuleIfExists(StyleRuleBase* old_rule,
+                                      StyleRuleBase* new_rule,
+                                      wtf_size_t position_hint);
+  const MixinParameterBindings* GetMixinParameterBindings() const {
+    return mixin_parameter_bindings_;
+  }
   void EnsureChildRules() {
     // Allocate the child rule vector only when we need it,
     // since most rules won't have children (almost by definition).
     if (child_rules_ == nullptr) {
-      child_rules_ = MakeGarbageCollected<HeapVector<Member<StyleRuleBase>>>();
+      child_rules_ =
+          MakeGarbageCollected<GCedHeapVector<Member<StyleRuleBase>>>();
     }
   }
   void AddChildRule(StyleRuleBase* child) {
     EnsureChildRules();
     child_rules_->push_back(child);
   }
-  void WrapperInsertRule(unsigned index, StyleRuleBase* rule) {
-    EnsureChildRules();
-    child_rules_->insert(index, rule);
-  }
-  void WrapperRemoveRule(unsigned index) {
-    child_rules_->erase(child_rules_->begin() + index);
-  }
+  void WrapperInsertRule(CSSStyleSheet* parent_sheet,
+                         unsigned index,
+                         StyleRuleBase* rule);
+  void WrapperRemoveRule(CSSStyleSheet* parent_sheet, unsigned index);
 
  private:
   friend class StyleRuleBase;
@@ -317,15 +349,25 @@ class CORE_EXPORT StyleRule : public StyleRuleBase {
 
   CSSSelector* SelectorArray() {
     return reinterpret_cast<CSSSelector*>(base::bits::AlignUp(
-        reinterpret_cast<uint8_t*>(this + 1), alignof(CSSSelector)));
+        UNSAFE_BUFFERS(reinterpret_cast<uint8_t*>(this + 1)),
+        alignof(CSSSelector)));
   }
   const CSSSelector* SelectorArray() const {
     return const_cast<StyleRule*>(this)->SelectorArray();
   }
 
   mutable Member<CSSPropertyValueSet> properties_;
-  mutable Member<CSSLazyPropertyParser> lazy_property_parser_;
-  Member<HeapVector<Member<StyleRuleBase>>> child_rules_;
+  // If properties_ is null (and the rule is fully constructed), the
+  // declaration block has not been parsed yet; lazy_state_ holds the sheet
+  // text and lazy_offset_ (below) the offset of the block's opening brace in
+  // it. Storing these inline rather than in a separate object avoids an
+  // allocation per rule.
+  mutable Member<CSSLazyParsingState> lazy_state_;
+  Member<GCedHeapVector<Member<StyleRuleBase>>> child_rules_;
+  Member<const MixinParameterBindings> mixin_parameter_bindings_;
+  // See lazy_state_. (This occupies what would otherwise be padding before
+  // the trailing, 8-aligned CSSSelector array.)
+  wtf_size_t lazy_offset_ = 0;
 };
 
 class CORE_EXPORT StyleRuleFontFace : public StyleRuleBase {
@@ -336,18 +378,10 @@ class CORE_EXPORT StyleRuleFontFace : public StyleRuleBase {
   const CSSPropertyValueSet& Properties() const { return *properties_; }
   MutableCSSPropertyValueSet& MutableProperties();
 
-  StyleRuleFontFace* Copy() const {
-    return MakeGarbageCollected<StyleRuleFontFace>(*this);
-  }
-
-  void SetCascadeLayer(const CascadeLayer* layer) { layer_ = layer; }
-  const CascadeLayer* GetCascadeLayer() const { return layer_.Get(); }
-
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
   Member<CSSPropertyValueSet> properties_;  // Cannot be null.
-  Member<const CascadeLayer> layer_;
 };
 
 class CORE_EXPORT StyleRuleProperty : public StyleRuleBase {
@@ -365,19 +399,11 @@ class CORE_EXPORT StyleRuleProperty : public StyleRuleBase {
   bool SetNameText(const ExecutionContext* execution_context,
                    const String& name_text);
 
-  void SetCascadeLayer(const CascadeLayer* layer) { layer_ = layer; }
-  const CascadeLayer* GetCascadeLayer() const { return layer_.Get(); }
-
-  StyleRuleProperty* Copy() const {
-    return MakeGarbageCollected<StyleRuleProperty>(*this);
-  }
-
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
   String name_;
   Member<CSSPropertyValueSet> properties_;
-  Member<const CascadeLayer> layer_;
 };
 
 class CORE_EXPORT StyleRuleGroup : public StyleRuleBase {
@@ -387,6 +413,11 @@ class CORE_EXPORT StyleRuleGroup : public StyleRuleBase {
   }
   HeapVector<Member<StyleRuleBase>>& ChildRules() { return child_rules_; }
 
+  // See StyleSheetContents::ReplaceRuleIfExists() for an explanation
+  // of `position_hint` and the return value.
+  wtf_size_t ReplaceChildRuleIfExists(StyleRuleBase* old_rule,
+                                      StyleRuleBase* new_rule,
+                                      wtf_size_t position_hint);
   void WrapperInsertRule(CSSStyleSheet*, unsigned, StyleRuleBase*);
   void WrapperRemoveRule(CSSStyleSheet*, unsigned);
 
@@ -394,7 +425,7 @@ class CORE_EXPORT StyleRuleGroup : public StyleRuleBase {
 
  protected:
   StyleRuleGroup(RuleType, HeapVector<Member<StyleRuleBase>> rules);
-  StyleRuleGroup(const StyleRuleGroup&);
+  StyleRuleGroup(const StyleRuleGroup&) = delete;
 
  private:
   HeapVector<Member<StyleRuleBase>> child_rules_;
@@ -403,22 +434,11 @@ class CORE_EXPORT StyleRuleGroup : public StyleRuleBase {
 class CORE_EXPORT StyleRuleScope : public StyleRuleGroup {
  public:
   StyleRuleScope(const StyleScope&, HeapVector<Member<StyleRuleBase>> rules);
-  StyleRuleScope(const StyleRuleScope&);
-
-  StyleRuleScope* Copy() const {
-    return MakeGarbageCollected<StyleRuleScope>(*this);
-  }
+  StyleRuleScope(const StyleRuleScope&) = delete;
 
   void TraceAfterDispatch(blink::Visitor*) const;
 
   const StyleScope& GetStyleScope() const { return *style_scope_; }
-
-  void SetPreludeText(const ExecutionContext*,
-                      String,
-                      CSSNestingType,
-                      StyleRule* parent_rule_for_nesting,
-                      bool is_within_scope,
-                      StyleSheetContents* style_sheet);
 
  private:
   Member<const StyleScope> style_scope_;
@@ -427,16 +447,13 @@ class CORE_EXPORT StyleRuleScope : public StyleRuleGroup {
 // https://www.w3.org/TR/css-cascade-5/#layer-block
 class CORE_EXPORT StyleRuleLayerBlock : public StyleRuleGroup {
  public:
-  StyleRuleLayerBlock(LayerName&& name,
+  StyleRuleLayerBlock(LayerName name, HeapVector<Member<StyleRuleBase>> rules);
+  StyleRuleLayerBlock(const StyleRuleLayerBlock&) = delete;
+  StyleRuleLayerBlock(const StyleRuleLayerBlock&,
                       HeapVector<Member<StyleRuleBase>> rules);
-  StyleRuleLayerBlock(const StyleRuleLayerBlock&);
 
   const LayerName& GetName() const { return name_; }
   String GetNameAsString() const;
-
-  StyleRuleLayerBlock* Copy() const {
-    return MakeGarbageCollected<StyleRuleLayerBlock>(*this);
-  }
 
   void TraceAfterDispatch(blink::Visitor*) const;
 
@@ -453,10 +470,6 @@ class CORE_EXPORT StyleRuleLayerStatement : public StyleRuleBase {
   const Vector<LayerName>& GetNames() const { return names_; }
   Vector<String> GetNamesAsStrings() const;
 
-  StyleRuleLayerStatement* Copy() const {
-    return MakeGarbageCollected<StyleRuleLayerStatement>(*this);
-  }
-
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
@@ -465,12 +478,13 @@ class CORE_EXPORT StyleRuleLayerStatement : public StyleRuleBase {
 
 class StyleRulePage : public StyleRuleGroup {
  public:
-  StyleRulePage(CSSSelectorList* selector_list,
+  StyleRulePage(const CSSSelectorList* selector_list,
                 CSSPropertyValueSet* properties,
                 HeapVector<Member<StyleRuleBase>> child_rules);
-  StyleRulePage(const StyleRulePage&);
+  StyleRulePage(const StyleRulePage&) = delete;
 
   const CSSSelector* Selector() const { return selector_list_->First(); }
+  const CSSSelectorList* SelectorList() const { return selector_list_; }
   const CSSPropertyValueSet& Properties() const { return *properties_; }
   MutableCSSPropertyValueSet& MutableProperties();
 
@@ -478,19 +492,11 @@ class StyleRulePage : public StyleRuleGroup {
     selector_list_ = selectors;
   }
 
-  StyleRulePage* Copy() const {
-    return MakeGarbageCollected<StyleRulePage>(*this);
-  }
-
-  void SetCascadeLayer(const CascadeLayer* layer) { layer_ = layer; }
-  const CascadeLayer* GetCascadeLayer() const { return layer_.Get(); }
-
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
   Member<CSSPropertyValueSet> properties_;  // Cannot be null.
-  Member<const CascadeLayer> layer_;
-  Member<CSSSelectorList> selector_list_;
+  Member<const CSSSelectorList> selector_list_;
 };
 
 class StyleRulePageMargin : public StyleRuleBase {
@@ -501,10 +507,6 @@ class StyleRulePageMargin : public StyleRuleBase {
   const CSSPropertyValueSet& Properties() const { return *properties_; }
   MutableCSSPropertyValueSet& MutableProperties();
   CSSAtRuleID ID() const { return id_; }
-
-  StyleRulePageMargin* Copy() const {
-    return MakeGarbageCollected<StyleRulePageMargin>(*this);
-  }
 
   void TraceAfterDispatch(blink::Visitor*) const;
 
@@ -517,6 +519,7 @@ class StyleRulePageMargin : public StyleRuleBase {
 // above.
 class CORE_EXPORT StyleRuleCondition : public StyleRuleGroup {
  public:
+  StyleRuleCondition(const StyleRuleCondition&) = delete;
   String ConditionText() const { return condition_text_; }
 
   void TraceAfterDispatch(blink::Visitor* visitor) const {
@@ -528,23 +531,20 @@ class CORE_EXPORT StyleRuleCondition : public StyleRuleGroup {
   StyleRuleCondition(RuleType,
                      const String& condition_text,
                      HeapVector<Member<StyleRuleBase>> rules);
-  StyleRuleCondition(const StyleRuleCondition&);
   String condition_text_;
 };
 
 class CORE_EXPORT StyleRuleMedia : public StyleRuleCondition {
  public:
   StyleRuleMedia(const MediaQuerySet*, HeapVector<Member<StyleRuleBase>> rules);
-  StyleRuleMedia(const StyleRuleMedia&) = default;
+  StyleRuleMedia(const StyleRuleMedia&) = delete;
+  StyleRuleMedia(const StyleRuleMedia&,
+                 HeapVector<Member<StyleRuleBase>> rules);
 
   const MediaQuerySet* MediaQueries() const { return media_queries_.Get(); }
 
   void SetMediaQueries(const MediaQuerySet* media_queries) {
     media_queries_ = media_queries;
-  }
-
-  StyleRuleMedia* Copy() const {
-    return MakeGarbageCollected<StyleRuleMedia>(*this);
   }
 
   void TraceAfterDispatch(blink::Visitor*) const;
@@ -558,14 +558,12 @@ class StyleRuleSupports : public StyleRuleCondition {
   StyleRuleSupports(const String& condition_text,
                     bool condition_is_supported,
                     HeapVector<Member<StyleRuleBase>> rules);
-  StyleRuleSupports(const StyleRuleSupports&);
+  StyleRuleSupports(const StyleRuleSupports&) = delete;
+  StyleRuleSupports(const StyleRuleSupports&,
+                    HeapVector<Member<StyleRuleBase>> rules);
 
   bool ConditionIsSupported() const { return condition_is_supported_; }
-  StyleRuleSupports* Copy() const {
-    return MakeGarbageCollected<StyleRuleSupports>(*this);
-  }
-
-  void SetConditionText(const ExecutionContext*, String);
+  void SetConditionText(const ExecutionContext*, StyleSheetContents*, String);
 
   void TraceAfterDispatch(blink::Visitor* visitor) const {
     StyleRuleCondition::TraceAfterDispatch(visitor);
@@ -577,31 +575,56 @@ class StyleRuleSupports : public StyleRuleCondition {
 
 class CORE_EXPORT StyleRuleContainer : public StyleRuleCondition {
  public:
-  StyleRuleContainer(ContainerQuery&, HeapVector<Member<StyleRuleBase>> rules);
-  StyleRuleContainer(const StyleRuleContainer&);
+  StyleRuleContainer(const ContainerQuerySet&,
+                     HeapVector<Member<StyleRuleBase>> rules);
+  StyleRuleContainer(const StyleRuleContainer&) = delete;
+  StyleRuleContainer(const StyleRuleContainer&,
+                     HeapVector<Member<StyleRuleBase>> rules);
 
-  ContainerQuery& GetContainerQuery() const { return *container_query_; }
-
-  StyleRuleContainer* Copy() const {
-    return MakeGarbageCollected<StyleRuleContainer>(*this);
+  const ContainerQuerySet& GetContainerQuerySet() const {
+    return *container_query_set_;
   }
 
-  void SetConditionText(const ExecutionContext*, String);
+  void SetConditionText(const ExecutionContext*,
+                        StyleSheetContents* parent_contents,
+                        String);
+  void SetQueryText(const ExecutionContext*,
+                    StyleSheetContents* parent_contents,
+                    String);
 
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
-  Member<ContainerQuery> container_query_;
+  Member<const ContainerQuerySet> container_query_set_;
+};
+
+class StyleRuleNavigation : public StyleRuleCondition {
+ public:
+  StyleRuleNavigation(NavigationQuery*,
+                      HeapVector<Member<StyleRuleBase>> child_rules);
+  StyleRuleNavigation(const StyleRuleNavigation&) = delete;
+  StyleRuleNavigation(const StyleRuleNavigation&,
+                      HeapVector<Member<StyleRuleBase>>);
+
+  void TraceAfterDispatch(Visitor*) const;
+
+  void SetConditionText(const ExecutionContext*, StyleSheetContents*, String);
+
+  const NavigationQuery& GetNavigationQuery() const {
+    return *navigation_query_;
+  }
+
+ private:
+  Member<NavigationQuery> navigation_query_;
 };
 
 class StyleRuleStartingStyle : public StyleRuleGroup {
  public:
   explicit StyleRuleStartingStyle(HeapVector<Member<StyleRuleBase>> rules);
-  StyleRuleStartingStyle(const StyleRuleStartingStyle&) = default;
-
-  StyleRuleStartingStyle* Copy() const {
-    return MakeGarbageCollected<StyleRuleStartingStyle>(*this);
-  }
+  StyleRuleStartingStyle(const StyleRuleStartingStyle&) = delete;
+  StyleRuleStartingStyle(const StyleRuleStartingStyle& other,
+                         HeapVector<Member<StyleRuleBase>> rules)
+      : StyleRuleStartingStyle(std::move(rules)) {}
 
   void TraceAfterDispatch(blink::Visitor* visitor) const {
     StyleRuleGroup::TraceAfterDispatch(visitor);
@@ -620,82 +643,218 @@ class StyleRuleCharset : public StyleRuleBase {
 };
 
 // An @function rule, representing a CSS function.
-class CORE_EXPORT StyleRuleFunction : public StyleRuleBase {
+class CORE_EXPORT StyleRuleFunction : public StyleRuleGroup {
  public:
-  struct Type {
-    CSSSyntaxDefinition syntax;
-
-    // Whether this is a numeric type, that would be accepted by calc()
-    // (see https://drafts.csswg.org/css-values/#calc-func). This is used
-    // to allow the user to not have to write calc() around every single
-    // expression, so that one could do e.g. --foo(2 + 2) instead of
-    // --foo(calc(2 + 2)). Since writing calc() around an expression of
-    // such a type will never change its meaning, and nested calc is allowed,
-    // this is always safe even when not needed.
-    bool should_add_implicit_calc;
-  };
   struct Parameter {
+    DISALLOW_NEW();
+
+   public:
+    void Trace(blink::Visitor*) const;
+
     String name;
-    Type type;
+    CSSSyntaxDefinition type;
+    Member<CSSVariableData> default_value;
   };
 
+  // The body of the function is represented by `child_rules`.
+  // Each child rule is either a CSSNestedDeclarations rule (holding
+  // descriptors, like 'result' and local variables), or a conditional rule,
+  // such as @media.
+  //
+  // The example below has three child rules: a CSSNestedDeclarations rule
+  // holding `--x`, an @media rule, and another CSSNestedDeclarations rule
+  // holding `results`.
+  //
+  //   @function --foo() {
+  //     --x: 10px;
+  //     @media (width > 100px) {
+  //       --x: 20x;
+  //     }
+  //     result: var(--x);
+  //   }
+  //
+  // Note: Although StyleRuleFunction itself can accommodate conditional rules,
+  // it's not yet supported by parsing/evaluation.
+  //
+  // TODO(crbug.com/325504770): Support parsing/evaluation of conditionals.
   StyleRuleFunction(AtomicString name,
-                    Vector<Parameter> parameters,
-                    CSSVariableData* function_body,
-                    Type return_type);
+                    HeapVector<Parameter> parameters,
+                    HeapVector<Member<StyleRuleBase>> child_rules,
+                    CSSSyntaxDefinition return_type);
   StyleRuleFunction(const StyleRuleFunction&) = delete;
 
-  const AtomicString& GetName() const { return name_; }
-  const Vector<Parameter>& GetParameters() const { return parameters_; }
-  CSSVariableData& GetFunctionBody() const { return *function_body_; }
-  const Type& GetReturnType() const { return return_type_; }
+  const AtomicString& Name() const { return name_; }
+  const HeapVector<Parameter>& GetParameters() const { return parameters_; }
+  const CSSSyntaxDefinition& GetReturnType() const { return return_type_; }
 
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
   AtomicString name_;
-  Vector<Parameter> parameters_;
-  Member<CSSVariableData> function_body_;
-  Type return_type_;
+  HeapVector<Parameter> parameters_;
+  CSSSyntaxDefinition return_type_;
 };
 
 // An @mixin rule, representing a CSS mixin. We store all of the rules
-// and declarations under a dummy rule that serves as the parent;
-// when @apply comes, we clone all the children below that rule and
-// reparent them into the point of @apply.
-class CORE_EXPORT StyleRuleMixin : public StyleRuleBase {
+// and declarations in child_rules_ as usual (but with their selectors
+// pointing to a fake parent rule; see comment in
+// CSSParserImpl::ConsumeMixinRule()), and when @apply comes,
+// we clone all the children and reparent them into the point of @apply.
+class CORE_EXPORT StyleRuleMixin : public StyleRuleGroup {
  public:
-  StyleRuleMixin(AtomicString name, StyleRule* fake_parent_rule);
+  StyleRuleMixin(AtomicString name,
+                 HeapVector<StyleRuleFunction::Parameter> parameters,
+                 HeapVector<Member<StyleRuleBase>> child_rules);
   StyleRuleMixin(const StyleRuleMixin&) = delete;
+  StyleRuleMixin(const StyleRuleMixin&,
+                 HeapVector<Member<StyleRuleBase>> child_rules);
 
   const AtomicString& GetName() const { return name_; }
-  StyleRule& FakeParentRule() const { return *fake_parent_rule_; }
+  const HeapVector<StyleRuleFunction::Parameter>& GetParameters() const {
+    return parameters_;
+  }
 
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
   AtomicString name_;
-  Member<StyleRule> fake_parent_rule_;
+  HeapVector<StyleRuleFunction::Parameter> parameters_;
 };
 
-// An @apply rule, representing applying a mixin.
-class CORE_EXPORT StyleRuleApplyMixin : public StyleRuleBase {
+// A @result rule, representing the applied result of a mixin.
+// (May be within @media and similar.)
+class CORE_EXPORT StyleRuleResult : public StyleRuleGroup {
  public:
-  explicit StyleRuleApplyMixin(AtomicString name);
-  StyleRuleApplyMixin(const StyleRuleMixin&) = delete;
+  explicit StyleRuleResult(HeapVector<Member<StyleRuleBase>> child_rules);
+  StyleRuleResult(const StyleRuleResult&) = delete;
+  StyleRuleResult(const StyleRuleResult&,
+                  HeapVector<Member<StyleRuleBase>> child_rules);
+
+  void TraceAfterDispatch(blink::Visitor*) const;
+};
+
+// An @apply rule, representing applying a mixin. Its declaration block, if
+// present, is substituted for the mixin's @contents rule.
+class CORE_EXPORT StyleRuleApplyMixin : public StyleRuleGroup {
+ public:
+  // @apply with a declaration block (possibly empty).
+  StyleRuleApplyMixin(AtomicString name,
+                      HeapVector<Member<CSSVariableData>> arguments,
+                      HeapVector<Member<StyleRuleBase>> child_rules)
+      : StyleRuleGroup(kApplyMixin, std::move(child_rules)),
+        name_(std::move(name)),
+        arguments_(std::move(arguments)),
+        has_contents_block_(true) {}
+
+  // @apply without a declaration block.
+  StyleRuleApplyMixin(AtomicString name,
+                      HeapVector<Member<CSSVariableData>> arguments)
+      : StyleRuleGroup(kApplyMixin, HeapVector<Member<StyleRuleBase>>{}),
+        name_(std::move(name)),
+        arguments_(std::move(arguments)),
+        has_contents_block_(false) {}
+  StyleRuleApplyMixin(const StyleRuleApplyMixin&) = delete;
+  StyleRuleApplyMixin(const StyleRuleApplyMixin&,
+                      HeapVector<Member<StyleRuleBase>> child_rules);
 
   const AtomicString& GetName() const { return name_; }
+  const HeapVector<Member<CSSVariableData>>& GetArguments() const {
+    return arguments_;
+  }
+
+  // Whether @apply carried a declaration block, including an empty one. This
+  // distinguishes `@apply --foo {}` (empty block, which suppresses the mixin's
+  // @contents fallback) from `@apply --foo;` (no block, which leaves the
+  // fallback in place). The block's rules are this group's child rules.
+  bool HasContentsBlock() const { return has_contents_block_; }
 
   void TraceAfterDispatch(blink::Visitor*) const;
 
  private:
   AtomicString name_;
+  HeapVector<Member<CSSVariableData>> arguments_;
+  bool has_contents_block_;
 };
+
+// A @contents rule, representing a placeholder within a mixin
+// for rules sent in through a parameter to @apply. The @contents
+// rule may have a declaration block, which is used as a fallback
+// if no @contents is given. We store that declaration block
+// as child rules, similar to how StyleRuleMixin works.
+//
+// This class is named “…Statement” to avoid confusion with
+// the more general concept of contents of a style rule.
+class CORE_EXPORT StyleRuleContentsStatement : public StyleRuleGroup {
+ public:
+  explicit StyleRuleContentsStatement(
+      HeapVector<Member<StyleRuleBase>> child_rules)
+      : StyleRuleGroup(kContents, std::move(child_rules)) {}
+  StyleRuleContentsStatement(const StyleRuleContentsStatement&) = delete;
+  StyleRuleContentsStatement(const StyleRuleContentsStatement&,
+                             HeapVector<Member<StyleRuleBase>> child_rules);
+
+  void TraceAfterDispatch(blink::Visitor*) const;
+};
+
+// https://drafts.csswg.org/mediaqueries-5/#at-ruledef-custom-media
+class CORE_EXPORT StyleRuleCustomMedia : public StyleRuleBase {
+ public:
+  StyleRuleCustomMedia(AtomicString name, MediaQuerySet* media_query_set);
+  StyleRuleCustomMedia(AtomicString name, bool value);
+
+  const String& GetName() const { return name_; }
+  bool IsMediaQueryValue() const { return media_query_value_; }
+  bool IsBooleanValue() const { return !media_query_value_; }
+  const MediaQuerySet* GetMediaQueryValue() const {
+    CHECK(IsMediaQueryValue());
+    return media_query_value_;
+  }
+  bool GetBooleanValue() const {
+    CHECK(IsBooleanValue());
+    return boolean_value_;
+  }
+  void SetMediaQueries(const MediaQuerySet* media_queries) {
+    CHECK(media_queries);
+    media_query_value_ = media_queries;
+  }
+
+  void TraceAfterDispatch(blink::Visitor*) const;
+
+ private:
+  AtomicString name_;
+  Member<const MediaQuerySet> media_query_value_;
+  bool boolean_value_ = false;
+};
+
+// Returns a "position hint", which is an index the caller may want to check
+// first during the next mutation.
+template <typename ChildRulesType>
+static wtf_size_t ReplaceStyleRuleInVector(const StyleRuleBase* old_rule,
+                                           StyleRuleBase* new_rule,
+                                           wtf_size_t position_hint,
+                                           ChildRulesType& child_rules) {
+  if (position_hint < child_rules.size() &&
+      child_rules[position_hint] == old_rule) {
+    child_rules[position_hint] = new_rule;
+    return position_hint;
+  }
+
+  for (wtf_size_t i = 0; i < child_rules.size(); ++i) {
+    StyleRuleBase* rule = child_rules[i].Get();
+    if (rule == old_rule) {
+      child_rules[i] = new_rule;
+      return i;
+    }
+  }
+
+  // Not found.
+  return std::numeric_limits<wtf_size_t>::max();
+}
 
 template <>
 struct DowncastTraits<StyleRule> {
   static bool AllowFrom(const StyleRuleBase& rule) {
-    return rule.IsStyleRule();
+    return rule.IsStyleRule() || rule.IsPrivateRule();
   }
 };
 
@@ -726,6 +885,13 @@ struct DowncastTraits<StyleRuleProperty> {
 };
 
 template <>
+struct DowncastTraits<StyleRuleNavigation> {
+  static bool AllowFrom(const StyleRuleBase& rule) {
+    return rule.IsNavigationRule();
+  }
+};
+
+template <>
 struct DowncastTraits<StyleRuleScope> {
   static bool AllowFrom(const StyleRuleBase& rule) {
     return rule.IsScopeRule();
@@ -737,7 +903,11 @@ struct DowncastTraits<StyleRuleGroup> {
   static bool AllowFrom(const StyleRuleBase& rule) {
     return rule.IsMediaRule() || rule.IsSupportsRule() ||
            rule.IsContainerRule() || rule.IsLayerBlockRule() ||
-           rule.IsScopeRule() || rule.IsStartingStyleRule();
+           rule.IsScopeRule() || rule.IsStartingStyleRule() ||
+           rule.IsFunctionRule() || rule.IsPageRule() ||
+           rule.IsNavigationRule() || rule.IsMixinRule() ||
+           rule.IsResultRule() || rule.IsApplyMixinRule() ||
+           rule.IsContentsRule();
   }
 };
 
@@ -805,12 +975,44 @@ struct DowncastTraits<StyleRuleMixin> {
 };
 
 template <>
+struct DowncastTraits<StyleRuleResult> {
+  static bool AllowFrom(const StyleRuleBase& rule) {
+    return rule.IsResultRule();
+  }
+};
+
+template <>
 struct DowncastTraits<StyleRuleApplyMixin> {
   static bool AllowFrom(const StyleRuleBase& rule) {
     return rule.IsApplyMixinRule();
   }
 };
 
+template <>
+struct DowncastTraits<StyleRuleContentsStatement> {
+  static bool AllowFrom(const StyleRuleBase& rule) {
+    return rule.IsContentsRule();
+  }
+};
+
+template <>
+struct DowncastTraits<StyleRuleCustomMedia> {
+  static bool AllowFrom(const StyleRuleBase& rule) {
+    return rule.IsCustomMediaRule();
+  }
+};
+
+template <>
+struct DowncastTraits<StyleRuleCondition> {
+  static bool AllowFrom(const StyleRuleBase& rule) {
+    return IsA<StyleRuleMedia>(rule) || IsA<StyleRuleSupports>(rule) ||
+           IsA<StyleRuleContainer>(rule) || IsA<StyleRuleNavigation>(rule);
+  }
+};
+
 }  // namespace blink
+
+WTF_ALLOW_CLEAR_UNUSED_SLOTS_WITH_MEM_FUNCTIONS(
+    blink::StyleRuleFunction::Parameter)
 
 #endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CSS_STYLE_RULE_H_

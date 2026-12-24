@@ -29,21 +29,17 @@
 
 namespace blink {
 
-static String NewlineString() {
-  DEFINE_STATIC_LOCAL(const String, string, ("\n"));
-  return string;
-}
-
-LayoutBR::LayoutBR(HTMLBRElement& node) : LayoutText(&node, NewlineString()) {}
+LayoutBR::LayoutBR(HTMLBRElement& node)
+    : LayoutText(&node, String::FromLiteral<"\n">()) {}
 
 LayoutBR::~LayoutBR() = default;
 
-int LayoutBR::CaretMinOffset() const {
+wtf_size_t LayoutBR::CaretMinOffset() const {
   NOT_DESTROYED();
   return 0;
 }
 
-int LayoutBR::CaretMaxOffset() const {
+wtf_size_t LayoutBR::CaretMaxOffset() const {
   NOT_DESTROYED();
   return 1;
 }

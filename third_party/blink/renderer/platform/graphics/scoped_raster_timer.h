@@ -19,10 +19,9 @@ class PLATFORM_EXPORT ScopedRasterTimer {
 
  public:
   class Host;
-  // raster_interface: pass null if rasterization is not gpu-accelerated
-  ScopedRasterTimer(gpu::raster::RasterInterface* raster_interface,
-                    Host& host,
-                    bool always_measure_for_testing);
+  // `raster_interface` and `host`: pass null if rasterization is not
+  // gpu-accelerated (`host` is only used when `raster_interface` is non-null).
+  ScopedRasterTimer(gpu::raster::RasterInterface* raster_interface, Host* host);
   ~ScopedRasterTimer();
 
   // Histogram names.
@@ -61,15 +60,16 @@ class PLATFORM_EXPORT ScopedRasterTimer {
   };
 
  public:
-  // Classes with methods that use ScopedRasterTimer must inherit
-  // ScopedRasterTimer::Host
-  class Host {
+  // Classes with methods that use ScopedRasterTimer with GPU rasterization
+  // must inherit ScopedRasterTimer::Host.
+  class PLATFORM_EXPORT Host {
    public:
     void CheckGpuTimers(gpu::raster::RasterInterface* raster_interface);
+    void ClearGpuTimers() { gpu_timers_.clear(); }
     void AddGpuTimer(std::unique_ptr<AsyncGpuRasterTimer>);
 
    private:
-    WTF::Vector<std::unique_ptr<AsyncGpuRasterTimer>> gpu_timers_;
+    Vector<std::unique_ptr<AsyncGpuRasterTimer>> gpu_timers_;
   };
 
  private:
@@ -78,7 +78,7 @@ class PLATFORM_EXPORT ScopedRasterTimer {
   gpu::raster::RasterInterface* const raster_interface_;
   std::optional<base::ElapsedTimer> timer_;
   std::unique_ptr<AsyncGpuRasterTimer> gpu_timer_;
-  Host& host_;
+  Host* const host_;
 };
 
 }  // namespace blink

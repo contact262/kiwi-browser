@@ -35,13 +35,14 @@
 #include "third_party/blink/renderer/core/html/fenced_frame/html_fenced_frame_element.h"
 #include "third_party/blink/renderer/core/html/html_frame_element_base.h"
 #include "third_party/blink/renderer/core/html/html_plugin_element.h"
-#include "third_party/blink/renderer/core/layout/geometry/physical_offset.h"
 #include "third_party/blink/renderer/core/layout/hit_test_location.h"
 #include "third_party/blink/renderer/core/layout/hit_test_result.h"
 #include "third_party/blink/renderer/core/layout/layout_replaced.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/paint/embedded_content_painter.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
+#include "third_party/blink/renderer/platform/geometry/physical_offset.h"
+#include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/transforms/affine_transform.h"
 #include "ui/gfx/geometry/point_conversions.h"
 #include "ui/gfx/geometry/point_f.h"
@@ -54,14 +55,12 @@ LayoutEmbeddedContent::LayoutEmbeddedContent(HTMLFrameOwnerElement* element)
   SetInline(false);
 }
 
-void LayoutEmbeddedContent::WillBeDestroyed() {
+void LayoutEmbeddedContent::WillBeDestroyed(const ComputedStyle* style) {
   NOT_DESTROYED();
   if (auto* frame_owner = GetFrameOwnerElement())
     frame_owner->SetEmbeddedContentView(nullptr);
 
-  LayoutReplaced::WillBeDestroyed();
-
-  ClearNode();
+  LayoutReplaced::WillBeDestroyed(style);
 }
 
 FrameView* LayoutEmbeddedContent::ChildFrameView() const {
@@ -93,53 +92,14 @@ EmbeddedContentView* LayoutEmbeddedContent::GetEmbeddedContentView() const {
   return nullptr;
 }
 
-const std::optional<PhysicalSize> LayoutEmbeddedContent::FrozenFrameSize()
-    const {
-  // The `<fencedframe>` element can freeze the child frame size when navigated.
-  if (const auto* fenced_frame = DynamicTo<HTMLFencedFrameElement>(GetNode()))
-    return fenced_frame->FrozenFrameSize();
-
-  return std::nullopt;
+PhysicalNaturalSizingInfo LayoutEmbeddedContent::GetNaturalDimensions() const {
+  NOT_DESTROYED();
+  return PhysicalNaturalSizingInfo::None();
 }
 
-AffineTransform LayoutEmbeddedContent::EmbeddedContentTransform() const {
-  auto frozen_size = FrozenFrameSize();
-  if (!frozen_size || frozen_size->IsEmpty()) {
-    const PhysicalOffset content_box_offset = PhysicalContentBoxOffset();
-    return AffineTransform().Translate(content_box_offset.left,
-                                       content_box_offset.top);
-  }
-
-  AffineTransform translate_and_scale;
-  auto replaced_rect = ReplacedContentRect();
-  translate_and_scale.Translate(replaced_rect.X(), replaced_rect.Y());
-  translate_and_scale.Scale(replaced_rect.Width() / frozen_size->width,
-                            replaced_rect.Height() / frozen_size->height);
-  return translate_and_scale;
-}
-
-PhysicalOffset LayoutEmbeddedContent::EmbeddedContentFromBorderBox(
-    const PhysicalOffset& offset) const {
-  gfx::PointF point(offset);
-  return PhysicalOffset::FromPointFRound(
-      EmbeddedContentTransform().Inverse().MapPoint(point));
-}
-
-gfx::PointF LayoutEmbeddedContent::EmbeddedContentFromBorderBox(
-    const gfx::PointF& point) const {
-  return EmbeddedContentTransform().Inverse().MapPoint(point);
-}
-
-PhysicalOffset LayoutEmbeddedContent::BorderBoxFromEmbeddedContent(
-    const PhysicalOffset& offset) const {
-  gfx::PointF point(offset);
-  return PhysicalOffset::FromPointFRound(
-      EmbeddedContentTransform().MapPoint(point));
-}
-
-gfx::Rect LayoutEmbeddedContent::BorderBoxFromEmbeddedContent(
-    const gfx::Rect& rect) const {
-  return EmbeddedContentTransform().MapRect(rect);
+bool LayoutEmbeddedContent::ShowsUnavailablePluginIndicator() const {
+  NOT_DESTROYED();
+  return false;
 }
 
 PaintLayerType LayoutEmbeddedContent::LayerTypeRequired() const {
@@ -168,6 +128,7 @@ bool LayoutEmbeddedContent::PointOverResizer(
 }
 
 void LayoutEmbeddedContent::PropagateZoomFactor(double zoom_factor) {
+  NOT_DESTROYED();
   if (GetDocument().StandardizedBrowserZoomEnabled()) {
     const auto* fenced_frame = DynamicTo<HTMLFencedFrameElement>(GetNode());
     if (!fenced_frame) {
@@ -189,11 +150,13 @@ bool LayoutEmbeddedContent::NodeAtPointOverEmbeddedContentView(
                                             accumulated_offset, phase);
 
   // Check to see if we are really over the EmbeddedContentView itself (and not
-  // just in the border/padding area or the resizer area).
+  // just in the border/padding area, the part of the content box that the
+  // content does not cover, or the resizer area).
   if ((inside || hit_test_location.IsRectBasedTest()) && !had_result &&
       result.InnerNode() == GetNode()) {
     bool is_over_content_view =
         PhysicalContentBoxRect().Contains(result.LocalPoint()) &&
+        ReplacedContentRect().Contains(result.LocalPoint()) &&
         !result.IsOverResizer();
     result.SetIsOverEmbeddedContentView(is_over_content_view);
   }
@@ -238,10 +201,23 @@ bool LayoutEmbeddedContent::NodeAtPoint(
 
     if (VisibleToHitTestRequest(result.GetHitTestRequest()) &&
         child_layout_view) {
-      PhysicalOffset content_offset(BorderLeft() + PaddingLeft(),
-                                    BorderTop() + PaddingTop());
-      HitTestLocation new_hit_test_location(
-          hit_test_location, -accumulated_offset - content_offset);
+      PhysicalOffset offset = accumulated_offset + ReplacedContentRect().offset;
+      if (RuntimeEnabledFeatures::UsePaintGeometryForIntersectionEnabled() &&
+          result.GetHitTestRequest().IsHitTestVisualOverflow()) {
+        // To hit test where we paint, adjust the offset by the paint offset
+        // subpixels to be consistent with PrePaint and Paint when we round
+        // paint offset when crossing frame boundaries.
+        PhysicalOffset frame_paint_offset =
+            FirstFragment().PaintOffset() + ReplacedContentRect().offset;
+        // LINT.IfChange(FramePixelSnapping)
+        PhysicalOffset subpixel_adjustment =
+            frame_paint_offset -
+            PhysicalOffset(ToRoundedPoint(frame_paint_offset));
+        // LINT.ThenChange(../paint/pre_paint_tree_walk.cc:FramePixelSnapping)
+        offset -= subpixel_adjustment;
+      }
+
+      HitTestLocation new_hit_test_location(hit_test_location, -offset);
       HitTestRequest new_hit_test_request(
           result.GetHitTestRequest().GetType() |
               HitTestRequest::kChildFrameHitTest,
@@ -289,11 +265,14 @@ bool LayoutEmbeddedContent::NodeAtPoint(
                                             accumulated_offset, phase);
 }
 
-void LayoutEmbeddedContent::StyleDidChange(StyleDifference diff,
-                                           const ComputedStyle* old_style) {
+void LayoutEmbeddedContent::StyleDidChange(
+    StyleDifference diff,
+    const ComputedStyle* old_style,
+    const ComputedStyle& new_style,
+    const StyleChangeContext& style_change_context) {
   NOT_DESTROYED();
-  LayoutReplaced::StyleDidChange(diff, old_style);
-  const ComputedStyle& new_style = StyleRef();
+  LayoutReplaced::StyleDidChange(diff, old_style, new_style,
+                                 style_change_context);
 
   if (Frame* frame = GetFrameOwnerElement()->ContentFrame())
     frame->UpdateInertIfPossible();
@@ -333,6 +312,7 @@ void LayoutEmbeddedContent::PaintReplaced(
   NOT_DESTROYED();
   if (ChildPaintBlockedByDisplayLock())
     return;
+  CountSvgFilterPaint();
   EmbeddedContentPainter(*this).PaintReplaced(paint_info, paint_offset);
 }
 
@@ -362,17 +342,6 @@ PhysicalRect LayoutEmbeddedContent::ReplacedContentRectFrom(
     content_rect.size = View()->ViewRect().size;
   }
 
-  if (const std::optional<PhysicalSize> frozen_size = FrozenFrameSize()) {
-    // TODO(kojii): Setting the `offset` to non-zero values breaks
-    // hit-testing/inputs. Even different size is suspicious, as the input
-    // system forwards mouse events to the child frame even when the mouse is
-    // outside of the child frame. Revisit this when the input system supports
-    // different |ReplacedContentRect| from |PhysicalContentBoxRect|.
-    PhysicalSize frozen_layout_size = *frozen_size;
-    content_rect =
-        ComputeReplacedContentRect(base_content_rect, &frozen_layout_size);
-  }
-
   // We don't propagate sub-pixel into sub-frame layout, in other words, the
   // rect is snapped at the document boundary, and sub-pixel movement could
   // cause the sub-frame to layout due to the 1px snap difference. In order to
@@ -382,20 +351,16 @@ PhysicalRect LayoutEmbeddedContent::ReplacedContentRectFrom(
 
 void LayoutEmbeddedContent::UpdateOnEmbeddedContentViewChange() {
   NOT_DESTROYED();
-  if (!Style())
-    return;
 
   if (EmbeddedContentView* embedded_content_view = GetEmbeddedContentView()) {
     if (!NeedsLayout()) {
       UpdateGeometry(*embedded_content_view);
     }
-    if (Style()) {
-      PropagateZoomFactor(StyleRef().EffectiveZoom());
-      if (StyleRef().Visibility() != EVisibility::kVisible) {
-        embedded_content_view->Hide();
-      } else {
-        embedded_content_view->Show();
-      }
+    PropagateZoomFactor(Style().EffectiveZoom());
+    if (Style().Visibility() != EVisibility::kVisible) {
+      embedded_content_view->Hide();
+    } else {
+      embedded_content_view->Show();
     }
   }
 
@@ -411,6 +376,13 @@ void LayoutEmbeddedContent::UpdateOnEmbeddedContentViewChange() {
 void LayoutEmbeddedContent::UpdateGeometry(
     EmbeddedContentView& embedded_content_view) {
   NOT_DESTROYED();
+  if (RuntimeEnabledFeatures::AvoidEmbeddedContentViewLocationEnabled()) {
+    embedded_content_view.SetNeedsFrameRectPropagation();
+    embedded_content_view.SetFrameRect(
+        gfx::Rect(ToCeiledSize(ReplacedContentRect().size)));
+    return;
+  }
+
   // TODO(wangxianzhu): We reset subpixel accumulation at some boundaries, so
   // the following code is incorrect when some ancestors are such boundaries.
   // What about multicol? Need a LayoutBox function to query sub-pixel
@@ -419,7 +391,7 @@ void LayoutEmbeddedContent::UpdateGeometry(
   TransformState transform_state(TransformState::kApplyTransformDirection,
                                  gfx::PointF(),
                                  gfx::QuadF(gfx::RectF(replaced_rect)));
-  MapLocalToAncestor(nullptr, transform_state, 0);
+  MapLocalToAncestor(nullptr, transform_state, {});
   transform_state.Flatten();
   PhysicalOffset absolute_location =
       PhysicalOffset::FromPointFRound(transform_state.LastPlanarPoint());
@@ -453,7 +425,8 @@ void LayoutEmbeddedContent::UpdateGeometry(
     // which is a float-type but frame_rect in a content view is an gfx::Rect.
     // We may want to reevaluate the use of pixel snapping that since scroll
     // offsets/layout can be fractional.
-    frame_rect.Offset(layout_view->PixelSnappedScrolledContentOffset());
+    frame_rect.Offset(
+        layout_view->GetScrollableArea()->PixelSnappedScrollOffset());
   }
 
   embedded_content_view.SetFrameRect(frame_rect);
@@ -464,6 +437,27 @@ bool LayoutEmbeddedContent::IsThrottledFrameView() const {
   if (auto* local_frame_view = DynamicTo<LocalFrameView>(ChildFrameView()))
     return local_frame_view->ShouldThrottleRendering();
   return false;
+}
+
+void LayoutEmbeddedContent::CountSvgFilterPaint() const {
+  if (!GetEmbeddedContentView()) {
+    return;
+  }
+  // This is an iteration of all (local) parents on every paint, but embedded
+  // content is rare enough that we do not expect this to be a problem.
+  const LayoutObject* target = this;
+  while (target) {
+    if (target->Style().HasReferenceFilter()) {
+      UseCounter::Count(GetDocument(),
+                        GetEmbeddedContentView()->SvgFilterPaintedCounter());
+      return;
+    }
+    if (IsA<LayoutView>(*target)) {
+      target = target->GetFrame()->OwnerLayoutObject();
+    } else {
+      target = target->Parent();
+    }
+  }
 }
 
 }  // namespace blink

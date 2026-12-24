@@ -4,12 +4,12 @@
 
 #include "net/http/http_cookie_indices.h"
 
+#include <algorithm>
 #include <functional>
 
 #include "base/containers/span.h"
 #include "base/pickle.h"
-#include "base/ranges/algorithm.h"
-#include "crypto/sha2.h"
+#include "crypto/hash.h"
 #include "net/cookies/parsed_cookie.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/structured_headers.h"
@@ -36,14 +36,15 @@ std::optional<std::vector<std::string>> ParseCookieIndices(
 
   std::vector<std::string> cookie_names;
   cookie_names.reserve(list->size());
-  for (const structured_headers::ParameterizedMember& member : *list) {
-    if (member.member_is_inner_list) {
+  for (structured_headers::ParameterizedMember& member : *list) {
+    structured_headers::ParameterizedItem* item = member.GetIfItem();
+    if (!item) {
       // Inner list not permitted here.
       return std::nullopt;
     }
 
-    const structured_headers::ParameterizedItem& item = member.member[0];
-    if (!item.item.is_string()) {
+    std::string* name = item->item.GetIfString();
+    if (!name) {
       // Non-string items are not permitted here.
       return std::nullopt;
     }
@@ -78,17 +79,16 @@ std::optional<std::vector<std::string>> ParseCookieIndices(
     // contain a ";" or "=" character (or several other characters excluded by
     // RFC 6265 in addition to Chromium). In the interest of interoperability,
     // those are expressly rejected.
-    const std::string& name = item.item.GetString();
-    if (name.find_first_of("()<>@,;:\\\"/[]?={} \t") != std::string::npos) {
+    if (name->find_first_of("()<>@,;:\\\"/[]?={} \t") != std::string::npos) {
       // This is one of those structured field strings that is not a valid
       // cookie name according to RFC 6265.
       // TODO(crbug.com/328628231): Watch mnot/I-D#346 to see if a different
       // behavior is agreed on.
       continue;
     }
-    CHECK(ParsedCookie::IsValidCookieName(name))
-        << "invalid cookie name \"" << name << "\"";
-    cookie_names.push_back(name);
+    CHECK(ParsedCookie::IsValidCookieName(*name))
+        << "invalid cookie name \"" << *name << "\"";
+    cookie_names.push_back(std::move(*name));
   }
   return cookie_names;
 }
@@ -96,13 +96,13 @@ std::optional<std::vector<std::string>> ParseCookieIndices(
 CookieIndicesHash HashCookieIndices(
     base::span<const std::string> cookie_indices,
     base::span<const std::pair<std::string, std::string>> cookies) {
-  CHECK(base::ranges::adjacent_find(cookie_indices, std::greater_equal<>()) ==
+  CHECK(std::ranges::adjacent_find(cookie_indices, std::greater_equal<>()) ==
         cookie_indices.end())
       << "cookie indices must be sorted and unique";
 
   std::vector<std::pair<std::string_view, std::string_view>> cookies_sorted(
       cookies.begin(), cookies.end());
-  base::ranges::sort(cookies_sorted);
+  std::ranges::sort(cookies_sorted);
 
   base::Pickle pickle;
   auto cookies_it = cookies_sorted.begin();
@@ -119,7 +119,7 @@ CookieIndicesHash HashCookieIndices(
     }
     pickle.WriteBool(false);
   }
-  return crypto::SHA256Hash(pickle.payload_bytes());
+  return crypto::hash::Sha256(pickle.payload_bytes());
 }
 
 }  // namespace net

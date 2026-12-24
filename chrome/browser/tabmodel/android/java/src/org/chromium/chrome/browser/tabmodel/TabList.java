@@ -5,16 +5,22 @@
 package org.chromium.chrome.browser.tabmodel;
 
 import org.chromium.build.annotations.MockedInTests;
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.tab.Tab;
 
 /**
  * A read only list of {@link Tab}s. This list understands the concept of an incognito list as well
- * as a currently selected tab (see {@link #index}).
+ * as a current (active) tab (see {@link #index}).
  */
-@MockedInTests
-public interface TabList {
-    // Keep this in sync with chrome/browser/ui/android/tab_model/tab_model.cc
+@MockedInTests // Needed due to R8's computeDelayedInterfaceMethodSyntheticBridges. b/147584922
+@NullMarked
+public interface TabList extends Iterable<Tab> {
+    // LINT.IfChange(INVALID_TAB_INDEX)
+    // Keep this in sync with chrome/browser/ui/android/tab_model/tab_model.h
     int INVALID_TAB_INDEX = -1;
+
+    // LINT.ThenChange(//chrome/browser/ui/android/tab_model/tab_model.h:kInvalidIndex)
 
     /**
      * TODO(crbug.com/350654700): clean up usages and remove isIncognito.
@@ -40,7 +46,10 @@ public interface TabList {
      */
     boolean isIncognitoBranded();
 
-    /** Returns the index of the current tab, or {@link #INVALID_TAB_INDEX} if there are no tabs. */
+    /**
+     * Returns the index of the current (active) tab, or {@link #INVALID_TAB_INDEX} if there are no
+     * tabs.
+     */
     int index();
 
     /** Returns the number of open tabs in this model. */
@@ -53,8 +62,24 @@ public interface TabList {
      * @return The {@code Tab} at position {@code index}, or {@code null} if {@code index} < 0 or
      *     {@code index} >= {@link #getCount()}.
      */
-    Tab getTabAt(int index);
+    @Nullable Tab getTabAt(int index);
 
-    /** Returns the index of the given tab in the order of the tab stack. */
-    int indexOf(Tab tab);
+    /**
+     * Get the tab at the specified position, with a check to ensure we aren't returning {@code
+     * null}.
+     *
+     * @param index The index of the {@link Tab} to return.
+     * @return The {@code Tab} at position {@code index}.
+     */
+    default Tab getTabAtChecked(int index) {
+        Tab t = getTabAt(index);
+        assert t != null;
+        return t;
+    }
+
+    /**
+     * Returns the index of the given tab in the order of the tab stack, or {@link
+     * #INVALID_TAB_INDEX} if the tab is not found.
+     */
+    int indexOf(@Nullable Tab tab);
 }

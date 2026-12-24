@@ -119,8 +119,7 @@ class CORE_EXPORT LayoutTextFragment : public LayoutText {
   String PlainText() const override;
 
  protected:
-  friend class LayoutObjectFactory;
-  void WillBeDestroyed() override;
+  void WillBeDestroyed(const ComputedStyle*) override;
 
  private:
   void InsertedIntoTree() final {
@@ -128,14 +127,13 @@ class CORE_EXPORT LayoutTextFragment : public LayoutText {
     valid_ng_items_ = false;
     LayoutText::InsertedIntoTree();
   }
-  LayoutBlock* BlockForAccompanyingFirstLetter() const;
-  UChar PreviousCharacter() const override;
+  UChar32 PreviousCharacter() const override;
   void TextDidChange() override;
 
   void UpdateHitTestResult(HitTestResult&,
                            const PhysicalOffset&) const override;
 
-  DOMNodeId OwnerNodeId() const final;
+  DOMNodeId OwnerNodeId(bool is_internal_content = false) const final;
 
   unsigned start_;
   unsigned fragment_length_;

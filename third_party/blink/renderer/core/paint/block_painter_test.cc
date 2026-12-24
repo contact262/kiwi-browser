@@ -54,8 +54,8 @@ TEST_P(BlockPainterTest, BlockingWheelRectsWithoutPaint) {
   auto* hit_test_data = MakeGarbageCollected<HitTestData>();
   hit_test_data->wheel_event_rects = {{gfx::Rect(0, 0, 100, 100)},
                                       {gfx::Rect(0, 0, 200, 25)}};
-  ContentPaintChunks(),
-      ElementsAre(VIEW_SCROLLING_BACKGROUND_CHUNK(1, hit_test_data));
+  EXPECT_THAT(ContentPaintChunks(),
+              ElementsAre(VIEW_SCROLLING_BACKGROUND_CHUNK(1, hit_test_data)));
 
   // Remove the blocking wheel event handler from parent and ensure no hit test
   // data are left.
@@ -73,8 +73,8 @@ TEST_P(BlockPainterTest, BlockingWheelEventRectSubsequenceCaching) {
     <style>
       body { margin: 0; }
       #stacking-context {
-        position: absolute;
-        z-index: 1;
+        will-change: transform;
+        width: 100px;
       }
       #wheelhandler {
         width: 100px;
@@ -179,7 +179,7 @@ TEST_P(BlockPainterTest, BlockingWheelRectOverflowingContents) {
         width: 100px;
         height: 100px;
         background-color: blue;
-        position: absolute;
+        will-change: transform;
       }
       #child {
         width: 10px;
@@ -328,8 +328,8 @@ TEST_P(BlockPainterTest, TouchActionRectsWithoutPaint) {
   auto* hit_test_data = MakeGarbageCollected<HitTestData>();
   hit_test_data->touch_action_rects = {{gfx::Rect(0, 0, 100, 100)},
                                        {gfx::Rect(0, 0, 200, 25)}};
-  ContentPaintChunks(),
-      ElementsAre(VIEW_SCROLLING_BACKGROUND_CHUNK(1, hit_test_data));
+  EXPECT_THAT(ContentPaintChunks(),
+              ElementsAre(VIEW_SCROLLING_BACKGROUND_CHUNK(1, hit_test_data)));
 
   // Remove the touch action from parent and ensure no hit test data are left.
   parent_element->removeAttribute(html_names::kClassAttr);
@@ -346,7 +346,7 @@ TEST_P(BlockPainterTest, TouchActionRectSubsequenceCaching) {
       body { margin: 0; }
       #stacking-context {
         position: absolute;
-        z-index: 1;
+        will-change: transform;
       }
       #touchaction {
         width: 100px;
@@ -656,10 +656,7 @@ TEST_P(BlockPainterTest, ScrolledHitTestChunkProperties) {
       scroller->FirstFragment().PaintProperties()->ScrollTranslation();
   scroll_hit_test_data->scroll_hit_test_rect = gfx::Rect(0, 0, 100, 100);
   auto* scrolled_hit_test_data = MakeGarbageCollected<HitTestData>();
-  scrolled_hit_test_data->touch_action_rects = {
-      {RuntimeEnabledFeatures::HitTestOpaquenessEnabled()
-           ? gfx::Rect(0, 0, 200, 100)
-           : gfx::Rect(0, 0, 200, 50)}};
+  scrolled_hit_test_data->touch_action_rects = {{gfx::Rect(0, 0, 200, 100)}};
 
   const auto& paint_chunks = ContentPaintChunks();
   EXPECT_THAT(
@@ -676,15 +673,9 @@ TEST_P(BlockPainterTest, ScrolledHitTestChunkProperties) {
               scroll_hit_test_data, gfx::Rect(0, 0, 100, 100)),
           IsPaintChunk(
               1, 1,
-              PaintChunk::Id(scroller->Id(),
-                             RuntimeEnabledFeatures::HitTestOpaquenessEnabled()
-                                 ? kScrollingBackgroundChunkType
-                                 : kClippedContentsBackgroundChunkType),
+              PaintChunk::Id(scroller->Id(), kScrollingBackgroundChunkType),
               scroller->FirstFragment().ContentsProperties(),
-              scrolled_hit_test_data,
-              RuntimeEnabledFeatures::HitTestOpaquenessEnabled()
-                  ? gfx::Rect(0, 0, 200, 100)
-                  : gfx::Rect(0, 0, 200, 50))));
+              scrolled_hit_test_data, gfx::Rect(0, 0, 200, 100))));
 
   const auto& scroller_paint_chunk = paint_chunks[1];
   // The hit test rect for the scroller itself should not be scrolled.

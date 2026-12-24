@@ -7,7 +7,6 @@
 #include "third_party/blink/renderer/core/css/document_style_environment_variables.h"
 #include "third_party/blink/renderer/core/css/properties/longhands.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/core/html/html_element.h"
@@ -50,7 +49,7 @@ class StyleEnvironmentVariablesTest : public PageTestBase {
 
   void InitializeWithHTML(LocalFrame& frame, const String& html_content) {
     // Sets the inner html and runs the document lifecycle.
-    frame.GetDocument()->body()->setInnerHTML(html_content);
+    frame.GetDocument()->body()->SetInnerHTMLWithoutTrustedTypes(html_content);
     frame.GetDocument()->View()->UpdateAllLifecyclePhasesForTest();
   }
 
@@ -75,7 +74,7 @@ class StyleEnvironmentVariablesTest : public PageTestBase {
   }
 
   void SimulateNavigation() {
-    const KURL& url = KURL(NullURL(), "https://www.example.com");
+    const KURL& url = KURL(NullUrl(), "https://www.example.com");
     GetDocument().GetFrame()->Loader().CommitNavigation(
         WebNavigationParams::CreateWithEmptyHTMLForTesting(url),
         nullptr /* extra_data */);
@@ -118,6 +117,10 @@ class StyleEnvironmentVariablesTest : public PageTestBase {
     StyleEnvironmentVariables::GetRootInstance().SetVariable(
         variable, first_dimension, second_dimension, value, nullptr);
   }
+
+  void ClearRootInstance() {
+    StyleEnvironmentVariables::GetRootInstance().ClearForTesting();
+  }
 };
 
 TEST_F(StyleEnvironmentVariablesTest, DocumentVariable_AfterLoad) {
@@ -129,7 +132,7 @@ TEST_F(StyleEnvironmentVariablesTest, DocumentVariable_AfterLoad) {
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -146,7 +149,7 @@ TEST_F(StyleEnvironmentVariablesTest, DocumentVariable_Change) {
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -159,7 +162,7 @@ TEST_F(StyleEnvironmentVariablesTest,
 
   // Check that the element has the background color provided by the global
   // variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kAltTestColor, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 
@@ -195,7 +198,7 @@ TEST_F(StyleEnvironmentVariablesTest, DocumentVariable_Override_RemoveGlobal) {
 
   // Check that the element has the background color provided by the global
   // variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kAltTestColor, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 
@@ -223,7 +226,7 @@ TEST_F(StyleEnvironmentVariablesTest, DocumentVariable_Preset) {
   InitializeTestPageWithVariableNamed(GetFrame(), kVariableName);
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -233,7 +236,7 @@ TEST_F(StyleEnvironmentVariablesTest, DocumentVariable_Remove) {
   InitializeTestPageWithVariableNamed(GetFrame(), kVariableName);
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 
@@ -290,7 +293,7 @@ TEST_F(StyleEnvironmentVariablesTest, NavigateToClear) {
   InitializeTestPageWithVariableNamed(GetFrame(), kVariableName);
 
   // Check that the element has no background color.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kNoColor, target->ComputedStyleRef().VisitedDependentColor(
                           GetCSSPropertyBackgroundColor()));
 }
@@ -304,7 +307,7 @@ TEST_F(StyleEnvironmentVariablesTest, GlobalVariable_AfterLoad) {
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -321,12 +324,15 @@ TEST_F(StyleEnvironmentVariablesTest, GlobalVariable_Change) {
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
 
 TEST_F(StyleEnvironmentVariablesTest, GlobalVariable_DefaultsPresent) {
+  // Reinitialize after updating feature state.
+  ClearRootInstance();
+
   EXPECT_EQ(kSafeAreaInsetExpectedDefault,
             GetRootVariableValue(UADefinedVariable::kSafeAreaInsetTop));
   EXPECT_EQ(kSafeAreaInsetExpectedDefault,
@@ -335,6 +341,14 @@ TEST_F(StyleEnvironmentVariablesTest, GlobalVariable_DefaultsPresent) {
             GetRootVariableValue(UADefinedVariable::kSafeAreaInsetBottom));
   EXPECT_EQ(kSafeAreaInsetExpectedDefault,
             GetRootVariableValue(UADefinedVariable::kSafeAreaInsetRight));
+  EXPECT_EQ(kSafeAreaInsetExpectedDefault,
+            GetRootVariableValue(UADefinedVariable::kSafeAreaMaxInsetTop));
+  EXPECT_EQ(kSafeAreaInsetExpectedDefault,
+            GetRootVariableValue(UADefinedVariable::kSafeAreaMaxInsetLeft));
+  EXPECT_EQ(kSafeAreaInsetExpectedDefault,
+            GetRootVariableValue(UADefinedVariable::kSafeAreaMaxInsetBottom));
+  EXPECT_EQ(kSafeAreaInsetExpectedDefault,
+            GetRootVariableValue(UADefinedVariable::kSafeAreaMaxInsetRight));
 
   EXPECT_EQ(nullptr,
             StyleEnvironmentVariables::GetRootInstance().ResolveVariable(
@@ -346,7 +360,7 @@ TEST_F(StyleEnvironmentVariablesTest, GlobalVariable_Preset) {
   InitializeTestPageWithVariableNamed(GetFrame(), kVariableName);
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -356,7 +370,7 @@ TEST_F(StyleEnvironmentVariablesTest, GlobalVariable_Remove) {
   InitializeTestPageWithVariableNamed(GetFrame(), kVariableName);
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 
@@ -384,6 +398,10 @@ TEST_F(StyleEnvironmentVariablesTest, RecordUseCounter_IgnoreMediaControls) {
       WebFeature::kCSSEnvironmentVariable_SafeAreaInsetBottom));
   EXPECT_FALSE(GetDocument().IsUseCounted(
       WebFeature::kCSSEnvironmentVariable_SafeAreaInsetRight));
+  EXPECT_FALSE(GetDocument().IsUseCounted(
+      WebFeature::kCSSEnvironmentVariable_SafeAreaInsetBottom_FastPath));
+  EXPECT_FALSE(GetDocument().IsUseCounted(
+      WebFeature::kCSSEnvironmentVariable_SafeAreaMaxInsetBottom));
 }
 
 TEST_F(StyleEnvironmentVariablesTest, RecordUseCounter_InvalidProperty) {
@@ -403,6 +421,32 @@ TEST_F(StyleEnvironmentVariablesTest, RecordUseCounter_SafeAreaInsetBottom) {
   EXPECT_TRUE(GetDocument().IsUseCounted(WebFeature::kCSSEnvironmentVariable));
   EXPECT_TRUE(GetDocument().IsUseCounted(
       WebFeature::kCSSEnvironmentVariable_SafeAreaInsetBottom));
+}
+
+TEST_F(StyleEnvironmentVariablesTest, RecordUseCounter_SafeAreaMaxInsetBottom) {
+  InitializeTestPageWithVariableNamed(
+      GetFrame(), UADefinedVariable::kSafeAreaMaxInsetBottom);
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(WebFeature::kCSSEnvironmentVariable));
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kCSSEnvironmentVariable_SafeAreaMaxInsetBottom));
+}
+
+TEST_F(StyleEnvironmentVariablesTest,
+       RecordUseCounter_SafeAreaInsetBottom_FastPath) {
+  const String name = "safe-area-inset-bottom";
+  InitializeWithHTML(GetFrame(),
+                     "<style>"
+                     "  #target { bottom: env(" +
+                         name +
+                         "); }"
+                         "</style>"
+                         "<div>"
+                         "  <div id=target></div>"
+                         "</div>");
+
+  EXPECT_TRUE(GetDocument().IsUseCounted(
+      WebFeature::kCSSEnvironmentVariable_SafeAreaInsetBottom_FastPath));
 }
 
 // TODO(https://crbug.com/1430288) remove after data collected (end of '23)
@@ -495,7 +539,7 @@ TEST_F(StyleEnvironmentVariablesTest, TwoDimensionalVariables_BasicResolve) {
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -512,7 +556,7 @@ TEST_F(StyleEnvironmentVariablesTest, TwoDimensionalVariables_UpdateValue) {
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 
@@ -538,7 +582,7 @@ TEST_F(StyleEnvironmentVariablesTest,
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the fallback.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kAltTestColor, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -556,7 +600,7 @@ TEST_F(StyleEnvironmentVariablesTest,
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the fallback.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kAltTestColor, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -573,7 +617,7 @@ TEST_F(StyleEnvironmentVariablesTest,
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the fallback.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kAltTestColor, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -593,7 +637,7 @@ TEST_F(StyleEnvironmentVariablesTest,
   EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
 
   // Check that the element has no cascaded background color.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kNoColor, target->ComputedStyleRef().VisitedDependentColor(
                           GetCSSPropertyBackgroundColor()));
 }
@@ -611,7 +655,7 @@ TEST_F(StyleEnvironmentVariablesTest,
   EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
 
   // Check that the element has no cascaded background color.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kNoColor, target->ComputedStyleRef().VisitedDependentColor(
                           GetCSSPropertyBackgroundColor()));
 }
@@ -631,7 +675,7 @@ TEST_F(StyleEnvironmentVariablesTest,
   EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
 
   // Check that the element has no cascaded background color.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kNoColor, target->ComputedStyleRef().VisitedDependentColor(
                           GetCSSPropertyBackgroundColor()));
 }
@@ -649,7 +693,7 @@ TEST_F(StyleEnvironmentVariablesTest,
   EXPECT_FALSE(GetDocument().NeedsLayoutTreeUpdate());
 
   // Check that the element has the background color provided by the fallback.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kAltTestColor, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 }
@@ -666,7 +710,7 @@ TEST_F(StyleEnvironmentVariablesTest, TwoDimensionalVariables_Removal) {
   UpdateAllLifecyclePhasesForTest();
 
   // Check that the element has the background color provided by the variable.
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   EXPECT_EQ(kTestColorRed, target->ComputedStyleRef().VisitedDependentColor(
                                GetCSSPropertyBackgroundColor()));
 
@@ -766,7 +810,7 @@ TEST_F(StyleEnvironmentVariablesTest, TitlebarArea_AfterNavigation) {
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 TEST_F(StyleEnvironmentVariablesTest, TargetedInvalidation) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
   <style>
     #target1 { left: env(unknown, 1px); }
     #target2 { left: 1px; }
@@ -776,8 +820,8 @@ TEST_F(StyleEnvironmentVariablesTest, TargetedInvalidation) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target1 = GetDocument().getElementById(AtomicString("target1"));
-  Element* target2 = GetDocument().getElementById(AtomicString("target2"));
+  Element* target1 = GetElementById("target1");
+  Element* target2 = GetElementById("target2");
   ASSERT_TRUE(target1);
   ASSERT_TRUE(target2);
 

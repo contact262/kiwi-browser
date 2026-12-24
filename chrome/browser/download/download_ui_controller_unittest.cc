@@ -22,7 +22,6 @@
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "components/download/public/common/mock_download_item.h"
 #include "components/history/core/browser/download_row.h"
-#include "components/security_state/content/security_state_tab_helper.h"
 #include "content/public/browser/download_item_utils.h"
 #include "content/public/test/mock_download_manager.h"
 #include "content/public/test/navigation_simulator.h"
@@ -48,7 +47,7 @@ class TestDelegate : public DownloadUIController::Delegate {
  public:
   explicit TestDelegate(
       base::WeakPtr<raw_ptr<download::DownloadItem>> receiver);
-  ~TestDelegate() override {}
+  ~TestDelegate() override = default;
 
  private:
   void OnNewDownloadReady(download::DownloadItem* item) override;
@@ -83,7 +82,7 @@ class TestDownloadCoreService : public DownloadCoreServiceImpl {
 TestDownloadCoreService::TestDownloadCoreService(Profile* profile)
     : DownloadCoreServiceImpl(profile) {}
 
-TestDownloadCoreService::~TestDownloadCoreService() {}
+TestDownloadCoreService::~TestDownloadCoreService() = default;
 
 DownloadHistory* TestDownloadCoreService::GetDownloadHistory() {
   return download_history_.get();
@@ -97,6 +96,7 @@ class DownloadUIControllerTest : public ChromeRenderViewHostTestHarness {
  protected:
   // testing::Test
   void SetUp() override;
+  void TearDown() override;
 
   // Returns a TestDelegate. Invoking OnNewDownloadReady on the returned
   // delegate results in the DownloadItem* being stored in |notified_item_|.
@@ -153,13 +153,13 @@ class DownloadUIControllerTest : public ChromeRenderViewHostTestHarness {
 
   std::unique_ptr<MockDownloadManager> manager_;
   raw_ptr<content::DownloadManager::Observer>
-      download_history_manager_observer_;
-  raw_ptr<content::DownloadManager::Observer> manager_observer_;
-  raw_ptr<download::DownloadItem> notified_item_;
+      download_history_manager_observer_ = nullptr;
+  raw_ptr<content::DownloadManager::Observer> manager_observer_ = nullptr;
+  raw_ptr<download::DownloadItem> notified_item_ = nullptr;
   base::WeakPtrFactory<raw_ptr<download::DownloadItem>>
       notified_item_receiver_factory_;
 
-  raw_ptr<HistoryAdapter, DanglingUntriaged> history_adapter_;
+  raw_ptr<HistoryAdapter> history_adapter_ = nullptr;
 };
 
 // static
@@ -211,6 +211,11 @@ void DownloadUIControllerTest::SetUp() {
               base::BindRepeating(&TestingDownloadCoreServiceFactory)));
   ASSERT_TRUE(download_core_service);
   download_core_service->set_download_history(std::move(download_history));
+}
+
+void DownloadUIControllerTest::TearDown() {
+  history_adapter_ = nullptr;
+  ChromeRenderViewHostTestHarness::TearDown();
 }
 
 std::unique_ptr<MockDownloadItem>
@@ -380,7 +385,6 @@ TEST_F(DownloadUIControllerTest, DownloadUIController_HistoryDownload) {
   history_downloads.push_back(history::DownloadRow());
   history_downloads.front().id = 1;
 
-  std::vector<GURL> url_chain;
   GURL url;
   std::unique_ptr<MockDownloadItem> item = CreateMockInProgressDownload();
 
@@ -411,10 +415,9 @@ TEST_F(DownloadUIControllerTest, DownloadUIController_HistoryDownload) {
     MockDownloadItem* download_item = item.get();
     EXPECT_CALL(*manager(), MockCreateDownloadItem(_))
         .WillOnce(testing::DoAll(
-            testing::InvokeWithoutArgs(
-                [observer, download_manager, download_item]() {
-                  observer->OnDownloadCreated(download_manager, download_item);
-                }),
+            [observer, download_manager, download_item]() {
+              observer->OnDownloadCreated(download_manager, download_item);
+            },
             Return(item.get())));
     EXPECT_CALL(mock_function, Call());
 

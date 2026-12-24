@@ -5,31 +5,31 @@
 #include "third_party/blink/renderer/core/css/style_recalc_change.h"
 
 #include "third_party/blink/renderer/core/dom/element.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
 #include "third_party/blink/renderer/core/dom/pseudo_element.h"
+#include "third_party/blink/renderer/core/style/computed_style.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
 
 namespace blink {
 
 bool StyleRecalcChange::TraverseChildren(const Element& element) const {
-  return RecalcChildren() || RecalcContainerQueryDependent() ||
+  return RecalcChildren() || RecalcFlagDependent() ||
          element.ChildNeedsStyleRecalc();
 }
 
 bool StyleRecalcChange::TraversePseudoElements(const Element& element) const {
-  return UpdatePseudoElements() || RecalcContainerQueryDependent() ||
+  return UpdatePseudoElements() || RecalcFlagDependent() ||
          element.ChildNeedsStyleRecalc();
 }
 
 bool StyleRecalcChange::TraverseChild(const Node& node) const {
-  return ShouldRecalcStyleFor(node) || node.ChildNeedsStyleRecalc() ||
-         node.GetForceReattachLayoutTree() || RecalcContainerQueryDependent() ||
-         node.NeedsLayoutSubtreeUpdate();
+  return ShouldRecalcStyleFor(node) || MarkReattachLayoutTree() ||
+         node.ChildNeedsStyleRecalc() || node.GetForceReattachLayoutTree() ||
+         RecalcFlagDependent() || node.NeedsLayoutSubtreeUpdate();
 }
 
-bool StyleRecalcChange::RecalcContainerQueryDependent(const Node& node) const {
+bool StyleRecalcChange::RecalcFlagDependent(const Node& node) const {
   // Early exit before getting the computed style.
-  if (!RecalcContainerQueryDependent()) {
+  if (!RecalcFlagDependent()) {
     return false;
   }
   const Element* element = DynamicTo<Element>(node);
@@ -40,14 +40,20 @@ bool StyleRecalcChange::RecalcContainerQueryDependent(const Node& node) const {
   // Container queries may affect display:none elements, and we since we store
   // that dependency on ComputedStyle we need to recalc style for display:none
   // subtree roots.
-  return !old_style ||
+  if (!old_style) {
+    return RecalcContainerQueryDependent();
+  }
+  return (ClearPrecomputedHover() &&
+          old_style->GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover)) ||
          (RecalcSizeContainerQueryDependent() &&
           (old_style->DependsOnSizeContainerQueries() ||
            old_style->HighlightPseudoElementStylesDependOnContainerUnits())) ||
          (RecalcStyleContainerQueryDependent() &&
           old_style->DependsOnStyleContainerQueries()) ||
          (RecalcScrollStateContainerQueryDependent() &&
-          old_style->DependsOnScrollStateContainerQueries());
+          old_style->DependsOnScrollStateContainerQueries()) ||
+         (RecalcAnchoredContainerQueryDependent() &&
+          old_style->DependsOnAnchoredContainerQueries());
 }
 
 bool StyleRecalcChange::ShouldRecalcStyleFor(const Node& node) const {
@@ -60,12 +66,12 @@ bool StyleRecalcChange::ShouldRecalcStyleFor(const Node& node) const {
   if (node.NeedsStyleRecalc()) {
     return true;
   }
-  return RecalcContainerQueryDependent(node);
+  return RecalcFlagDependent(node);
 }
 
 bool StyleRecalcChange::ShouldUpdatePseudoElement(
     const PseudoElement& pseudo_element) const {
-  if (UpdatePseudoElements()) {
+  if (UpdatePseudoElements() || MarkReattachLayoutTree()) {
     return true;
   }
   if (pseudo_element.NeedsStyleRecalc()) {
@@ -77,14 +83,18 @@ bool StyleRecalcChange::ShouldUpdatePseudoElement(
   if (pseudo_element.NeedsLayoutSubtreeUpdate()) {
     return true;
   }
-  if (!RecalcSizeContainerQueryDependent()) {
+  if (!RecalcFlagDependent()) {
     return false;
   }
   const ComputedStyle& style = pseudo_element.ComputedStyleRef();
   return (RecalcSizeContainerQueryDependent() &&
           style.DependsOnSizeContainerQueries()) ||
          (RecalcStyleContainerQueryDependent() &&
-          style.DependsOnStyleContainerQueries());
+          style.DependsOnStyleContainerQueries()) ||
+         (RecalcScrollStateContainerQueryDependent() &&
+          style.DependsOnScrollStateContainerQueries()) ||
+         (RecalcAnchoredContainerQueryDependent() &&
+          style.DependsOnAnchoredContainerQueries());
 }
 
 String StyleRecalcChange::ToString() const {
@@ -155,29 +165,20 @@ StyleRecalcChange::Flags StyleRecalcChange::FlagsForChildren(
   // interleaved style recalc.
   if ((result & (kRecalcSizeContainerFlags | kSuppressRecalc)) ==
       kRecalcSizeContainer) {
-    if (!RuntimeEnabledFeatures::CSSFlatTreeContainerEnabled() &&
-        IsShadowHost(element)) {
-      // Since the nearest container is found in shadow-including ancestors and
-      // not in flat tree ancestors, and style recalc traversal happens in flat
-      // tree order, we need to invalidate inside flat tree descendant
-      // containers if such containers are inside shadow trees.
-      result |= kRecalcDescendantSizeContainers;
-    } else {
-      // Don't traverse into children if we hit a descendant container while
-      // recalculating container queries. If the queries for this container also
-      // changes, we will enter another container query recalc for this subtree
-      // from layout.
-      const ComputedStyle* old_style = element.GetComputedStyle();
-      if (old_style && old_style->CanMatchSizeContainerQueries(element)) {
-        result &= ~kRecalcSizeContainer;
-      }
+    // Don't traverse into children if we hit a descendant container while
+    // recalculating container queries. If the queries for this container also
+    // changes, we will enter another container query recalc for this subtree
+    // from layout.
+    const ComputedStyle* old_style = element.GetComputedStyle();
+    if (old_style && old_style->CanMatchSizeContainerQueries(element)) {
+      result &= ~kRecalcSizeContainer;
     }
   }
 
   // kSuppressRecalc should only take effect for the query container itself, not
   // for children. Also make sure the kMarkReattach flag survives one level past
   // the container for ::first-line re-attachments initiated from
-  // UpdateStyleAndLayoutTreeForContainer().
+  // UpdateStyleAndLayoutTreeForSizeContainer().
   if (result & kSuppressRecalc) {
     result &= ~kSuppressRecalc;
   } else {
@@ -189,9 +190,9 @@ StyleRecalcChange::Flags StyleRecalcChange::FlagsForChildren(
 
 bool StyleRecalcChange::IndependentInherit(
     const ComputedStyle& old_style) const {
-  // During UpdateStyleAndLayoutTreeForContainer(), if the old_style is marked
-  // as depending on container queries, we need to do a proper recalc for the
-  // element.
+  // During UpdateStyleAndLayoutTreeForSizeContainer(), if the old_style is
+  // marked as depending on container queries, we need to do a proper recalc for
+  // the element.
   return propagate_ == kIndependentInherit &&
          (!RecalcSizeContainerQueryDependent() ||
           !old_style.DependsOnSizeContainerQueries()) &&

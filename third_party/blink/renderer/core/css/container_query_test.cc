@@ -8,8 +8,10 @@
 
 #include "third_party/blink/renderer/core/animation/document_animations.h"
 #include "third_party/blink/renderer/core/animation/element_animations.h"
+#include "third_party/blink/renderer/core/css/container_selector.h"
 #include "third_party/blink/renderer/core/css/css_container_rule.h"
 #include "third_party/blink/renderer/core/css/css_test_helpers.h"
+#include "third_party/blink/renderer/core/css/media_query_exp.h"
 #include "third_party/blink/renderer/core/css/parser/css_parser_context.h"
 #include "third_party/blink/renderer/core/css/post_style_update_scope.h"
 #include "third_party/blink/renderer/core/css/properties/css_property_ref.h"
@@ -17,7 +19,6 @@
 #include "third_party/blink/renderer/core/css/style_sheet_contents.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/style/computed_style.h"
@@ -25,13 +26,20 @@
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
 #include "third_party/blink/renderer/platform/text/writing_mode.h"
+#include "third_party/blink/renderer/platform/wtf/text/format.h"
 
 namespace blink {
 
 class ContainerQueryTest : public PageTestBase {
  public:
   bool HasUnknown(StyleRuleContainer* rule) {
-    return rule && rule->GetContainerQuery().Query().HasUnknown();
+    if (!rule) {
+      return false;
+    }
+    const ConditionalExpNode* query =
+        rule->GetContainerQuerySet().SingleQuery()->Query();
+    return query && (ContainerSelector::CollectFeatureFlags(*query) &
+                     ContainerSelector::kFeatureUnknown);
   }
 
   enum class UnknownHandling {
@@ -52,7 +60,7 @@ class ContainerQueryTest : public PageTestBase {
     return rule;
   }
 
-  ContainerQuery* ParseContainerQuery(
+  const ContainerQuery* ParseContainerQuery(
       String query,
       UnknownHandling unknown_handling = UnknownHandling::kError) {
     String rule = "@container " + query + " {}";
@@ -60,41 +68,43 @@ class ContainerQueryTest : public PageTestBase {
     if (!container) {
       return nullptr;
     }
-    return &container->GetContainerQuery();
+    return container->GetContainerQuerySet().SingleQuery();
   }
 
-  std::optional<MediaQueryExpNode::FeatureFlags> FeatureFlagsFrom(
+  std::optional<ContainerSelector::FeatureFlags> FeatureFlagsFrom(
       String query_string) {
-    ContainerQuery* query =
+    const ContainerQuery* query =
         ParseContainerQuery(query_string, UnknownHandling::kAllow);
     if (!query) {
       return std::nullopt;
     }
-    return GetInnerQuery(*query).CollectFeatureFlags();
+    return ContainerSelector::CollectFeatureFlags(GetInnerQuery(*query));
   }
 
   ContainerSelector ContainerSelectorFrom(String query_string) {
-    ContainerQuery* query =
+    const ContainerQuery* query =
         ParseContainerQuery(query_string, UnknownHandling::kAllow);
     if (!query) {
       return ContainerSelector();
     }
-    return ContainerSelector(g_null_atom, GetInnerQuery(*query));
+    return ContainerSelector(g_null_atom, &GetInnerQuery(*query));
   }
 
   String SerializeCondition(StyleRuleContainer* container) {
     if (!container) {
       return "";
     }
-    return container->GetContainerQuery().ToString();
+    return container->GetContainerQuerySet().ToString();
   }
 
-  const MediaQueryExpNode& GetInnerQuery(ContainerQuery& container_query) {
-    return container_query.Query();
+  const ConditionalExpNode& GetInnerQuery(
+      const ContainerQuery& container_query) {
+    return *container_query.Query();
   }
 
   const CSSValue* ComputedValue(Element* element, String property_name) {
-    CSSPropertyRef ref(property_name, GetDocument());
+    AtomicString atomic_name(property_name);
+    CSSPropertyRef ref(&atomic_name, GetDocument());
     DCHECK(ref.IsValid());
     return ref.GetProperty().CSSValueFromComputedStyle(
         element->ComputedStyleRef(),
@@ -174,8 +184,10 @@ TEST_F(ContainerQueryTest, PreludeParsing) {
                 ParseAtContainer("@container test_name ((max-width: 500px) "
                                  "or (max-height: 500px)) {}")));
 
+  EXPECT_EQ("test_name",
+            SerializeCondition(ParseAtContainer("@container test_name {}")));
+
   // Invalid:
-  EXPECT_FALSE(ParseAtContainer("@container test_name {}"));
   EXPECT_FALSE(ParseAtContainer("@container 100px {}"));
   EXPECT_FALSE(ParseAtContainer("@container calc(1) {}"));
   EXPECT_FALSE(ParseAtContainer("@container {}"));
@@ -210,34 +222,34 @@ TEST_F(ContainerQueryTest, ValidFeatures) {
 }
 
 TEST_F(ContainerQueryTest, FeatureFlags) {
-  EXPECT_EQ(MediaQueryExpNode::kFeatureUnknown,
+  EXPECT_EQ(ContainerSelector::kFeatureUnknown,
             FeatureFlagsFrom("(width: 100gil)"));
-  EXPECT_EQ(MediaQueryExpNode::kFeatureWidth,
+  EXPECT_EQ(ContainerSelector::kFeatureWidth,
             FeatureFlagsFrom("(width: 100px)"));
-  EXPECT_EQ(MediaQueryExpNode::kFeatureWidth,
+  EXPECT_EQ(ContainerSelector::kFeatureWidth,
             FeatureFlagsFrom("test_name (width: 100px)"));
-  EXPECT_EQ(MediaQueryExpNode::kFeatureHeight,
+  EXPECT_EQ(ContainerSelector::kFeatureHeight,
             FeatureFlagsFrom("(height < 100px)"));
-  EXPECT_EQ(MediaQueryExpNode::kFeatureInlineSize,
+  EXPECT_EQ(ContainerSelector::kFeatureInlineSize,
             FeatureFlagsFrom("(100px >= inline-size)"));
-  EXPECT_EQ(MediaQueryExpNode::kFeatureBlockSize,
+  EXPECT_EQ(ContainerSelector::kFeatureBlockSize,
             FeatureFlagsFrom("(100px = block-size)"));
-  EXPECT_EQ(static_cast<MediaQueryExpNode::FeatureFlags>(
-                MediaQueryExpNode::kFeatureWidth |
-                MediaQueryExpNode::kFeatureBlockSize),
+  EXPECT_EQ(static_cast<ContainerSelector::FeatureFlags>(
+                ContainerSelector::kFeatureWidth |
+                ContainerSelector::kFeatureBlockSize),
             FeatureFlagsFrom("((width) and (100px = block-size))"));
-  EXPECT_EQ(static_cast<MediaQueryExpNode::FeatureFlags>(
-                MediaQueryExpNode::kFeatureUnknown |
-                MediaQueryExpNode::kFeatureBlockSize),
+  EXPECT_EQ(static_cast<ContainerSelector::FeatureFlags>(
+                ContainerSelector::kFeatureUnknown |
+                ContainerSelector::kFeatureBlockSize),
             FeatureFlagsFrom("((unknown) and (100px = block-size))"));
   EXPECT_EQ(
-      static_cast<MediaQueryExpNode::FeatureFlags>(
-          MediaQueryExpNode::kFeatureWidth | MediaQueryExpNode::kFeatureHeight |
-          MediaQueryExpNode::kFeatureInlineSize),
+      static_cast<ContainerSelector::FeatureFlags>(
+          ContainerSelector::kFeatureWidth | ContainerSelector::kFeatureHeight |
+          ContainerSelector::kFeatureInlineSize),
       FeatureFlagsFrom("((width) or (height) or (inline-size))"));
-  EXPECT_EQ(MediaQueryExpNode::kFeatureWidth,
+  EXPECT_EQ(ContainerSelector::kFeatureWidth,
             FeatureFlagsFrom("((width: 100px))"));
-  EXPECT_EQ(MediaQueryExpNode::kFeatureWidth,
+  EXPECT_EQ(ContainerSelector::kFeatureWidth,
             FeatureFlagsFrom("(not (width: 100px))"));
 }
 
@@ -319,7 +331,8 @@ TEST_F(ContainerQueryTest, RuleParsing) {
     }
   )CSS");
   ASSERT_TRUE(container);
-  ASSERT_EQ("test_name", container->GetContainerQuery().Selector().Name());
+  ASSERT_EQ("test_name",
+            container->GetContainerQuerySet().SingleQuery()->Selector().Name());
 
   CSSStyleSheet* sheet = css_test_helpers::CreateStyleSheet(GetDocument());
   auto* rule = DynamicTo<CSSContainerRule>(
@@ -345,7 +358,8 @@ TEST_F(ContainerQueryTest, RuleCopy) {
   ASSERT_TRUE(container);
 
   // Copy via StyleRuleBase to test switch dispatch.
-  auto* copy_base = static_cast<StyleRuleBase*>(container)->Copy();
+  auto* copy_base =
+      static_cast<StyleRuleBase*>(container)->Clone(nullptr, nullptr);
   auto* copy = DynamicTo<StyleRuleContainer>(copy_base);
   ASSERT_TRUE(copy);
 
@@ -360,11 +374,11 @@ TEST_F(ContainerQueryTest, RuleCopy) {
   EXPECT_NE(rules[0], rules_copy[0]);
 
   // The ContainerQuery should be copied.
-  EXPECT_NE(&container->GetContainerQuery(), &copy->GetContainerQuery());
+  EXPECT_NE(&container->GetContainerQuerySet(), &copy->GetContainerQuerySet());
 
-  // The inner MediaQueryExpNode is immutable, and does not need to be copied.
-  EXPECT_EQ(&GetInnerQuery(container->GetContainerQuery()),
-            &GetInnerQuery(copy->GetContainerQuery()));
+  // The inner ConditionalExpNode is immutable, and does not need to be copied.
+  EXPECT_EQ(&GetInnerQuery(*container->GetContainerQuerySet().SingleQuery()),
+            &GetInnerQuery(*copy->GetContainerQuerySet().SingleQuery()));
 }
 
 TEST_F(ContainerQueryTest, ContainerQueryEvaluation) {
@@ -393,12 +407,12 @@ TEST_F(ContainerQueryTest, ContainerQueryEvaluation) {
       <div id=div></div>
     </div>
   )HTML");
-  Element* div = GetDocument().getElementById(AtomicString("div"));
+  Element* div = GetElementById("div");
   ASSERT_TRUE(div);
   EXPECT_EQ(2, div->ComputedStyleRef().ZIndex());
 
   // Check that dependent elements are responsive to changes:
-  Element* container = GetDocument().getElementById(AtomicString("container"));
+  Element* container = GetElementById("container");
   ASSERT_TRUE(container);
   container->setAttribute(html_names::kClassAttr, AtomicString("adjust"));
   UpdateAllLifecyclePhasesForTest();
@@ -445,8 +459,8 @@ TEST_F(ContainerQueryTest, QueryZoom) {
     </div>
   )HTML");
 
-  Element* target1 = GetDocument().getElementById(AtomicString("target1"));
-  Element* target2 = GetDocument().getElementById(AtomicString("target2"));
+  Element* target1 = GetElementById("target1");
+  Element* target2 = GetElementById("target2");
   ASSERT_TRUE(target1);
   ASSERT_TRUE(target2);
 
@@ -512,9 +526,9 @@ TEST_F(ContainerQueryTest, QueryFontRelativeWithZoom) {
     </div>
   )HTML");
 
-  Element* em_target = GetDocument().getElementById(AtomicString("em-target"));
-  Element* ex_target = GetDocument().getElementById(AtomicString("ex-target"));
-  Element* ch_target = GetDocument().getElementById(AtomicString("ch-target"));
+  Element* em_target = GetElementById("em-target");
+  Element* ex_target = GetElementById("ex-target");
+  Element* ch_target = GetElementById("ch-target");
   ASSERT_TRUE(em_target);
   ASSERT_TRUE(ex_target);
   ASSERT_TRUE(ch_target);
@@ -574,8 +588,7 @@ TEST_F(ContainerQueryTest, ContainerUnitsViewportFallback) {
     </div>
   )HTML");
 
-  Element* inline_target =
-      GetDocument().getElementById(AtomicString("inline_target"));
+  Element* inline_target = GetElementById("inline_target");
   ASSERT_TRUE(inline_target);
   EXPECT_EQ(ComputedValueString(inline_target, "--cqw"), "10px");
   EXPECT_EQ(ComputedValueString(inline_target, "--cqi"), "10px");
@@ -588,8 +601,7 @@ TEST_F(ContainerQueryTest, ContainerUnitsViewportFallback) {
   EXPECT_EQ(ComputedValueString(inline_target, "--cqmax"),
             ComputedValueString(inline_target, "--fallback-max-cqi-vh"));
 
-  Element* size_target =
-      GetDocument().getElementById(AtomicString("size_target"));
+  Element* size_target = GetElementById("size_target");
   ASSERT_TRUE(size_target);
   EXPECT_EQ(ComputedValueString(size_target, "--cqw"), "10px");
   EXPECT_EQ(ComputedValueString(size_target, "--cqi"), "10px");
@@ -628,8 +640,8 @@ TEST_F(ContainerQueryTest, OldStyleForTransitions) {
     </div>
   )HTML");
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
-  target = GetDocument().getElementById(AtomicString("target"));
+  Element* container = GetElementById("container");
+  target = GetElementById("target");
   ASSERT_TRUE(target);
   ASSERT_TRUE(container);
 
@@ -641,13 +653,13 @@ TEST_F(ContainerQueryTest, OldStyleForTransitions) {
     PostStyleUpdateScope post_style_update_scope(GetDocument());
 
     // Should transition between [10px, 20px]. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(120, -1), kLogicalAxesInline);
     EXPECT_EQ("15px", ComputedValueString(target, "height"));
     EXPECT_EQ(0u, GetAnimationsCount(target));
 
     // Should transition between [10px, 30px]. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(130, -1), kLogicalAxesInline);
     EXPECT_EQ("20px", ComputedValueString(target, "height"));
     EXPECT_EQ(0u, GetAnimationsCount(target));
@@ -699,8 +711,8 @@ TEST_F(ContainerQueryTest, TransitionAppearingInFinalPass) {
     </div>
   )HTML");
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* container = GetElementById("container");
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   ASSERT_TRUE(container);
 
@@ -712,13 +724,13 @@ TEST_F(ContainerQueryTest, TransitionAppearingInFinalPass) {
     PostStyleUpdateScope post_style_update_scope(GetDocument());
 
     // No transition property present. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(120, -1), kLogicalAxesInline);
     EXPECT_EQ("20px", ComputedValueString(target, "height"));
     EXPECT_EQ(0u, GetAnimationsCount(target));
 
     // Still no transition property present. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(130, -1), kLogicalAxesInline);
     EXPECT_EQ("30px", ComputedValueString(target, "height"));
     EXPECT_EQ(0u, GetAnimationsCount(target));
@@ -770,8 +782,8 @@ TEST_F(ContainerQueryTest, TransitionTemporarilyAppearing) {
     </div>
   )HTML");
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* container = GetElementById("container");
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   ASSERT_TRUE(container);
 
@@ -783,13 +795,13 @@ TEST_F(ContainerQueryTest, TransitionTemporarilyAppearing) {
     PostStyleUpdateScope post_style_update_scope(GetDocument());
 
     // No transition property present yet. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(120, -1), kLogicalAxesInline);
     EXPECT_EQ("20px", ComputedValueString(target, "height"));
     EXPECT_EQ(0u, GetAnimationsCount(target));
 
     // Transition between [10px, 90px]. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(130, -1), kLogicalAxesInline);
     EXPECT_EQ("50px", ComputedValueString(target, "height"));
     EXPECT_EQ(0u, GetAnimationsCount(target));
@@ -842,8 +854,8 @@ TEST_F(ContainerQueryTest, RedefiningAnimations) {
     </div>
   )HTML");
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* container = GetElementById("container");
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   ASSERT_TRUE(container);
 
@@ -854,13 +866,13 @@ TEST_F(ContainerQueryTest, RedefiningAnimations) {
     PostStyleUpdateScope post_style_update_scope(GetDocument());
 
     // Animation at 20%. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(120, -1), kLogicalAxesInline);
     EXPECT_EQ("20px", ComputedValueString(target, "height"));
     EXPECT_EQ(0u, GetAnimationsCount(target));
 
     // Animation at 30%. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(130, -1), kLogicalAxesInline);
     EXPECT_EQ("30px", ComputedValueString(target, "height"));
     EXPECT_EQ(0u, GetAnimationsCount(target));
@@ -909,8 +921,8 @@ TEST_F(ContainerQueryTest, UnsetAnimation) {
     </div>
   )HTML");
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* container = GetElementById("container");
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
   ASSERT_TRUE(container);
 
@@ -923,7 +935,7 @@ TEST_F(ContainerQueryTest, UnsetAnimation) {
     PostStyleUpdateScope post_style_update_scope(GetDocument());
 
     // Animation should appear to be canceled. (Intermediate round).
-    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForContainer(
+    GetDocument().GetStyleEngine().UpdateStyleAndLayoutTreeForSizeContainer(
         *container, LogicalSize(130, -1), kLogicalAxesInline);
     EXPECT_EQ("auto", ComputedValueString(target, "height"));
     EXPECT_EQ(1u, GetAnimationsCount(target));
@@ -1117,8 +1129,7 @@ TEST_F(ContainerQueryTest, AllAnimationAffectingPropertiesInConditional) {
     builder.Append("#container { container-type: inline-size; }");
     builder.Append("@container (width: 100px) {");
     builder.Append("  #target {");
-    builder.Append(String::Format(
-        "%s:unset;", property.GetPropertyNameString().Utf8().c_str()));
+    FormatTo(builder, "{}:unset;", property.GetPropertyNameString());
     builder.Append("  }");
     builder.Append("}");
     builder.Append("</style>");
@@ -1159,12 +1170,12 @@ TEST_F(ContainerQueryTest, CQDependentContentVisibilityHidden) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  Element* ancestor = GetDocument().getElementById(AtomicString("ancestor"));
+  Element* ancestor = GetElementById("ancestor");
   ancestor->SetInlineStyleProperty(CSSPropertyID::kWidth, "200px");
 
-  Element* locker = GetDocument().getElementById(AtomicString("locker"));
+  Element* locker = GetElementById("locker");
   locker->setAttribute(html_names::kClassAttr, AtomicString("locked"));
-  locker->setInnerHTML("<span>Visible?</span>");
+  locker->SetInnerHTMLWithoutTrustedTypes("<span>Visible?</span>");
 
   UpdateAllLifecyclePhasesForTest();
 
@@ -1209,10 +1220,10 @@ TEST_F(ContainerQueryTest, QueryViewportDependency) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  Element* target1 = GetDocument().getElementById(AtomicString("target1"));
-  Element* target2 = GetDocument().getElementById(AtomicString("target2"));
-  Element* target3 = GetDocument().getElementById(AtomicString("target3"));
-  Element* target4 = GetDocument().getElementById(AtomicString("target4"));
+  Element* target1 = GetElementById("target1");
+  Element* target2 = GetElementById("target2");
+  Element* target3 = GetElementById("target3");
+  Element* target4 = GetElementById("target4");
 
   ASSERT_TRUE(target1);
   ASSERT_TRUE(target2);
@@ -1249,7 +1260,7 @@ TEST_F(ContainerQueryTest, TreeScopedReferenceUserOrigin) {
   GetStyleEngine().InjectSheet(user_sheet_key, parsed_user_sheet,
                                WebCssOrigin::kUser);
 
-  GetDocument().body()->setHTMLUnsafe(R"HTML(
+  GetDocument().body()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
     <style>
       @container user-container (width >= 0) {
         div > span {

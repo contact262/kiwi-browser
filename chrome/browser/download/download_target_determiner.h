@@ -19,17 +19,19 @@
 #include "components/download/public/common/download_item.h"
 #include "components/download/public/common/download_path_reservation_tracker.h"
 #include "components/download/public/common/download_target_info.h"
-#include "components/safe_browsing/content/common/proto/download_file_types.pb.h"
+#include "components/safe_browsing/content/common/file_type_policies/proto/download_file_types.pb.h"
 #include "components/safe_browsing/core/common/features.h"
-#include "content/public/browser/download_manager_delegate.h"
-#include "ppapi/buildflags/buildflags.h"
 
 #if BUILDFLAG(IS_ANDROID)
-#include "components/safe_browsing/android/safe_browsing_api_handler_util.h"
+#include "components/safe_browsing/android/safe_browsing_api_handler_util.h"  // nogncheck crbug.com/40147906
 #endif
 
 class Profile;
 class DownloadPrefs;
+
+namespace supervised_user {
+struct WebFilteringResult;
+}  // namespace supervised_user
 
 // Determines the target of the download.
 //
@@ -121,20 +123,10 @@ class DownloadTargetDeterminer : public download::DownloadItem::Observer {
   static base::FilePath GetCrDownloadPath(const base::FilePath& suggested_path);
 
   // Determine if the file type can be handled safely by the browser if it were
-  // to be opened via a file:// URL. Execute the callback with the determined
-  // value.
-  static void DetermineIfHandledSafelyHelper(
-      download::DownloadItem* download,
-      const base::FilePath& local_path,
-      const std::string& mime_type,
-      base::OnceCallback<void(bool)> callback);
-
-  // Determine if the file type can be handled safely by the browser if it were
   // to be opened via a file:// URL. Returns the determined value.
-  static bool DetermineIfHandledSafelyHelperSynchronous(
-      download::DownloadItem* download,
-      const base::FilePath& local_path,
-      const std::string& mime_type);
+  static bool DetermineIfHandledSafelyHelper(download::DownloadItem* download,
+                                             const base::FilePath& local_path,
+                                             const std::string& mime_type);
 
  private:
   // The main workflow is controlled via a set of state transitions. Each state
@@ -143,6 +135,7 @@ class DownloadTargetDeterminer : public download::DownloadItem::Observer {
   // Result indicating how the workflow should proceed. The loop ends when a
   // handler returns COMPLETE.
   enum State {
+    STATE_CHECK_SUPERVISED_USER_URL_FILTER,
     STATE_GENERATE_TARGET_PATH,
     STATE_SET_INSECURE_DOWNLOAD_STATUS,
     STATE_NOTIFY_EXTENSIONS,
@@ -150,7 +143,6 @@ class DownloadTargetDeterminer : public download::DownloadItem::Observer {
     STATE_PROMPT_USER_FOR_DOWNLOAD_PATH,
     STATE_DETERMINE_LOCAL_PATH,
     STATE_DETERMINE_MIME_TYPE,
-    STATE_DETERMINE_IF_HANDLED_SAFELY_BY_BROWSER,
     STATE_CHECK_DOWNLOAD_URL,
 #if BUILDFLAG(IS_ANDROID)
     STATE_CHECK_APP_VERIFICATION,
@@ -203,6 +195,17 @@ class DownloadTargetDeterminer : public download::DownloadItem::Observer {
   void DoLoop();
 
   // === Main workflow ===
+
+  // Checks whether any URL in the download's redirect chain is blocked by the
+  // supervised user URL filter.
+  // Next state:
+  // - STATE_CHECK_SUPERVISED_USER_URL_FILTER : If more URLs remain in the
+  //   redirect chain.
+  // - STATE_GENERATE_TARGET_PATH : Once all URLs in the chain have been
+  //   checked.
+  Result DoCheckSupervisedUserUrlFilter();
+  void CheckSupervisedUserDownloadUrlDone(
+      supervised_user::WebFilteringResult result);
 
   // Generates an initial target path. This target is based only on the state of
   // the download item.
@@ -284,22 +287,12 @@ class DownloadTargetDeterminer : public download::DownloadItem::Observer {
   // resulting MIME type is only valid for determining whether the browser can
   // handle the download if it were opened via a file:// URL.
   // Next state:
-  // - STATE_DETERMINE_IF_HANDLED_SAFELY_BY_BROWSER.
+  // - STATE_CHECK_DOWNLOAD_URL.
   Result DoDetermineMimeType();
 
   // Callback invoked when the MIME type is available. Since determination of
   // the MIME type can involve disk access, it is done in the blocking pool.
   void DetermineMimeTypeDone(const std::string& mime_type);
-
-  // Determine if the file type can be handled safely by the browser if it were
-  // to be opened via a file:// URL.
-  // Next state:
-  // - STATE_CHECK_DOWNLOAD_URL.
-  Result DoDetermineIfHandledSafely();
-
-  // Callback invoked when a decision is available about whether the file type
-  // can be handled safely by the browser.
-  void DetermineIfHandledSafelyDone(bool is_handled_safely);
 
   // Checks whether the downloaded URL is malicious. Invokes the
   // DownloadProtectionService via the delegate.
@@ -385,16 +378,27 @@ class DownloadTargetDeterminer : public download::DownloadItem::Observer {
   // Returns the timestamp of the last download bypass.
   std::optional<base::Time> GetLastDownloadBypassTimestamp() const;
 
+  // Returns true if dangerous file warnings should be suppressed because Safe
+  // Browsing is disabled and not restricted by policy.
+  bool ShouldSuppressDangerousFileWarning() const;
+
   // Generates the download file name based on information from URL, response
   // headers and sniffed mime type.
   base::FilePath GenerateFileName() const;
+
+  // Returns the display name of the file. For regular file paths, this is
+  // `virtual_path_.BaseName()`. For Android content URIs, returns the
+  // selected or resolved display name, falling back to `GenerateFileName()`.
+  base::FilePath GetFileDisplayName() const;
 
   // download::DownloadItem::Observer
   void OnDownloadDestroyed(download::DownloadItem* download) override;
 
   // state
   State next_state_;
-  DownloadConfirmationReason confirmation_reason_;
+  size_t supervised_user_url_chain_index_ = 0;
+  DownloadConfirmationReason confirmation_reason_ =
+      DownloadConfirmationReason::NONE;
   bool should_notify_extensions_;
   bool create_target_directory_;
   download::DownloadPathReservationTracker::FilenameConflictAction
@@ -404,6 +408,10 @@ class DownloadTargetDeterminer : public download::DownloadItem::Observer {
   base::FilePath virtual_path_;
   base::FilePath local_path_;
   base::FilePath intermediate_path_;
+  // The directory that should contain the downloaded file. This is used as the
+  // containment directory during path reservation to ensure the suggested path
+  // does not escape it.
+  base::FilePath containment_directory_;
   std::string mime_type_;
   bool is_filetype_handled_safely_ = false;
   download::DownloadItem::InsecureDownloadStatus insecure_download_status_;
@@ -413,6 +421,9 @@ class DownloadTargetDeterminer : public download::DownloadItem::Observer {
   // enabled, we suppress warning based only on the file type since Play
   // Protect will give higher quality warnings.
   bool is_app_verification_enabled_;
+
+  // The display name selected by the user for Content URIs.
+  base::FilePath display_name_;
 #endif
 #if BUILDFLAG(IS_MAC)
   // A list of tags specified by the user to be set on the file upon the

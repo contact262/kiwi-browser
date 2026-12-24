@@ -21,12 +21,14 @@
 
 #include "third_party/blink/renderer/core/layout/hit_test_result.h"
 
+#include <variant>
+
 #include "cc/base/region.h"
-#include "third_party/abseil-cpp/absl/types/variant.h"
 #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
 #include "third_party/blink/renderer/core/dom/flat_tree_traversal.h"
 #include "third_party/blink/renderer/core/dom/pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_forbidden_scope.h"
 #include "third_party/blink/renderer/core/editing/editing_utilities.h"
 #include "third_party/blink/renderer/core/editing/frame_selection.h"
 #include "third_party/blink/renderer/core/editing/position_with_affinity.h"
@@ -89,6 +91,29 @@ bool HasImageSourceURL(const Node& node) {
     return true;
   }
   return false;
+}
+
+// Returns the position to use instead of mapping a point inside
+// |layout_object| when |layout_object| is display locked, or std::nullopt if it
+// is not. Contents of a locked subtree are not painted and the layout state
+// inside the lock can be dirty, so positions in it must not be used. A hit test
+// result can point into a subtree that got locked after the hit test, e.g. by a
+// focus change during the same mouse press.
+std::optional<PositionWithAffinity> PositionForDisplayLock(
+    const LayoutObject& layout_object) {
+  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(
+      layout_object.GetDocument());
+  const Element* locked =
+      DisplayLockUtilities::LockedInclusiveAncestorPreventingPaint(
+          layout_object);
+  if (!locked) {
+    return std::nullopt;
+  }
+  const Node* anchor = locked;
+  if (const auto* pseudo = DynamicTo<PseudoElement>(locked)) {
+    anchor = &pseudo->UltimateOriginatingElement();
+  }
+  return PositionWithAffinity(Position(*anchor, 0), TextAffinity::kDefault);
 }
 
 }  // namespace
@@ -210,24 +235,34 @@ PositionWithAffinity HitTestResult::GetPosition() const {
   if (!layout_object)
     return PositionWithAffinity();
 
-  // We should never have a layout object that is within a locked subtree.
-  CHECK(!DisplayLockUtilities::LockedAncestorPreventingPaint(*layout_object));
-
-  // If the layout object is blocked by display lock, we return the beginning of
-  // the node as the position. This is because we don't paint contents of the
-  // element. Furthermore, any caret adjustments below can access layout-dirty
-  // state in the subtree of this object.
-  if (layout_object->ChildPaintBlockedByDisplayLock())
-    return PositionWithAffinity(Position(*node, 0), TextAffinity::kDefault);
-
-  if (node->IsPseudoElement() && node->GetPseudoId() == kPseudoIdBefore) {
-    return PositionWithAffinity(
-        MostForwardCaretPosition(Position::FirstPositionInNode(*inner_node_)));
+  if (auto position = PositionForDisplayLock(*layout_object)) {
+    return *position;
   }
 
-  if (node->IsPseudoElement() && node->GetPseudoId() == kPseudoIdCheck) {
-    return PositionWithAffinity(
-        MostForwardCaretPosition(Position::FirstPositionInNode(*inner_node_)));
+  if (node->IsPseudoElement()) {
+    // Pseudo-elements can't serve as caret anchors.
+    switch (node->GetPseudoId()) {
+      case kPseudoIdBefore:
+      case kPseudoIdMarker: {
+        // Map to the beginning of the originating element.
+        const Node* originating =
+            &To<PseudoElement>(node)->UltimateOriginatingElement();
+        return PositionWithAffinity(MostForwardCaretPosition(
+            Position::FirstPositionInNode(*originating)));
+      }
+      case kPseudoIdAfter: {
+        // Map to the end of the originating element.
+        const Node* originating =
+            &To<PseudoElement>(node)->UltimateOriginatingElement();
+        return PositionWithAffinity(MostBackwardCaretPosition(
+            Position::LastPositionInNode(*originating)));
+      }
+      case kPseudoIdCheckMark:
+        return PositionWithAffinity(MostForwardCaretPosition(
+            Position::FirstPositionInNode(*inner_node_)));
+      default:
+        break;
+    }
   }
 
   return layout_object->PositionForPoint(LocalPoint());
@@ -246,19 +281,15 @@ PositionWithAffinity HitTestResult::GetPositionForInnerNodeOrImageMapImage()
   LayoutObject* layout_object = node->GetLayoutObject();
   if (!layout_object)
     return PositionWithAffinity();
-  // We should never have a layout object that is within a locked subtree.
-  CHECK(!DisplayLockUtilities::LockedAncestorPreventingPaint(*layout_object));
-
-  // If the layout object is blocked by display lock, we return the beginning of
-  // the node as the position. This is because we don't paint contents of the
-  // element. Furthermore, any caret adjustments below can access layout-dirty
-  // state in the subtree of this object.
-  if (layout_object->ChildPaintBlockedByDisplayLock())
-    return PositionWithAffinity(Position(*node, 0), TextAffinity::kDefault);
+  if (auto position = PositionForDisplayLock(*layout_object)) {
+    return *position;
+  }
 
   PositionWithAffinity position = layout_object->PositionForPoint(LocalPoint());
-  if (position.IsNull())
-    return PositionWithAffinity(FirstPositionInOrBeforeNode(*node));
+  if (position.IsNull()) {
+    return PositionWithAffinity(
+        FirstPositionInOrBeforeNode(*InnerNodeOrImageMapImage()));
+  }
   return position;
 }
 
@@ -285,35 +316,15 @@ void HitTestResult::SetToShadowHostIfInUAShadowRoot() {
 }
 
 CompositorElementId HitTestResult::GetScrollableContainer() const {
-  // If no node was found, return an invalid element ID, which we check for in
-  // InputHandlerProxy::ContinueScrollBeginAfterMainThreadHitTest.
-  if (!InnerNode())
-    return CompositorElementId();
-
-  LayoutBox* cur_box = InnerNode()->GetLayoutObject()->EnclosingBox();
-
-  // Scrolling propagates along the containing block chain and ends at the
-  // RootScroller node. The RootScroller node will have a custom applyScroll
-  // callback that performs scrolling as well as associated "root" actions like
-  // browser control movement and overscroll glow.
-  while (cur_box) {
-    if (cur_box->IsGlobalRootScroller() ||
-        (cur_box->IsScrollContainer() &&
-         cur_box->GetScrollableArea()->ScrollsOverflow())) {
-      return cur_box->GetScrollableArea()->GetScrollElementId();
-    }
-
-    if (IsA<LayoutView>(cur_box))
-      cur_box = cur_box->GetFrame()->OwnerLayoutObject();
-    else
-      cur_box = cur_box->ContainingBlock();
+  ScrollableAreaTraversal scrollers(InnerNode());
+  auto iter = scrollers.begin();
+  if (iter != scrollers.end()) {
+    return iter->GetScrollElementId();
   }
 
-  return InnerNode()
-      ->GetDocument()
-      .GetPage()
-      ->GetVisualViewport()
-      .GetScrollElementId();
+  // If no node was found, return an invalid element ID, which we check for in
+  // InputHandlerProxy::ContinueScrollBeginAfterMainThreadHitTest.
+  return CompositorElementId();
 }
 
 HTMLAreaElement* HitTestResult::ImageAreaForImage() const {
@@ -325,16 +336,13 @@ HTMLAreaElement* HitTestResult::ImageAreaForImage() const {
           DynamicTo<HTMLImageElement>(inner_node_->OwnerShadowHost());
     }
   }
-
-  if (!image_element || !image_element->GetLayoutObject() ||
-      !image_element->GetLayoutObject()->IsBox())
+  if (!image_element || !IsA<LayoutBox>(image_element->GetLayoutObject())) {
     return nullptr;
-
-  HTMLMapElement* map = image_element->GetTreeScope().GetImageMap(
-      image_element->FastGetAttribute(html_names::kUsemapAttr));
-  if (!map)
+  }
+  HTMLMapElement* map = image_element->GetImageMap();
+  if (!map) {
     return nullptr;
-
+  }
   return map->AreaForPoint(LocalPoint(), image_element->GetLayoutObject());
 }
 
@@ -347,6 +355,13 @@ void HitTestResult::SetInnerNode(Node* n) {
   }
 
   inner_possibly_pseudo_node_ = n;
+  // InnerNodeForHitTesting() always resolves to the originating DOM element for
+  // any pseudo-element (including activation-behavior pseudos like
+  // ::scroll-marker). inner_node_ is therefore always a non-pseudo Element,
+  // which is required for editing/selection (IsEditable, CanStartSelection,
+  // GetPosition).
+  // The raw pseudo is kept in inner_possibly_pseudo_node_ and exposed via
+  // InnerPossiblyPseudoElement() for hover/active state and event dispatch.
   if (auto* pseudo_element = DynamicTo<PseudoElement>(n))
     n = pseudo_element->InnerNodeForHitTesting();
   inner_node_ = n;
@@ -358,6 +373,15 @@ void HitTestResult::SetInnerNode(Node* n) {
     inner_element_ = element;
   else
     inner_element_ = FlatTreeTraversal::ParentElement(*inner_node_);
+}
+
+Element* HitTestResult::InnerPossiblyPseudoElement() const {
+  if (auto* pseudo =
+          DynamicTo<PseudoElement>(inner_possibly_pseudo_node_.Get());
+      pseudo && pseudo->SupportsHitTesting()) {
+    return pseudo;
+  }
+  return inner_element_.Get();
 }
 
 void HitTestResult::SetURLElement(Element* n) {
@@ -390,11 +414,19 @@ String HitTestResult::Title(TextDirection& dir) const {
   // using it.
   for (Node* title_node = inner_node_.Get(); title_node;
        title_node = FlatTreeTraversal::Parent(*title_node)) {
-    if (auto* element = DynamicTo<Element>(title_node)) {
+    if (auto* html_element = DynamicTo<HTMLElement>(title_node)) {
+      TextDirection title_dir;
+      const AtomicString& title = html_element->GetDirectionalAttribute(
+          html_names::kTitleAttr, title_dir);
+      if (!title.IsNull()) {
+        dir = title_dir;
+        return title;
+      }
+    } else if (auto* element = DynamicTo<Element>(title_node)) {
       String title = element->title();
       if (!title.IsNull()) {
         if (LayoutObject* layout_object = title_node->GetLayoutObject())
-          dir = layout_object->StyleRef().Direction();
+          dir = layout_object->Style().Direction();
         return title;
       }
     }
@@ -402,10 +434,10 @@ String HitTestResult::Title(TextDirection& dir) const {
   return String();
 }
 
-const AtomicString& HitTestResult::AltDisplayString() const {
+String HitTestResult::AltDisplayString() const {
   Node* inner_node_or_image_map_image = InnerNodeOrImageMapImage();
   if (!inner_node_or_image_map_image)
-    return g_null_atom;
+    return String();
 
   if (auto* image = DynamicTo<HTMLImageElement>(*inner_node_or_image_map_image))
     return image->FastGetAttribute(html_names::kAltAttr);
@@ -413,7 +445,7 @@ const AtomicString& HitTestResult::AltDisplayString() const {
   if (auto* input = DynamicTo<HTMLInputElement>(*inner_node_or_image_map_image))
     return input->Alt();
 
-  return g_null_atom;
+  return String();
 }
 
 Image* HitTestResult::GetImage() const {
@@ -421,22 +453,9 @@ Image* HitTestResult::GetImage() const {
 }
 
 Image* HitTestResult::GetImage(const Node* node) {
-  if (!node) {
-    return nullptr;
-  }
-  const LayoutObject* layout_object = node->GetLayoutObject();
-  if (!layout_object) {
-    return nullptr;
-  }
-  const LayoutImageResource* layout_image_resource = nullptr;
-  if (layout_object->IsImage()) {
-    layout_image_resource = To<LayoutImage>(layout_object)->ImageResource();
-  } else if (auto* svg_image = DynamicTo<LayoutSVGImage>(layout_object)) {
-    layout_image_resource = svg_image->ImageResource();
-  }
-  const ImageResourceContent* image_content =
-      layout_image_resource ? layout_image_resource->CachedImage() : nullptr;
-  if (image_content && !image_content->ErrorOccurred()) {
+  const ImageResourceContent* image_content = GetImageContent(node);
+  if (image_content && !image_content->ErrorOccurred() &&
+      image_content->HasImage()) {
     return image_content->GetImage();
   }
   return nullptr;
@@ -455,12 +474,17 @@ KURL HitTestResult::AbsoluteImageURL(const Node* node) {
   if (!node || !HasImageSourceURL(*node)) {
     return KURL();
   }
+  const ImageResourceContent* image_content = GetImageContent(node);
+  if (image_content && image_content->IsAutomaticUpgrade()) {
+    return image_content->Url();
+  }
+
   AtomicString url_string = To<Element>(*node).ImageSourceURL();
   if (url_string.empty()) {
     return KURL();
   }
   return node->GetDocument().CompleteURL(
-      StripLeadingAndTrailingHTMLSpaces(url_string));
+      StripLeadingAndTrailingHtmlSpaces(url_string));
 }
 
 KURL HitTestResult::AbsoluteImageURL() const {
@@ -476,10 +500,10 @@ KURL HitTestResult::AbsoluteMediaURL() const {
 MediaStreamDescriptor* HitTestResult::GetMediaStreamDescriptor() const {
   if (HTMLMediaElement* media_elt = MediaElement()) {
     auto variant = media_elt->GetSrcObjectVariant();
-    if (absl::holds_alternative<MediaStreamDescriptor*>(variant)) {
+    if (std::holds_alternative<MediaStreamDescriptor*>(variant)) {
       // It might be nullptr-valued variant, too, here, but we return nullptr
       // for that, regardless.
-      return absl::get<MediaStreamDescriptor*>(variant);
+      return std::get<MediaStreamDescriptor*>(variant);
     }
   }
   return nullptr;
@@ -488,10 +512,10 @@ MediaStreamDescriptor* HitTestResult::GetMediaStreamDescriptor() const {
 MediaSourceHandle* HitTestResult::GetMediaSourceHandle() const {
   if (HTMLMediaElement* media_elt = MediaElement()) {
     auto variant = media_elt->GetSrcObjectVariant();
-    if (absl::holds_alternative<MediaSourceHandle*>(variant)) {
+    if (std::holds_alternative<MediaSourceHandle*>(variant)) {
       // It might be a nullptr-valued MediaStreamDescriptor* variant, here, but
       // we return nullptr for that, regardless.
-      return absl::get<MediaSourceHandle*>(variant);
+      return std::get<MediaSourceHandle*>(variant);
     }
   }
   return nullptr;
@@ -549,7 +573,10 @@ bool HitTestResult::IsContentEditable() const {
 std::tuple<bool, ListBasedHitTestBehavior>
 HitTestResult::AddNodeToListBasedTestResultInternal(
     Node* node,
-    const HitTestLocation& location) {
+    const HitTestLocation& location,
+    const PhysicalRect* physical_rect,
+    const gfx::QuadF* quad,
+    const cc::Region* region) {
   // If not a list-based test, stop testing because the hit has been found.
   if (!GetHitTestRequest().ListBased())
     return std::make_tuple(false, kStopHitTesting);
@@ -563,13 +590,33 @@ HitTestResult::AddNodeToListBasedTestResultInternal(
     if (GetHitTestRequest().UseHitNodeCb()) {
       LocalFrameView::InvalidationDisallowedScope invalidation_disallowed(
           *node->GetDocument().View());
-      behavior = GetHitTestRequest().RunHitNodeCb(*node);
+      behavior =
+          GetHitTestRequest().RunHitNodeCb(*node, physical_rect, quad, region);
     }
     return std::make_tuple(false, behavior);
   }
 
   // The second argument will be ignored.
   return std::make_tuple(true, kContinueHitTesting);
+}
+
+const ImageResourceContent* HitTestResult::GetImageContent(const Node* node) {
+  if (!node) {
+    return nullptr;
+  }
+  const LayoutObject* layout_object = node->GetLayoutObject();
+  if (!layout_object) {
+    return nullptr;
+  }
+  const LayoutImageResource* layout_image_resource = nullptr;
+  if (const auto* layout_image = DynamicTo<LayoutImage>(layout_object)) {
+    layout_image_resource = layout_image->ImageResource();
+  } else if (const auto* svg_image = DynamicTo<LayoutSVGImage>(layout_object)) {
+    layout_image_resource = svg_image->ImageResource();
+  }
+  const ImageResourceContent* image_content =
+      layout_image_resource ? layout_image_resource->CachedImage() : nullptr;
+  return image_content;
 }
 
 ListBasedHitTestBehavior HitTestResult::AddNodeToListBasedTestResult(
@@ -579,7 +626,8 @@ ListBasedHitTestBehavior HitTestResult::AddNodeToListBasedTestResult(
   bool should_check_containment;
   ListBasedHitTestBehavior behavior;
   std::tie(should_check_containment, behavior) =
-      AddNodeToListBasedTestResultInternal(node, location);
+      AddNodeToListBasedTestResultInternal(node, location, &rect, nullptr,
+                                           nullptr);
   if (!should_check_containment)
     return behavior;
   return rect.Contains(location.BoundingBox()) ? kStopHitTesting
@@ -593,7 +641,8 @@ ListBasedHitTestBehavior HitTestResult::AddNodeToListBasedTestResult(
   bool should_check_containment;
   ListBasedHitTestBehavior behavior;
   std::tie(should_check_containment, behavior) =
-      AddNodeToListBasedTestResultInternal(node, location);
+      AddNodeToListBasedTestResultInternal(node, location, nullptr, &quad,
+                                           nullptr);
   if (!should_check_containment)
     return behavior;
   return quad.ContainsQuad(gfx::QuadF(gfx::RectF(location.BoundingBox())))
@@ -608,7 +657,8 @@ ListBasedHitTestBehavior HitTestResult::AddNodeToListBasedTestResult(
   bool should_check_containment;
   ListBasedHitTestBehavior behavior;
   std::tie(should_check_containment, behavior) =
-      AddNodeToListBasedTestResultInternal(node, location);
+      AddNodeToListBasedTestResultInternal(node, location, nullptr, nullptr,
+                                           &region);
   if (!should_check_containment)
     return behavior;
   return region.Contains(location.ToEnclosingRect()) ? kStopHitTesting

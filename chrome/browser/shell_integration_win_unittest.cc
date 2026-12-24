@@ -9,24 +9,35 @@
 #include <string>
 #include <vector>
 
+#include "base/base_paths.h"
+#include "base/base_paths_win.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/test/metrics/histogram_tester.h"
+#include "base/test/scoped_feature_list.h"
+#include "base/test/scoped_path_override.h"
 #include "base/test/test_shortcut_win.h"
 #include "base/win/scoped_com_initializer.h"
+#include "build/branding_buildflags.h"
 #include "chrome/browser/shell_integration.h"
 #include "chrome/browser/shortcuts/platform_util_win.h"
 #include "chrome/browser/web_applications/web_app_helpers.h"
 #include "chrome/common/chrome_constants.h"
 #include "chrome/common/chrome_paths_internal.h"
+#include "chrome/common/chrome_switches.h"
+#include "chrome/grit/branded_strings.h"
+#include "chrome/install_static/install_details.h"
 #include "chrome/install_static/install_util.h"
 #include "chrome/installer/util/install_util.h"
 #include "chrome/installer/util/shell_util.h"
 #include "chrome/installer/util/util_constants.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/base/l10n/l10n_util.h"
 
 namespace shell_integration {
 namespace win {
@@ -46,7 +57,7 @@ class ShellIntegrationWinMigrateShortcutTest : public testing::Test {
       const ShellIntegrationWinMigrateShortcutTest&) = delete;
 
  protected:
-  ShellIntegrationWinMigrateShortcutTest() {}
+  ShellIntegrationWinMigrateShortcutTest() = default;
 
   void SetUp() override {
     ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
@@ -117,14 +128,14 @@ class ShellIntegrationWinMigrateShortcutTest : public testing::Test {
     // Shortcut 1 points to chrome.exe and thus should be migrated.
     temp_properties.set_target(chrome_exe_);
     temp_properties.set_app_id(L"Dumbo");
-    temp_properties.set_dual_mode(false);
     ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
         temp_dir_.GetPath(), &temp_properties));
 
-    // Shortcut 2 points to chrome.exe, but already has the right appid and thus
-    // should only be migrated if dual_mode is desired.
+    // Shortcut 2 points to chrome.exe, and already has the right appid and
+    // source shortcut location.
     temp_properties.set_target(chrome_exe_);
     temp_properties.set_app_id(chrome_app_id_);
+    temp_properties.set_arguments(L"--source-shortcut-location=taskbar");
     ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
         temp_dir_.GetPath(), &temp_properties));
 
@@ -145,7 +156,7 @@ class ShellIntegrationWinMigrateShortcutTest : public testing::Test {
     ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
         temp_dir_.GetPath(), &temp_properties));
 
-    // Shortcut 5 doesn't have an app_id, nor is dual_mode even set; they should
+    // Shortcut 5 doesn't have an app_id, it should
     // be set as expected upon migration.
     temp_properties.set_target(chrome_exe_);
     ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
@@ -199,28 +210,36 @@ class ShellIntegrationWinMigrateShortcutTest : public testing::Test {
     ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
         temp_dir_.GetPath(), &temp_properties));
 
-    // Shortcut 11 points to chrome.exe, already has the right appid, and has
-    // dual_mode set and thus should only be migrated if dual_mode is being
-    // cleared.
-    temp_properties.set_target(chrome_exe_);
-    temp_properties.set_app_id(chrome_app_id_);
-    temp_properties.set_dual_mode(true);
-    ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
-        temp_dir_.GetPath(), &temp_properties));
-
-    // Shortcut 12 is similar to 11 but with dual_mode explicitly set to false.
-    temp_properties.set_target(chrome_exe_);
-    temp_properties.set_app_id(chrome_app_id_);
-    temp_properties.set_dual_mode(false);
-    ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
-        temp_dir_.GetPath(), &temp_properties));
-
-    // Shortcut 13 is like shortcut 1, but it's appid explicitly includes the
+    // Shortcut 11 is like shortcut 1, but it's appid explicitly includes the
     // default profile.
     std::wstring chrome_app_id_with_default_profile =
         chrome_app_id_ + L".Default";
     temp_properties.set_target(chrome_exe_);
     temp_properties.set_app_id(chrome_app_id_with_default_profile);
+    ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
+        temp_dir_.GetPath(), &temp_properties));
+
+    // Shortcut 12 already has the right appid, but is missing
+    // --source-shortcut-location=taskbar.
+    temp_properties.set_target(chrome_exe_);
+    temp_properties.set_app_id(chrome_app_id_);
+    ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
+        temp_dir_.GetPath(), &temp_properties));
+
+    // Shortcut 13 already has the right appid, but was pinned from the Start
+    // Menu and carries --source-shortcut-location=start-menu.
+    temp_properties.set_target(chrome_exe_);
+    temp_properties.set_app_id(chrome_app_id_);
+    temp_properties.set_arguments(L"--source-shortcut-location=start-menu");
+    ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
+        temp_dir_.GetPath(), &temp_properties));
+
+    // The Omnibox Everywhere window's AUMI does not depend on the launching
+    // executable, so chrome.exe-targeted Omnibox Everywhere shortcuts get it
+    // too.
+    temp_properties.set_target(chrome_exe_);
+    temp_properties.set_app_id(L"Dumbo");
+    temp_properties.set_arguments(L"--omnibox-everywhere");
     ASSERT_NO_FATAL_FAILURE(AddTestShortcutAndResetProperties(
         temp_dir_.GetPath(), &temp_properties));
   }
@@ -272,30 +291,56 @@ class ShellIntegrationWinMigrateShortcutTest : public testing::Test {
 
 }  // namespace
 
-TEST_F(ShellIntegrationWinMigrateShortcutTest, ClearDualModeAndAdjustAppIds) {
+TEST_F(ShellIntegrationWinMigrateShortcutTest, AdjustAppIds) {
   CreateShortcuts();
-  // 10 shortcuts should have their app id updated below and shortcut 11 should
-  // be migrated away from dual_mode for a total of 11 shortcuts migrated.
-  EXPECT_EQ(11,
+  // 13 shortcuts should have their app id or arguments updated below.
+  EXPECT_EQ(13,
             MigrateShortcutsInPathInternal(chrome_exe_, temp_dir_.GetPath()));
 
-  // Shortcut 1, 3, 4, 5, 6, 7, 8, 9, 10, and 13 should have had their app_id
-  //  fixed.
+  // Shortcut 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, and 14 should have had their
+  // app_id fixed, and shortcuts 1 and 3..14 should have
+  // --source-shortcut-location=taskbar.
   shortcuts_[1].properties.set_app_id(chrome_app_id_);
+  shortcuts_[1].properties.set_arguments(L"--source-shortcut-location=taskbar");
   shortcuts_[3].properties.set_app_id(chrome_app_id_);
+  shortcuts_[3].properties.set_arguments(L"--source-shortcut-location=taskbar");
   shortcuts_[4].properties.set_app_id(chrome_app_id_);
+  shortcuts_[4].properties.set_arguments(L"--source-shortcut-location=taskbar");
   shortcuts_[5].properties.set_app_id(chrome_app_id_);
+  shortcuts_[5].properties.set_arguments(L"--source-shortcut-location=taskbar");
   shortcuts_[6].properties.set_app_id(non_default_profile_chrome_app_id_);
+  shortcuts_[6].properties.set_arguments(
+      base::StrCat({shortcuts_[6].properties.arguments,
+                    L" --source-shortcut-location=taskbar"}));
   shortcuts_[7].properties.set_app_id(non_default_user_data_dir_chrome_app_id_);
+  shortcuts_[7].properties.set_arguments(
+      base::StrCat({shortcuts_[7].properties.arguments,
+                    L" --source-shortcut-location=taskbar"}));
   shortcuts_[8].properties.set_app_id(
       non_default_user_data_dir_and_profile_chrome_app_id_);
+  shortcuts_[8].properties.set_arguments(
+      base::StrCat({shortcuts_[8].properties.arguments,
+                    L" --source-shortcut-location=taskbar"}));
   shortcuts_[9].properties.set_app_id(extension_app_id_);
+  shortcuts_[9].properties.set_arguments(
+      base::StrCat({shortcuts_[9].properties.arguments,
+                    L" --source-shortcut-location=taskbar"}));
   shortcuts_[10].properties.set_app_id(non_default_profile_extension_app_id_);
-  shortcuts_[13].properties.set_app_id(chrome_app_id_);
-
-  // No shortcut should still have the dual_mode property.
-  for (size_t i = 0; i < shortcuts_.size(); ++i)
-    shortcuts_[i].properties.set_dual_mode(false);
+  shortcuts_[10].properties.set_arguments(
+      base::StrCat({shortcuts_[10].properties.arguments,
+                    L" --source-shortcut-location=taskbar"}));
+  shortcuts_[11].properties.set_app_id(chrome_app_id_);
+  shortcuts_[11].properties.set_arguments(
+      L"--source-shortcut-location=taskbar");
+  shortcuts_[12].properties.set_arguments(
+      L"--source-shortcut-location=taskbar");
+  shortcuts_[13].properties.set_arguments(
+      L"--source-shortcut-location=taskbar");
+  shortcuts_[14].properties.set_app_id(GetAppUserModelIdForApp(
+      chrome::kOmniboxEverywhereAppName, base::FilePath()));
+  shortcuts_[14].properties.set_arguments(
+      base::StrCat({shortcuts_[14].properties.arguments,
+                    L" --source-shortcut-location=taskbar"}));
 
   for (size_t i = 0; i < shortcuts_.size(); ++i) {
     SCOPED_TRACE(i);
@@ -307,8 +352,10 @@ TEST_F(ShellIntegrationWinMigrateShortcutTest, ClearDualModeAndAdjustAppIds) {
             MigrateShortcutsInPathInternal(chrome_exe_, temp_dir_.GetPath()));
 }
 
-// Test that chrome_proxy.exe shortcuts (PWA) have their app_id migrated
-// to not include the default profile name. This tests both shortcuts in the
+// Test that chrome_proxy.exe shortcuts (PWA) have their app_id migrated to not
+// include the default profile name, are tagged with
+// --source-shortcut-location=taskbar, and record
+// Windows.TaskbarShortcutMigrationCount. This tests both shortcuts in
 // DIR_TASKBAR_PINS and sub-directories of DIR_IMPLICIT_APP_SHORTCUTS.
 TEST_F(ShellIntegrationWinMigrateShortcutTest, MigrateChromeProxyTest) {
   // Create shortcut to chrome_proxy_exe in executable directory,
@@ -349,23 +396,77 @@ TEST_F(ShellIntegrationWinMigrateShortcutTest, MigrateChromeProxyTest) {
   ASSERT_NO_FATAL_FAILURE(
       AddTestShortcutAndResetProperties(temp_dir_.GetPath(), &temp_properties));
 
+  // Check that an Omnibox Everywhere chrome_proxy.exe shortcut has its AUMI
+  // migrated to the Omnibox Everywhere AppUserModelId rather than the main
+  // browser's app_id.
+  temp_properties.set_target(shortcuts::GetChromeProxyPath());
+  temp_properties.set_app_id(L"Dumbo5.Default");
+  temp_properties.set_arguments(L"--omnibox-everywhere");
+  ASSERT_NO_FATAL_FAILURE(
+      AddTestShortcutAndResetProperties(temp_dir_.GetPath(), &temp_properties));
+
+  base::HistogramTester histogram_tester;
   MigrateTaskbarPinsCallback(temp_dir_.GetPath(), temp_dir_.GetPath());
+  histogram_tester.ExpectUniqueSample("Windows.TaskbarShortcutMigrationCount",
+                                      5, 1);
+
   // Verify that the migrated shortcut in temp_dir_ does not contain the default
   // profile name.
   shortcuts_[0].properties.set_app_id(chrome_app_id_);
+  shortcuts_[0].properties.set_arguments(L"--source-shortcut-location=taskbar");
   base::win::ValidateShortcut(shortcuts_[0].path, shortcuts_[0].properties);
   // Verify that the migrated shortcut in temp_dir_sub does not contain the
   // default profile name.
   shortcuts_[1].properties.set_app_id(chrome_app_id_);
+  shortcuts_[1].properties.set_arguments(L"--source-shortcut-location=taskbar");
   base::win::ValidateShortcut(shortcuts_[1].path, shortcuts_[1].properties);
 
   shortcuts_[2].properties.set_app_id(extension_app_id_);
+  shortcuts_[2].properties.set_arguments(base::StrCat(
+      {L"--app-id=", extension_id_, L" --source-shortcut-location=taskbar"}));
   base::win::ValidateShortcut(shortcuts_[2].path, shortcuts_[2].properties);
 
   shortcuts_[3].properties.set_app_id(GetAppUserModelIdForApp(
       base::UTF8ToWide(web_app::GenerateApplicationNameFromURL(url)),
       base::FilePath()));
+  shortcuts_[3].properties.set_arguments(
+      L"--app=http://www.example.com/ --source-shortcut-location=taskbar");
   base::win::ValidateShortcut(shortcuts_[3].path, shortcuts_[3].properties);
+
+  shortcuts_[4].properties.set_app_id(GetAppUserModelIdForApp(
+      chrome::kOmniboxEverywhereAppName, base::FilePath()));
+  shortcuts_[4].properties.set_arguments(
+      L"--omnibox-everywhere --source-shortcut-location=taskbar");
+  base::win::ValidateShortcut(shortcuts_[4].path, shortcuts_[4].properties);
+
+  // A subsequent scan when all shortcuts are already migrated should record 0.
+  MigrateTaskbarPinsCallback(temp_dir_.GetPath(), temp_dir_.GetPath());
+  histogram_tester.ExpectBucketCount("Windows.TaskbarShortcutMigrationCount", 0,
+                                     1);
+}
+
+TEST_F(ShellIntegrationWinMigrateShortcutTest,
+       MigrateShortcutLocationFeatureDisabled) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kMigrateTaskbarShortcutLocation);
+
+  base::win::ShortcutProperties temp_properties;
+  temp_properties.set_target(chrome_exe_);
+  temp_properties.set_app_id(L"Dumbo");
+  ASSERT_NO_FATAL_FAILURE(
+      AddTestShortcutAndResetProperties(temp_dir_.GetPath(), &temp_properties));
+
+  temp_properties.set_target(chrome_exe_);
+  temp_properties.set_app_id(chrome_app_id_);
+  ASSERT_NO_FATAL_FAILURE(
+      AddTestShortcutAndResetProperties(temp_dir_.GetPath(), &temp_properties));
+
+  EXPECT_EQ(1,
+            MigrateShortcutsInPathInternal(chrome_exe_, temp_dir_.GetPath()));
+
+  shortcuts_[0].properties.set_app_id(chrome_app_id_);
+  base::win::ValidateShortcut(shortcuts_[0].path, shortcuts_[0].properties);
+  base::win::ValidateShortcut(shortcuts_[1].path, shortcuts_[1].properties);
 }
 
 // This test verifies that MigrateTaskbarPins does a case-insensitive
@@ -383,7 +484,115 @@ TEST_F(ShellIntegrationWinMigrateShortcutTest, MigrateMixedCaseDirTest) {
   // Verify that the shortcut was migrated, i.e., its app_id does not contain
   // the default profile name.
   shortcuts_[0].properties.set_app_id(chrome_app_id_);
+  shortcuts_[0].properties.set_arguments(L"--source-shortcut-location=taskbar");
   base::win::ValidateShortcut(shortcuts_[0].path, shortcuts_[0].properties);
+}
+
+TEST_F(ShellIntegrationWinMigrateShortcutTest,
+       MigrateStartMenuProfileShortcutsTest) {
+  base::ScopedPathOverride exe_override(base::FILE_EXE, chrome_exe_,
+                                        /*is_absolute=*/true, /*create=*/false);
+  const std::wstring product_name =
+      base::AsWString(l10n_util::GetStringUTF16(IDS_SHORT_PRODUCT_NAME));
+
+  // 1. Canonical profile shortcut pinned from Desktop to Start Menu.
+  const base::FilePath profile_shortcut_path = temp_dir_.GetPath().Append(
+      base::StrCat({L"Person 1 - ", product_name, installer::kLnkExt}));
+  base::win::ShortcutProperties profile_props;
+  profile_props.set_target(chrome_exe_);
+  profile_props.set_app_id(non_default_profile_chrome_app_id_);
+  profile_props.set_arguments(
+      base::StrCat({L"--profile-directory=", non_default_profile_,
+                    L" --source-shortcut-location=desktop"}));
+  ASSERT_TRUE(base::win::CreateOrUpdateShortcutLink(
+      profile_shortcut_path, profile_props,
+      base::win::ShortcutOperation::kCreateAlways));
+
+  // 2. Uniquified canonical profile shortcut ("Person 1 - Chrome (1).lnk").
+  const base::FilePath uniquified_profile_shortcut_path =
+      temp_dir_.GetPath().Append(base::StrCat(
+          {L"Person 1 - ", product_name, L" (1)", installer::kLnkExt}));
+  ASSERT_TRUE(base::win::CreateOrUpdateShortcutLink(
+      uniquified_profile_shortcut_path, profile_props,
+      base::win::ShortcutOperation::kCreateAlways));
+
+  // 3. Non-profile shortcut in Start Menu (e.g., main Chrome shortcut or
+  // third-party shortcut) should not be modified.
+  const base::FilePath main_shortcut_path =
+      temp_dir_.GetPath().Append(L"Google Chrome.lnk");
+  base::win::ShortcutProperties main_props;
+  main_props.set_target(chrome_exe_);
+  main_props.set_app_id(chrome_app_id_);
+  main_props.set_arguments(L"--source-shortcut-location=desktop");
+  ASSERT_TRUE(base::win::CreateOrUpdateShortcutLink(
+      main_shortcut_path, main_props,
+      base::win::ShortcutOperation::kCreateAlways));
+
+  // 4. Shortcut matching the profile filename pattern but missing
+  // --profile-directory should not be modified.
+  const base::FilePath fake_profile_shortcut_path = temp_dir_.GetPath().Append(
+      base::StrCat({L"Fake - ", product_name, installer::kLnkExt}));
+  ASSERT_TRUE(base::win::CreateOrUpdateShortcutLink(
+      fake_profile_shortcut_path, main_props,
+      base::win::ShortcutOperation::kCreateAlways));
+
+  base::HistogramTester histogram_tester;
+  MigrateTaskbarPinsCallback(/*pins_path=*/base::FilePath(),
+                             /*implicit_apps_path=*/base::FilePath(),
+                             /*start_menu_path=*/temp_dir_.GetPath());
+  histogram_tester.ExpectUniqueSample("Windows.TaskbarShortcutMigrationCount",
+                                      2, 1);
+
+  profile_props.set_arguments(
+      base::StrCat({L"--profile-directory=", non_default_profile_,
+                    L" --source-shortcut-location=start-menu"}));
+  base::win::ValidateShortcut(profile_shortcut_path, profile_props);
+  base::win::ValidateShortcut(uniquified_profile_shortcut_path, profile_props);
+  base::win::ValidateShortcut(main_shortcut_path, main_props);
+  base::win::ValidateShortcut(fake_profile_shortcut_path, main_props);
+
+  // Subsequent runs should not re-migrate already updated shortcuts.
+  MigrateTaskbarPinsCallback(/*pins_path=*/base::FilePath(),
+                             /*implicit_apps_path=*/base::FilePath(),
+                             /*start_menu_path=*/temp_dir_.GetPath());
+  histogram_tester.ExpectBucketCount("Windows.TaskbarShortcutMigrationCount", 0,
+                                     1);
+}
+
+TEST_F(ShellIntegrationWinMigrateShortcutTest, GetIsPinnedToTaskbar3StateTest) {
+  base::ScopedPathOverride exe_override(base::FILE_EXE, chrome_exe_,
+                                        /*is_absolute=*/true, /*create=*/false);
+  base::ScopedPathOverride taskbar_override(base::DIR_TASKBAR_PINS,
+                                            temp_dir_.GetPath());
+  base::ScopedPathOverride implicit_override(base::DIR_IMPLICIT_APP_SHORTCUTS,
+                                             temp_dir_sub_dir_.GetPath());
+
+  // 1. Initial state: No shortcuts exist -> kNotPinned.
+  EXPECT_EQ(IsPinnedToTaskbarResult::kNotPinned, GetIsPinnedToTaskbar3State());
+
+  // 2. Add chrome.exe shortcut to Taskbar directory.
+  base::win::ShortcutProperties chrome_props;
+  chrome_props.set_target(chrome_exe_);
+  ASSERT_TRUE(base::win::CreateOrUpdateShortcutLink(
+      temp_dir_.GetPath().Append(L"Chrome.lnk"), chrome_props,
+      base::win::ShortcutOperation::kCreateAlways));
+
+  EXPECT_NE(IsPinnedToTaskbarResult::kPinned, GetIsPinnedToTaskbar3State());
+}
+
+TEST_F(ShellIntegrationWinMigrateShortcutTest,
+       GetIsPinnedToTaskbar3StateFailuresTest) {
+  // Failure: Both taskbar and implicit app shortcut paths fail to resolve.
+  base::ScopedPathOverride exe_override(
+      base::FILE_EXE, chrome_exe_, /*is_absolute=*/true, /*create=*/false);
+  base::ScopedPathOverride taskbar_override(base::DIR_TASKBAR_PINS,
+                                            base::FilePath(),
+                                            /*should_skip_check=*/true);
+  base::ScopedPathOverride implicit_override(base::DIR_IMPLICIT_APP_SHORTCUTS,
+                                             base::FilePath(),
+                                             /*should_skip_check=*/true);
+
+  EXPECT_EQ(IsPinnedToTaskbarResult::kFailure, GetIsPinnedToTaskbar3State());
 }
 
 TEST(ShellIntegrationWinTest, GetAppModelIdForProfileTest) {
@@ -415,4 +624,23 @@ TEST(ShellIntegrationWinTest, GetAppModelIdForProfileTest) {
 }
 
 }  // namespace win
+
+#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+TEST(ShellIntegrationWinTest, GetDirectLaunchUrlScheme) {
+  std::string scheme = GetDirectLaunchUrlScheme();
+  // For branded builds, the scheme should either be "google-chrome"
+  // (primary install mode) or empty (secondary/side-by-side install modes)
+  // for security reasons.
+  if (install_static::InstallDetails::Get().is_primary_mode()) {
+    EXPECT_EQ(scheme, "google-chrome");
+  } else {
+    EXPECT_EQ(scheme, std::string());
+  }
+}
+#else  // !BUILDFLAG(GOOGLE_CHROME_BRANDING)
+TEST(ShellIntegrationWinTest, GetDirectLaunchUrlSchemeUnbranded) {
+  EXPECT_EQ("chromium", GetDirectLaunchUrlScheme());
+}
+#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+
 }  // namespace shell_integration

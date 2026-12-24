@@ -7,16 +7,23 @@
 #include <memory>
 #include <utility>
 
+#include "base/functional/bind.h"
+#include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "build/chromeos_buildflags.h"
 #include "chrome/browser/extensions/extension_tab_util.h"
-#include "chrome/browser/extensions/permissions/active_tab_permission_granter.h"
 #include "chrome/browser/extensions/tab_helper.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/tab_list/tab_list_interface.h"
+#include "components/keyed_service/content/browser_context_keyed_service_shutdown_notifier_factory.h"
+#include "components/keyed_service/core/keyed_service_shutdown_notifier.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/media_keys_listener_manager.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/event_router.h"
+#include "extensions/browser/extension_registry_factory.h"
+#include "extensions/browser/permissions/active_tab_permission_granter.h"
+#include "extensions/buildflags/buildflags.h"
 #include "extensions/common/command.h"
 #include "extensions/common/extension_id.h"
 #include "extensions/common/extension_set.h"
@@ -27,30 +34,117 @@
 #include "chrome/browser/ui/ash/media_client/media_client_impl.h"
 #endif
 
+static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
+
 namespace {
 
 const char kOnCommandEventName[] = "commands.onCommand";
+
+// Monitors for shutdown for both regular and incognito profiles.
+class ExtensionKeybindingRegistryShutdownNotifierFactory
+    : public BrowserContextKeyedServiceShutdownNotifierFactory {
+ public:
+  static ExtensionKeybindingRegistryShutdownNotifierFactory* GetInstance() {
+    static base::NoDestructor<
+        ExtensionKeybindingRegistryShutdownNotifierFactory>
+        instance;
+    return instance.get();
+  }
+
+ private:
+  friend class base::NoDestructor<
+      ExtensionKeybindingRegistryShutdownNotifierFactory>;
+
+  ExtensionKeybindingRegistryShutdownNotifierFactory()
+      : BrowserContextKeyedServiceShutdownNotifierFactory(
+            "ExtensionKeybindingRegistryShutdownNotifierFactory") {
+    DependsOn(extensions::ExtensionRegistryFactory::GetInstance());
+  }
+};
 
 }  // namespace
 
 namespace extensions {
 
+namespace {
+
+// Dispatches the `commands.onCommand` event for `command` to the extension
+// with `extension_id` (if the extension is still enabled).  `web_contents` is
+// the active tab (or null if there is no active tab).
+void DispatchCommandEvent(content::BrowserContext& browser_context,
+                          const ExtensionId& extension_id,
+                          const std::string& command,
+                          content::WebContents* web_contents) {
+  const Extension* extension = ExtensionRegistry::Get(&browser_context)
+                                   ->enabled_extensions()
+                                   .GetByID(extension_id);
+  if (!extension) {
+    return;
+  }
+
+  auto args = base::MakeRefCounted<EventArgs>();
+  args->data.Append(command);
+
+  base::Value tab_value;
+  if (web_contents) {
+    // The action APIs (browserAction, pageAction, action) are only available
+    // to privileged extension contexts. As such, we deterministically know
+    // that the right context type here is privileged.
+    constexpr mojom::ContextType context_type =
+        mojom::ContextType::kPrivilegedExtension;
+    ExtensionTabUtil::ScrubTabBehavior scrub_tab_behavior =
+        ExtensionTabUtil::GetScrubTabBehavior(extension, context_type,
+                                              web_contents);
+    tab_value = base::Value(ExtensionTabUtil::CreateTabObject(
+                                web_contents, scrub_tab_behavior, extension)
+                                .ToValue());
+  }
+  args->data.Append(std::move(tab_value));
+
+  auto event =
+      std::make_unique<Event>(events::COMMANDS_ON_COMMAND, kOnCommandEventName,
+                              std::move(args), &browser_context);
+  event->user_gesture = EventRouter::UserGestureState::kEnabled;
+  EventRouter::Get(&browser_context)
+      ->DispatchEventToExtension(extension_id, std::move(event));
+}
+
+}  // namespace
+
 ExtensionKeybindingRegistry::ExtensionKeybindingRegistry(
     content::BrowserContext* context,
-    ExtensionFilter extension_filter,
-    Delegate* delegate)
+    TabListInterface* tab_list_interface,
+    ExtensionFilter extension_filter)
     : browser_context_(context),
+      tab_list_interface_(tab_list_interface),
       extension_filter_(extension_filter),
-      delegate_(delegate),
       shortcut_handling_suspended_(false) {
   extension_registry_observation_.Observe(
       ExtensionRegistry::Get(browser_context_));
   command_service_observation_.Observe(CommandService::Get(browser_context_));
   media_keys_listener_ = ui::MediaKeysListener::Create(
       this, ui::MediaKeysListener::Scope::kFocused);
+
+  shutdown_subscription_ =
+      ExtensionKeybindingRegistryShutdownNotifierFactory::GetInstance()
+          ->Get(browser_context_)
+          ->Subscribe(base::BindRepeating(
+              &ExtensionKeybindingRegistry::Shutdown, base::Unretained(this)));
 }
 
-ExtensionKeybindingRegistry::~ExtensionKeybindingRegistry() {
+ExtensionKeybindingRegistry::~ExtensionKeybindingRegistry() = default;
+
+// static
+void ExtensionKeybindingRegistry::EnsureAssociatedFactoryBuilt() {
+  ExtensionKeybindingRegistryShutdownNotifierFactory::GetInstance();
+}
+
+void ExtensionKeybindingRegistry::Shutdown() {
+  extension_registry_observation_.Reset();
+  command_service_observation_.Reset();
+  media_keys_listener_.reset();
+  shutdown_subscription_ = {};
+  browser_context_ = nullptr;
 }
 
 void ExtensionKeybindingRegistry::SetShortcutHandlingSuspended(bool suspended) {
@@ -58,9 +152,50 @@ void ExtensionKeybindingRegistry::SetShortcutHandlingSuspended(bool suspended) {
   OnShortcutHandlingSuspended(suspended);
 }
 
+void ExtensionKeybindingRegistry::AddExtensionKeybindings(
+    const Extension* extension,
+    const std::string& command_name) {
+  // If in shutdown, do nothing.
+  if (!browser_context_) {
+    return;
+  }
+  // This object only handles named commands, not toolbar action execution.
+  if (ShouldIgnoreCommand(command_name)) {
+    return;
+  }
+
+  // Add all the active keybindings. On Desktop, `PopulateCommands()` doesn't
+  // add toolbar action executions (and hence returns `false`) because they are
+  // handled by the Views for each action.
+  ui::CommandMap commands;
+  if (!PopulateCommands(extension, &commands)) {
+    return;
+  }
+
+  for (auto& command : commands) {
+    if (!command_name.empty() &&
+        (command.second.command_name() != command_name)) {
+      continue;
+    }
+    const ui::Accelerator& accelerator = command.second.accelerator();
+
+    if (!IsAcceleratorRegistered(accelerator)) {
+      if (!RegisterAccelerator(accelerator, extension->id(),
+                               command.second.command_name())) {
+        continue;
+      }
+    }
+
+    AddEventTarget(accelerator, extension->id(), command.second.command_name());
+  }
+}
+
 void ExtensionKeybindingRegistry::RemoveExtensionKeybinding(
     const Extension* extension,
     const std::string& command_name) {
+  if (!browser_context_) {
+    return;
+  }
   bool any_media_keys_removed = false;
   auto it = event_targets_.begin();
   while (it != event_targets_.end()) {
@@ -77,9 +212,9 @@ void ExtensionKeybindingRegistry::RemoveExtensionKeybinding(
     auto old = it++;
     if (target_list.empty()) {
       // Let each platform-specific implementation get a chance to clean up.
-      RemoveExtensionKeybindingImpl(old->first, command_name);
+      UnregisterAccelerator(old->first);
 
-      if (Command::IsMediaKey(old->first)) {
+      if (old->first.IsMediaKey()) {
         any_media_keys_removed = true;
         if (media_keys_listener_)
           media_keys_listener_->StopWatchingMediaKey(old->first.key_code());
@@ -101,7 +236,7 @@ void ExtensionKeybindingRegistry::RemoveExtensionKeybinding(
             IsMediaKeysListenerManagerEnabled()) {
       content::MediaKeysListenerManager* media_keys_listener_manager =
           content::MediaKeysListenerManager::GetInstance();
-      DCHECK(media_keys_listener_manager);
+      CHECK(media_keys_listener_manager, base::NotFatalUntil::M161);
 
       media_keys_listener_manager->EnableInternalMediaKeyHandling();
     } else {
@@ -111,6 +246,11 @@ void ExtensionKeybindingRegistry::RemoveExtensionKeybinding(
 #endif
     }
   }
+}
+
+bool ExtensionKeybindingRegistry::ShouldIgnoreCommand(
+    const std::string& command) const {
+  return Command::IsActionRelatedCommand(command);
 }
 
 void ExtensionKeybindingRegistry::Init() {
@@ -125,10 +265,6 @@ void ExtensionKeybindingRegistry::Init() {
   }
 }
 
-bool ExtensionKeybindingRegistry::ShouldIgnoreCommand(
-    const std::string& command) const {
-  return Command::IsActionRelatedCommand(command);
-}
 
 bool ExtensionKeybindingRegistry::NotifyEventTargets(
     const ui::Accelerator& accelerator) {
@@ -137,55 +273,48 @@ bool ExtensionKeybindingRegistry::NotifyEventTargets(
 
 void ExtensionKeybindingRegistry::CommandExecuted(
     const ExtensionId& extension_id,
-    const std::string& command) {
+    const std::string& command,
+    const ui::Accelerator& accelerator) {
+  if (!browser_context_) {
+    return;
+  }
   const Extension* extension = ExtensionRegistry::Get(browser_context_)
                                    ->enabled_extensions()
                                    .GetByID(extension_id);
   if (!extension)
     return;
 
-  base::Value::List args;
-  args.Append(command);
-
-  base::Value tab_value;
-  if (delegate_) {
-    content::WebContents* web_contents =
-        delegate_->GetWebContentsForExtension();
-    // Grant before sending the event so that the permission is granted before
-    // the extension acts on the command. NOTE: The Global Commands handler does
-    // not set the delegate as it deals only with named commands (not
-    // page/browser actions that are associated with the current page directly).
-    ActiveTabPermissionGranter* granter =
-        web_contents ? TabHelper::FromWebContents(web_contents)
-                           ->active_tab_permission_granter()
-                     : nullptr;
-    if (granter) {
-      granter->GrantIfRequested(extension);
-    }
-
-    if (web_contents) {
-      // The action APIs (browserAction, pageAction, action) are only available
-      // to privileged extension contexts. As such, we deterministically know
-      // that the right context type here is privileged.
-      constexpr mojom::ContextType context_type =
-          mojom::ContextType::kPrivilegedExtension;
-      ExtensionTabUtil::ScrubTabBehavior scrub_tab_behavior =
-          ExtensionTabUtil::GetScrubTabBehavior(extension, context_type,
-                                                web_contents);
-      tab_value = base::Value(ExtensionTabUtil::CreateTabObject(
-                                  web_contents, scrub_tab_behavior, extension)
-                                  .ToValue());
-    }
+  content::WebContents* web_contents = nullptr;
+  if (tab_list_interface_) {
+    auto* active_tab = tab_list_interface_->GetActiveTab();
+    web_contents = active_tab ? active_tab->GetContents() : nullptr;
   }
 
-  args.Append(std::move(tab_value));
-
-  auto event =
-      std::make_unique<Event>(events::COMMANDS_ON_COMMAND, kOnCommandEventName,
-                              std::move(args), browser_context_);
-  event->user_gesture = EventRouter::USER_GESTURE_ENABLED;
-  EventRouter::Get(browser_context_)
-      ->DispatchEventToExtension(extension_id, std::move(event));
+  // Grant before sending the event so that the permission is granted before
+  // the extension acts on the command. NOTE: The Global Commands handler does
+  // not set the TabListInterface as it deals only with named commands (not
+  // page/browser actions that are associated with the current page directly).
+  ActiveTabPermissionGranter* granter =
+      web_contents && !accelerator.IsMediaKey()
+          ? ActiveTabPermissionGranter::FromWebContents(web_contents)
+          : nullptr;
+  if (!granter) {
+    DispatchCommandEvent(*browser_context_, extension_id, command,
+                         web_contents);
+    return;
+  }
+  granter->GrantIfRequested(
+      extension,
+      base::BindOnce(
+          [](base::WeakPtr<content::WebContents> web_contents,
+             const ExtensionId& extension_id, const std::string& command) {
+            if (!web_contents) {
+              return;
+            }
+            DispatchCommandEvent(*web_contents->GetBrowserContext(),
+                                 extension_id, command, web_contents.get());
+          },
+          web_contents->GetWeakPtr(), extension_id, command));
 }
 
 bool ExtensionKeybindingRegistry::IsAcceleratorRegistered(
@@ -201,7 +330,9 @@ void ExtensionKeybindingRegistry::AddEventTarget(
       std::make_pair(extension_id, command_name));
   // Shortcuts except media keys have only one target in the list. See comment
   // about |event_targets_|.
-  if (!Command::IsMediaKey(accelerator)) {
+  if (!accelerator.IsMediaKey()) {
+    // TODO(crbug.com/571680756): CHECK-exclusion: Convert to a CHECK once we
+    // are confident it won't be triggered.
     DCHECK_EQ(1u, event_targets_[accelerator].size());
   } else {
     if (media_keys_listener_)
@@ -213,7 +344,7 @@ void ExtensionKeybindingRegistry::AddEventTarget(
             IsMediaKeysListenerManagerEnabled()) {
       content::MediaKeysListenerManager* media_keys_listener_manager =
           content::MediaKeysListenerManager::GetInstance();
-      DCHECK(media_keys_listener_manager);
+      CHECK(media_keys_listener_manager, base::NotFatalUntil::M161);
 
       media_keys_listener_manager->DisableInternalMediaKeyHandling();
     } else {
@@ -233,7 +364,7 @@ bool ExtensionKeybindingRegistry::GetFirstTarget(
   if (targets == event_targets_.end())
     return false;
 
-  DCHECK(!targets->second.empty());
+  CHECK(!targets->second.empty(), base::NotFatalUntil::M161);
   auto first_target = targets->second.begin();
   *extension_id = first_target->first;
   *command_name = first_target->second;
@@ -247,6 +378,9 @@ bool ExtensionKeybindingRegistry::IsEventTargetsEmpty() const {
 void ExtensionKeybindingRegistry::OnExtensionLoaded(
     content::BrowserContext* browser_context,
     const Extension* extension) {
+  if (!browser_context_) {
+    return;
+  }
   if (ExtensionMatchesFilter(extension))
     AddExtensionKeybindings(extension, std::string());
 }
@@ -255,13 +389,19 @@ void ExtensionKeybindingRegistry::OnExtensionUnloaded(
     content::BrowserContext* browser_context,
     const Extension* extension,
     UnloadedExtensionReason reason) {
+  if (!browser_context_) {
+    return;
+  }
   if (ExtensionMatchesFilter(extension))
     RemoveExtensionKeybinding(extension, std::string());
 }
 
 void ExtensionKeybindingRegistry::OnExtensionCommandAdded(
     const ExtensionId& extension_id,
-    const Command& command) {
+    const std::string& command_name) {
+  if (!browser_context_) {
+    return;
+  }
   const Extension* extension = ExtensionRegistry::Get(browser_context_)
                                    ->enabled_extensions()
                                    .GetByID(extension_id);
@@ -277,12 +417,15 @@ void ExtensionKeybindingRegistry::OnExtensionCommandAdded(
   if (extension->location() == mojom::ManifestLocation::kComponent)
     return;
 
-  AddExtensionKeybindings(extension, command.command_name());
+  AddExtensionKeybindings(extension, command_name);
 }
 
 void ExtensionKeybindingRegistry::OnExtensionCommandRemoved(
     const ExtensionId& extension_id,
-    const Command& command) {
+    const std::string& command_name) {
+  if (!browser_context_) {
+    return;
+  }
   const Extension* extension = ExtensionRegistry::Get(browser_context_)
                                    ->enabled_extensions()
                                    .GetByID(extension_id);
@@ -292,7 +435,7 @@ void ExtensionKeybindingRegistry::OnExtensionCommandRemoved(
   if (!extension || !ExtensionMatchesFilter(extension))
     return;
 
-  RemoveExtensionKeybinding(extension, command.command_name());
+  RemoveExtensionKeybinding(extension, command_name);
 }
 
 void ExtensionKeybindingRegistry::OnCommandServiceDestroying() {
@@ -319,6 +462,9 @@ bool ExtensionKeybindingRegistry::ExtensionMatchesFilter(
 bool ExtensionKeybindingRegistry::ExecuteCommands(
     const ui::Accelerator& accelerator,
     const ExtensionId& extension_id) {
+  if (!browser_context_) {
+    return false;
+  }
   auto targets = event_targets_.find(accelerator);
   if (targets == event_targets_.end() || targets->second.empty())
     return false;
@@ -332,7 +478,7 @@ bool ExtensionKeybindingRegistry::ExecuteCommands(
     }
 
     if (extension_id.empty() || it->first == extension_id) {
-      CommandExecuted(it->first, it->second);
+      CommandExecuted(it->first, it->second, accelerator);
       executed = true;
     }
   }
@@ -342,8 +488,9 @@ bool ExtensionKeybindingRegistry::ExecuteCommands(
 
 bool ExtensionKeybindingRegistry::IsListeningToAnyMediaKeys() const {
   for (const auto& accelerator_target : event_targets_) {
-    if (Command::IsMediaKey(accelerator_target.first))
+    if (accelerator_target.first.IsMediaKey()) {
       return true;
+    }
   }
   return false;
 }

@@ -25,7 +25,9 @@
 
 #include "third_party/blink/renderer/core/css/css_crossfade_value.h"
 
+#include "third_party/blink/renderer/core/css/resolver/style_resolver_state.h"
 #include "third_party/blink/renderer/core/loader/resource/image_resource_observer.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
 
 namespace blink {
@@ -72,11 +74,13 @@ String CSSCrossfadeValue::CustomCSSText() const {
   return result.ReleaseString();
 }
 
-bool CSSCrossfadeValue::HasFailedOrCanceledSubresources() const {
+bool CSSCrossfadeValue::HasFailedOrCanceledSubresources(
+    ResourceFetcher* fetcher) const {
   return std::any_of(
       image_and_percentages_.begin(), image_and_percentages_.end(),
-      [](const auto& image_and_percent) {
-        return image_and_percent.first->HasFailedOrCanceledSubresources();
+      [fetcher](const auto& image_and_percent) {
+        return image_and_percent.first->HasFailedOrCanceledSubresources(
+            fetcher);
       });
 }
 
@@ -105,9 +109,13 @@ class CSSCrossfadeValue::ObserverProxy final
 
   void ImageChanged(ImageResourceContent*,
                     CanDeferInvalidation defer) override {
-    for (const ImageResourceObserver* const_observer : Clients().Keys()) {
-      auto* observer = const_cast<ImageResourceObserver*>(const_observer);
-      observer->ImageChanged(static_cast<WrappedImagePtr>(owner_), defer);
+    HeapVector<Member<const ImageResourceObserver>> observers(Clients().Keys());
+    for (const ImageResourceObserver* observer : observers) {
+      if (!Clients().Contains(observer)) {
+        continue;
+      }
+      const_cast<ImageResourceObserver*>(observer)->ImageChanged(
+          static_cast<WrappedImagePtr>(owner_), defer);
     }
   }
 
@@ -150,6 +158,52 @@ ImageResourceObserver* CSSCrossfadeValue::GetObserverProxy() {
     observer_proxy_ = MakeGarbageCollected<ObserverProxy>(this);
   }
   return observer_proxy_.Get();
+}
+
+CSSCrossfadeValue* CSSCrossfadeValue::ResolveValuesAndCreateCopyIfNeeded(
+    const StyleResolverState& state) const {
+  HeapVector<std::pair<Member<CSSValue>, Member<CSSPrimitiveValue>>>
+      image_and_percentages(image_and_percentages_);
+  bool values_changed = false;
+  for (auto& img_percent : image_and_percentages) {
+    CSSValue* image_value = &state.ResolveGradients(*img_percent.first);
+    if (image_value != img_percent.first) {
+      img_percent.first = image_value;
+      values_changed = true;
+    }
+  }
+  if (!values_changed) {
+    return nullptr;
+  }
+  return MakeGarbageCollected<cssvalue::CSSCrossfadeValue>(
+      is_prefixed_variant_, std::move(image_and_percentages));
+}
+
+const CSSCrossfadeValue& CSSCrossfadeValue::ResolveValuesIfNeeded(
+    const StyleResolverState& state) const {
+  if (CSSCrossfadeValue* resolved =
+          CSSCrossfadeValue::ResolveValuesAndCreateCopyIfNeeded(state)) {
+    return *resolved;
+  }
+  return *this;
+}
+
+CSSCrossfadeValue& CSSCrossfadeValue::ResolveValuesIfNeeded(
+    const StyleResolverState& state) {
+  if (CSSCrossfadeValue* resolved =
+          CSSCrossfadeValue::ResolveValuesAndCreateCopyIfNeeded(state)) {
+    return *resolved;
+  }
+  return *this;
+}
+
+bool CSSCrossfadeValue::HasRandomFunctions() const {
+  for (auto& img_percent : image_and_percentages_) {
+    if (img_percent.second->HasRandomFunctions()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void CSSCrossfadeValue::TraceAfterDispatch(Visitor* visitor) const {

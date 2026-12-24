@@ -4,18 +4,23 @@
 
 #include "third_party/blink/renderer/core/frame/local_frame_mojo_handler.h"
 
+#include "base/command_line.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/time/time.h"
+#include "base/unguessable_token.h"
 #include "build/build_config.h"
-#include "cc/input/browser_controls_offset_tags_info.h"
+#include "cc/input/browser_controls_offset_tag_modifications.h"
+#include "partition_alloc/oom.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
+#include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/blink/public/common/chrome_debug_urls.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/frame/frame_owner_element_type.h"
 #include "third_party/blink/public/common/page_state/page_state.h"
+#include "third_party/blink/public/common/switches.h"
 #include "third_party/blink/public/mojom/devtools/console_message.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/frame_owner_properties.mojom-blink.h"
@@ -32,6 +37,7 @@
 #include "third_party/blink/renderer/bindings/core/v8/script_evaluation_result.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_function.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_fullscreen_options.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_oom.h"
 #include "third_party/blink/renderer/core/dom/element_traversal.h"
 #include "third_party/blink/renderer/core/dom/focus_params.h"
 #include "third_party/blink/renderer/core/dom/ignore_opens_during_unload_count_incrementer.h"
@@ -41,6 +47,8 @@
 #include "third_party/blink/renderer/core/exported/web_plugin_container_impl.h"
 #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
 #include "third_party/blink/renderer/core/frame/frame_console.h"
+#include "third_party/blink/renderer/core/frame/frame_owner.h"
+#include "third_party/blink/renderer/core/frame/frame_swap_scope.h"
 #include "third_party/blink/renderer/core/frame/intervention.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
@@ -53,6 +61,7 @@
 #include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
 #include "third_party/blink/renderer/core/html/html_element.h"
 #include "third_party/blink/renderer/core/html/html_embed_element.h"
+#include "third_party/blink/renderer/core/html/html_frame_owner_element.h"
 #include "third_party/blink/renderer/core/html/html_link_element.h"
 #include "third_party/blink/renderer/core/html/html_meta_element.h"
 #include "third_party/blink/renderer/core/html/html_object_element.h"
@@ -69,11 +78,17 @@
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/paint/timing/paint_timing.h"
 #include "third_party/blink/renderer/core/script/classic_script.h"
+#include "third_party/blink/renderer/core/script_tools/model_context.h"
+#include "third_party/blink/renderer/core/script_tools/model_context_supplement.h"
 #include "third_party/blink/renderer/core/timing/dom_window_performance.h"
 #include "third_party/blink/renderer/core/view_transition/page_swap_event.h"
+#include "third_party/blink/renderer/core/view_transition/view_transition_skip_reason.h"
 #include "third_party/blink/renderer/core/view_transition/view_transition_supplement.h"
+#include "third_party/blink/renderer/core/workers/worker_backing_thread.h"
 #include "third_party/blink/renderer/platform/loader/fetch/resource_timing_utils.h"
+#include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
 #include "third_party/blink/renderer/platform/widget/frame_widget.h"
+#include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 
 #if BUILDFLAG(IS_MAC)
 #include "base/apple/foundation_util.h"
@@ -126,7 +141,7 @@ base::Value GetJavaScriptExecutionResult(v8::Local<v8::Value> result,
 v8::MaybeLocal<v8::Value> GetProperty(v8::Local<v8::Context> context,
                                       v8::Local<v8::Value> object,
                                       const String& name) {
-  v8::Isolate* isolate = context->GetIsolate();
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
   v8::Local<v8::String> name_str = V8String(isolate, name);
   v8::Local<v8::Object> object_obj;
   if (!object->ToObject(context).ToLocal(&object_obj)) {
@@ -138,12 +153,12 @@ v8::MaybeLocal<v8::Value> GetProperty(v8::Local<v8::Context> context,
 v8::MaybeLocal<v8::Value> CallMethodOnFrame(LocalFrame* local_frame,
                                             const String& object_name,
                                             const String& method_name,
-                                            base::Value::List arguments,
+                                            base::ListValue arguments,
                                             WebV8ValueConverter* converter) {
   v8::Local<v8::Context> context = MainWorldScriptContext(local_frame);
 
   v8::Context::Scope context_scope(context);
-  v8::LocalVector<v8::Value> args(context->GetIsolate());
+  v8::LocalVector<v8::Value> args(v8::Isolate::GetCurrent());
   for (const auto& argument : arguments) {
     args.push_back(converter->ToV8Value(argument, context));
   }
@@ -291,6 +306,13 @@ class JavaScriptExecuteRequestForTestsHandler
   LocalFrameMojoHandler::JavaScriptExecuteRequestForTestsCallback callback_;
 };
 
+NOINLINE void SimulateBlinkWorkerOOM(
+    std::unique_ptr<WorkerBackingThread> worker_thread) {
+  CHECK(!IsMainThread());
+  CHECK(worker_thread->BackingThread().IsCurrentThread());
+  OOM_CRASH(0);
+}
+
 }  // namespace
 
 ActiveURLMessageFilter::~ActiveURLMessageFilter() {
@@ -326,8 +348,8 @@ LocalFrameMojoHandler::LocalFrameMojoHandler(blink::LocalFrame& frame)
       back_forward_cache_controller_host_remote_.BindNewEndpointAndPassReceiver(
           frame.GetTaskRunner(TaskType::kInternalDefault)));
 #if BUILDFLAG(IS_MAC)
-  // It should be bound before accessing TextInputHost which is the interface to
-  // respond to GetCharacterIndexAtPoint.
+  // It should be bound before accessing text_input_host_ which is the interface
+  // to respond to GetCharacterIndexAtPoint and GetFirstRectForRange.
   frame.GetBrowserInterfaceBroker().GetInterface(
       text_input_host_.BindNewPipeAndPassReceiver(
           frame.GetTaskRunner(TaskType::kInternalDefault)));
@@ -343,10 +365,13 @@ LocalFrameMojoHandler::LocalFrameMojoHandler(blink::LocalFrame& frame)
 
   auto* registry = frame.GetInterfaceRegistry();
   registry->AddAssociatedInterface(
-      WTF::BindRepeating(&LocalFrameMojoHandler::BindToLocalFrameReceiver,
-                         WrapWeakPersistent(this)));
-  registry->AddAssociatedInterface(WTF::BindRepeating(
-      &LocalFrameMojoHandler::BindFullscreenVideoElementReceiver,
+      BindRepeating(&LocalFrameMojoHandler::BindToLocalFrameReceiver,
+                    WrapWeakPersistent(this)));
+  registry->AddAssociatedInterface(
+      BindRepeating(&LocalFrameMojoHandler::BindFullscreenVideoElementReceiver,
+                    WrapWeakPersistent(this)));
+  registry->AddAssociatedInterface(BindRepeating(
+      &LocalFrameMojoHandler::BindOutsideContextCSPViolationReporterReceiver,
       WrapWeakPersistent(this)));
 }
 
@@ -363,13 +388,14 @@ void LocalFrameMojoHandler::Trace(Visitor* visitor) const {
   visitor->Trace(local_frame_receiver_);
   visitor->Trace(main_frame_receiver_);
   visitor->Trace(fullscreen_video_receiver_);
+  visitor->Trace(outside_context_csp_violation_reporter_receiver_);
   visitor->Trace(device_posture_receiver_);
 }
 
 void LocalFrameMojoHandler::WasAttachedAsLocalMainFrame() {
   frame_->GetInterfaceRegistry()->AddAssociatedInterface(
-      WTF::BindRepeating(&LocalFrameMojoHandler::BindToMainFrameReceiver,
-                         WrapWeakPersistent(this)));
+      BindRepeating(&LocalFrameMojoHandler::BindToMainFrameReceiver,
+                    WrapWeakPersistent(this)));
 }
 
 void LocalFrameMojoHandler::DidDetachFrame() {
@@ -377,6 +403,7 @@ void LocalFrameMojoHandler::DidDetachFrame() {
   // automatically reset on context destruction.
   local_frame_receiver_.reset();
   main_frame_receiver_.reset();
+  outside_context_csp_violation_reporter_receiver_.reset();
   // TODO(tkent): Should we reset other receivers?
 }
 
@@ -384,27 +411,16 @@ void LocalFrameMojoHandler::ClosePageForTesting() {
   ClosePage(base::DoNothing());
 }
 
+void LocalFrameMojoHandler::FlushLocalFrameHostForTesting() {
+  if (local_frame_host_remote_.is_bound()) {
+    local_frame_host_remote_.FlushForTesting();
+  }
+}
+
 mojom::blink::BackForwardCacheControllerHost&
 LocalFrameMojoHandler::BackForwardCacheControllerHostRemote() {
   return *back_forward_cache_controller_host_remote_.get();
 }
-
-#if BUILDFLAG(IS_MAC)
-mojom::blink::TextInputHost& LocalFrameMojoHandler::TextInputHost() {
-  DCHECK(text_input_host_.is_bound());
-  return *text_input_host_.get();
-}
-
-void LocalFrameMojoHandler::ResetTextInputHostForTesting() {
-  text_input_host_.reset();
-}
-
-void LocalFrameMojoHandler::RebindTextInputHostForTesting() {
-  frame_->GetBrowserInterfaceBroker().GetInterface(
-      text_input_host_.BindNewPipeAndPassReceiver(
-          frame_->GetTaskRunner(TaskType::kInternalDefault)));
-}
-#endif
 
 mojom::blink::ReportingServiceProxy* LocalFrameMojoHandler::ReportingService() {
   if (!reporting_service_.is_bound()) {
@@ -441,22 +457,17 @@ mojom::blink::DevicePostureType LocalFrameMojoHandler::GetDevicePosture() {
     return current_device_posture_;
   }
 
+  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+          blink::switches::kTopChromeWebUI) &&
+      base::FeatureList::IsEnabled(features::kWebUIBypassMojoConnections)) {
+    return current_device_posture_;
+  }
+
   auto task_runner = frame_->GetTaskRunner(TaskType::kInternalDefault);
   DevicePostureProvider()->AddListenerAndGetCurrentPosture(
       device_posture_receiver_.BindNewPipeAndPassRemote(task_runner),
-      WTF::BindOnce(&LocalFrameMojoHandler::OnPostureChanged,
-                    WrapPersistent(this)));
+      BindOnce(&LocalFrameMojoHandler::OnPostureChanged, WrapPersistent(this)));
   return current_device_posture_;
-}
-
-void LocalFrameMojoHandler::OverrideDevicePostureForEmulation(
-    mojom::blink::DevicePostureType device_posture_param) {
-  DevicePostureProvider()->OverrideDevicePostureForEmulation(
-      device_posture_param);
-}
-
-void LocalFrameMojoHandler::DisableDevicePostureOverrideForEmulation() {
-  DevicePostureProvider()->DisableDevicePostureOverrideForEmulation();
 }
 
 Page* LocalFrameMojoHandler::GetPage() const {
@@ -505,6 +516,19 @@ void LocalFrameMojoHandler::BindFullscreenVideoElementReceiver(
       std::make_unique<ActiveURLMessageFilter>(frame_));
 }
 
+void LocalFrameMojoHandler::BindOutsideContextCSPViolationReporterReceiver(
+    mojo::PendingAssociatedReceiver<
+        mojom::blink::OutsideContextCSPViolationReporter> receiver) {
+  if (frame_->IsDetached()) {
+    return;
+  }
+
+  outside_context_csp_violation_reporter_receiver_.Bind(
+      std::move(receiver), frame_->GetTaskRunner(TaskType::kNetworking));
+  outside_context_csp_violation_reporter_receiver_.SetFilter(
+      std::make_unique<ActiveURLMessageFilter>(frame_));
+}
+
 void LocalFrameMojoHandler::GetTextSurroundingSelection(
     uint32_t max_length,
     GetTextSurroundingSelectionCallback callback) {
@@ -514,8 +538,9 @@ void LocalFrameMojoHandler::GetTextSurroundingSelection(
   // |frame_->SelectionRange().IsNull()|, in other words, if there was no
   // selection.
   if (surrounding_text.IsEmpty()) {
-    // Don't use WTF::String's default constructor so that we make sure that we
-    // always send a valid empty string over the wire instead of a null pointer.
+    // Don't use blink::String's default constructor so that we make sure that
+    // we always send a valid empty string over the wire instead of a null
+    // pointer.
     std::move(callback).Run(g_empty_string, 0, 0);
     return;
   }
@@ -525,9 +550,46 @@ void LocalFrameMojoHandler::GetTextSurroundingSelection(
                           surrounding_text.EndOffsetInTextContent());
 }
 
-void LocalFrameMojoHandler::SendInterventionReport(const String& id,
-                                                   const String& message) {
-  Intervention::GenerateReport(frame_, id, message);
+void LocalFrameMojoHandler::SendInterventionReport(
+    const String& id,
+    const String& message,
+    const std::optional<FrameToken>& child_frame_token) {
+  if (!child_frame_token) {
+    Intervention::GenerateReport(frame_, id, message);
+    return;
+  }
+
+  // If the intervention report pertains to a child frame, append details about
+  // the child frame to the message.
+  if (auto* child_frame = Frame::ResolveFrame(child_frame_token.value())) {
+    auto* child_frame_owner = To<HTMLFrameOwnerElement>(child_frame->Owner());
+    CHECK(child_frame_owner);
+
+    const AtomicString& src_value =
+        child_frame_owner->FastGetAttribute(html_names::kSrcAttr);
+    KURL url = child_frame_owner->GetDocument().CompleteURL(src_value);
+
+    // Any URLs in the report should strip the username, password, and fragment.
+    // https://w3c.github.io/reporting/#capability-urls
+    String sanitized_url = url.StrippedForUseAsReferrer();
+
+    StringBuilder builder;
+    builder.Append(message);
+    builder.Append(" (id=");
+    builder.Append(child_frame_owner->GetIdAttribute());
+    builder.Append(";url=");
+    builder.Append(sanitized_url);
+    builder.Append(")");
+
+    Intervention::GenerateReport(frame_, id, builder.ReleaseString());
+  }
+}
+
+void LocalFrameMojoHandler::UpdateChildFrameToVideoAd(
+    const FrameToken& child_frame_token) {
+  if (auto* child_frame = Frame::ResolveFrame(child_frame_token)) {
+    To<HTMLFrameOwnerElement>(child_frame->Owner())->UpdateToVideoAd();
+  }
 }
 
 void LocalFrameMojoHandler::SetFrameOwnerProperties(
@@ -567,12 +629,16 @@ void LocalFrameMojoHandler::NotifyVirtualKeyboardOverlayRect(
                         keyboard_rect.width() / scale_factor,
                         keyboard_rect.height() / scale_factor);
 
-  frame_->NotifyVirtualKeyboardOverlayRectObservers(scaled_rect);
+  frame_->SetVirtualKeyboardOverlayGeometry(scaled_rect);
+}
+
+void LocalFrameMojoHandler::ShowInterestInElement(int nodeID) {
+  frame_->ShowInterestInElement(nodeID);
 }
 
 void LocalFrameMojoHandler::AddMessageToConsole(
     mojom::blink::ConsoleMessageLevel level,
-    const WTF::String& message,
+    const String& message,
     bool discard_duplicates) {
   GetDocument()->AddConsoleMessage(
       MakeGarbageCollected<ConsoleMessage>(
@@ -581,7 +647,13 @@ void LocalFrameMojoHandler::AddMessageToConsole(
 }
 
 void LocalFrameMojoHandler::SwapInImmediately() {
-  frame_->SwapIn();
+  {
+    FrameSwapScope frame_swap_scope(frame_->Owner());
+    if (!frame_->SwapIn()) {
+      return;
+    }
+    frame_->AttachViewToOwner();
+  }
   // Normally, this happens as part of committing a cross-Document navigation.
   // However, there is no navigation being committed here. Instead, the browser
   // navigation code is optimistically early-swapping in this frame to replace a
@@ -669,19 +741,24 @@ void LocalFrameMojoHandler::RenderFallbackContent() {
 }
 
 void LocalFrameMojoHandler::BeforeUnload(bool is_reload,
+                                         bool force_to_proceed,
                                          BeforeUnloadCallback callback) {
   base::TimeTicks before_unload_start_time = base::TimeTicks::Now();
-
+  base::TimeTicks before_unload_dialog_opened_time;
+  base::TimeTicks before_unload_dialog_closed_time;
   // This will execute the BeforeUnload event in this frame and all of its
   // local descendant frames, including children of remote frames.  The browser
   // process will send separate IPCs to dispatch beforeunload in any
   // out-of-process child frames.
-  bool proceed = frame_->Loader().ShouldClose(is_reload);
+  bool proceed = frame_->Loader().ShouldClose(is_reload, force_to_proceed,
+                                              before_unload_dialog_opened_time,
+                                              before_unload_dialog_closed_time);
 
   DCHECK(!callback.is_null());
   base::TimeTicks before_unload_end_time = base::TimeTicks::Now();
-  std::move(callback).Run(proceed, before_unload_start_time,
-                          before_unload_end_time);
+  std::move(callback).Run(
+      proceed, before_unload_start_time, before_unload_end_time,
+      before_unload_dialog_opened_time, before_unload_dialog_closed_time);
 }
 
 void LocalFrameMojoHandler::MediaPlayerActionAt(
@@ -731,8 +808,8 @@ void LocalFrameMojoHandler::AdvanceFocusForIME(
     return;
 
   Element* next_element =
-      GetPage()->GetFocusController().NextFocusableElementForImeAndAutofill(
-          element, focus_type);
+      GetPage()->GetFocusController().NextFocusableElementForIme(element,
+                                                                 focus_type);
   if (!next_element)
     return;
 
@@ -740,31 +817,24 @@ void LocalFrameMojoHandler::AdvanceFocusForIME(
   next_element->Focus(FocusParams(FocusTrigger::kUserGesture));
 }
 
-void LocalFrameMojoHandler::ReportContentSecurityPolicyViolation(
-    network::mojom::blink::CSPViolationPtr violation) {
-  auto source_location = std::make_unique<SourceLocation>(
-      violation->source_location->url, String(),
-      violation->source_location->line, violation->source_location->column,
-      nullptr);
+bool LocalFrameMojoHandler::IsCSPEffectiveDirectiveAllowedForViolationReporting(
+    network::mojom::blink::CSPDirectiveName effective_type) const {
+  // The effective directive is not validated since the frame host is trusted.
+  return true;
+}
 
-  frame_->Console().AddMessage(MakeGarbageCollected<ConsoleMessage>(
-      mojom::blink::ConsoleMessageSource::kSecurity,
-      mojom::blink::ConsoleMessageLevel::kError, violation->console_message,
-      source_location->Clone()));
+blink::LocalFrame*
+LocalFrameMojoHandler::GetContextFrameForCSPViolationReporting(
+    network::mojom::blink::CSPDirectiveName effective_type) {
+  return effective_type ==
+                 network::mojom::blink::CSPDirectiveName::FrameAncestors
+             ? frame_
+             : nullptr;
+}
 
-  auto directive_type =
-      ContentSecurityPolicy::GetDirectiveType(violation->effective_directive);
-  blink::LocalFrame* context_frame =
-      directive_type == network::mojom::blink::CSPDirectiveName::FrameAncestors
-          ? frame_
-          : nullptr;
-
-  DomWindow()->GetContentSecurityPolicy()->ReportViolation(
-      violation->directive, directive_type, violation->console_message,
-      violation->blocked_url, violation->report_endpoints,
-      violation->use_reporting_api, violation->header, violation->type,
-      ContentSecurityPolicyViolationType::kURLViolation,
-      std::move(source_location), context_frame, nullptr /* Element */);
+ContentSecurityPolicy*
+LocalFrameMojoHandler::GetContentSecurityPolicyForViolationReporting() {
+  return DomWindow()->GetContentSecurityPolicy();
 }
 
 void LocalFrameMojoHandler::DidUpdateFramePolicy(
@@ -773,15 +843,6 @@ void LocalFrameMojoHandler::DidUpdateFramePolicy(
   // policy for frames with a remote owner.
   SECURITY_CHECK(IsA<RemoteFrameOwner>(frame_->Owner()));
   To<RemoteFrameOwner>(frame_->Owner())->SetFramePolicy(frame_policy);
-}
-
-void LocalFrameMojoHandler::OnFrameVisibilityChanged(
-    mojom::blink::FrameVisibility visibility) {
-  if (frame_->Client() && frame_->Client()->GetWebFrame() &&
-      frame_->Client()->GetWebFrame()->Client()) {
-    frame_->Client()->GetWebFrame()->Client()->OnFrameVisibilityChanged(
-        visibility);
-  }
 }
 
 void LocalFrameMojoHandler::OnPostureChanged(
@@ -800,8 +861,8 @@ void LocalFrameMojoHandler::OnPostureChanged(
 
 void LocalFrameMojoHandler::PostMessageEvent(
     const std::optional<RemoteFrameToken>& source_frame_token,
-    const String& source_origin,
-    const String& target_origin,
+    const scoped_refptr<const SecurityOrigin>& source_origin,
+    const scoped_refptr<const SecurityOrigin>& target_origin,
     BlinkTransferableMessage message) {
   frame_->PostMessageEvent(source_frame_token, source_origin, target_origin,
                            std::move(message));
@@ -810,11 +871,10 @@ void LocalFrameMojoHandler::PostMessageEvent(
 void LocalFrameMojoHandler::JavaScriptMethodExecuteRequest(
     const String& object_name,
     const String& method_name,
-    base::Value::List arguments,
+    base::ListValue arguments,
     bool wants_result,
     JavaScriptMethodExecuteRequestCallback callback) {
-  TRACE_EVENT_INSTANT0("test_tracing", "JavaScriptMethodExecuteRequest",
-                       TRACE_EVENT_SCOPE_THREAD);
+  TRACE_EVENT_INSTANT("test_tracing", "JavaScriptMethodExecuteRequest");
 
   std::unique_ptr<WebV8ValueConverter> converter =
       Platform::Current()->CreateWebV8ValueConverter();
@@ -840,8 +900,7 @@ void LocalFrameMojoHandler::JavaScriptExecuteRequest(
     const String& javascript,
     bool wants_result,
     JavaScriptExecuteRequestCallback callback) {
-  TRACE_EVENT_INSTANT0("test_tracing", "JavaScriptExecuteRequest",
-                       TRACE_EVENT_SCOPE_THREAD);
+  TRACE_EVENT_INSTANT("test_tracing", "JavaScriptExecuteRequest");
 
   v8::HandleScope handle_scope(ToIsolate(frame_));
   v8::Local<v8::Value> result =
@@ -870,8 +929,7 @@ void LocalFrameMojoHandler::JavaScriptExecuteRequestForTests(
     bool honor_js_content_settings,
     int32_t world_id,
     JavaScriptExecuteRequestForTestsCallback callback) {
-  TRACE_EVENT_INSTANT0("test_tracing", "JavaScriptExecuteRequestForTests",
-                       TRACE_EVENT_SCOPE_THREAD);
+  TRACE_EVENT_INSTANT("test_tracing", "JavaScriptExecuteRequestForTests");
 
   // A bunch of tests expect to run code in the context of a user gesture, which
   // can grant additional privileges (e.g. the ability to create popups).
@@ -908,9 +966,9 @@ void LocalFrameMojoHandler::JavaScriptExecuteRequestForTests(
       if (resolve_promises && !value.IsEmpty() && value->IsPromise()) {
         auto promise = ScriptPromise<IDLAny>::FromV8Promise(
             script_state->GetIsolate(), value.As<v8::Promise>());
-        promise.React(script_state,
-                      handler->CreateResolveCallback(script_state, frame_),
-                      handler->CreateRejectCallback(script_state, frame_));
+        promise.Then(script_state,
+                     handler->CreateResolveCallback(script_state, frame_),
+                     handler->CreateRejectCallback(script_state, frame_));
       } else {
         handler->SendSuccess(script_state, value);
       }
@@ -939,9 +997,8 @@ void LocalFrameMojoHandler::JavaScriptExecuteRequestInIsolatedWorld(
     bool wants_result,
     int32_t world_id,
     JavaScriptExecuteRequestInIsolatedWorldCallback callback) {
-  TRACE_EVENT_INSTANT0("test_tracing",
-                       "JavaScriptExecuteRequestInIsolatedWorld",
-                       TRACE_EVENT_SCOPE_THREAD);
+  TRACE_EVENT_INSTANT("test_tracing",
+                      "JavaScriptExecuteRequestInIsolatedWorld");
 
   if (world_id <= DOMWrapperWorld::kMainWorldId ||
       world_id > DOMWrapperWorld::kDOMWrapperWorldEmbedderWorldIdLimit) {
@@ -958,7 +1015,7 @@ void LocalFrameMojoHandler::JavaScriptExecuteRequestInIsolatedWorld(
       mojom::blink::UserActivationOption::kDoNotActivate,
       mojom::blink::EvaluationTiming::kSynchronous,
       mojom::blink::LoadEventBlockingOption::kDoNotBlock,
-      WTF::BindOnce(
+      blink::BindOnce(
           [](JavaScriptExecuteRequestInIsolatedWorldCallback callback,
              std::optional<base::Value> value, base::TimeTicks start_time) {
             std::move(callback).Run(value ? std::move(*value) : base::Value());
@@ -968,41 +1025,82 @@ void LocalFrameMojoHandler::JavaScriptExecuteRequestInIsolatedWorld(
       wants_result
           ? mojom::blink::WantResultOption::kWantResultDateAndRegExpAllowed
           : mojom::blink::WantResultOption::kNoResult,
-      mojom::blink::PromiseResultOption::kDoNotWait);
+      mojom::blink::PromiseResultOption::kDoNotWait,
+      /*script_injector_id=*/String());
+}
+
+void LocalFrameMojoHandler::InvokeScriptToolForInspector(
+    const ToolInvocationToken& invocation_id,
+    mojom::blink::ScriptToolSelectorPtr tool,
+    const String& input_arguments,
+    InvokeScriptToolForInspectorCallback callback) {
+  if (auto* model_context =
+          ModelContextSupplement::GetIfExists(*GetDocument())) {
+    // `ExecuteTool()` keys on the tool's (non-web-exposed) id, so resolve a
+    // name to an id here. Either way, if the tool is unregistered before the
+    // posted task runs, `ExecuteTool()` simply won't find the id and will fail,
+    // rather than running whatever tool happens to hold the name by then.
+    ToolData* tool_data =
+        tool->is_id() ? model_context->FindToolDataById(tool->get_id())
+                      : model_context->FindToolDataByName(tool->get_name());
+    if (tool_data) {
+      frame_->GetTaskRunner(TaskType::kInternalInspector)
+          ->PostTask(FROM_HERE,
+                     blink::BindOnce(
+                         base::IgnoreResult(&ModelContext::ExecuteTool),
+                         WrapPersistent(model_context), invocation_id,
+                         tool_data->Id(), input_arguments, base::DoNothing()));
+      std::move(callback).Run(true);
+      return;
+    }
+  }
+  std::move(callback).Run(false);
+}
+
+void LocalFrameMojoHandler::NotifyInspectorOfCrossDocumentScriptToolResult(
+    const ToolInvocationToken& invocation_id) {
+  auto* model_context = ModelContextSupplement::modelContext(*GetDocument());
+  model_context->GetCrossDocumentScriptToolResult(invocation_id,
+                                                  base::DoNothing());
 }
 
 #if BUILDFLAG(IS_MAC)
-void LocalFrameMojoHandler::GetCharacterIndexAtPoint(const gfx::Point& point) {
-  frame_->GetCharacterIndexAtPoint(point);
+void LocalFrameMojoHandler::GetCharacterIndexAtPoint(
+    const base::UnguessableToken& request_token,
+    const gfx::Point& point) {
+  text_input_host_->GotCharacterIndexAtPoint(
+      request_token, frame_->GetCharacterIndexAtPoint(point));
 }
 
-void LocalFrameMojoHandler::GetFirstRectForRange(const gfx::Range& range) {
+void LocalFrameMojoHandler::GetFirstRectForRange(
+    const base::UnguessableToken& request_token,
+    const gfx::Range& range) {
   gfx::Rect rect;
+  // Always send a reply before returning, with an empty rect on error, to
+  // prevent the browser process from waiting until the end of its timeout.
+  absl::Cleanup send_reply = [&] {
+    text_input_host_->GotFirstRectForRange(request_token, rect);
+  };
+
   WebLocalFrameClient* client = WebLocalFrameImpl::FromFrame(frame_)->Client();
-  if (!client)
+  if (!client) {
     return;
+  }
 
   WebPluginContainerImpl* plugin_container = frame_->GetWebPluginContainer();
   if (plugin_container) {
     // Pepper-free PDF will reach here.
     rect = plugin_container->Plugin()->GetPluginCaretBounds();
   } else {
-    // TODO(crbug.com/40511450): Remove `pepper_has_caret` once PPAPI is gone.
-    bool pepper_has_caret = client->GetCaretBoundsFromFocusedPlugin(rect);
-    if (!pepper_has_caret) {
-      // When request range is invalid we will try to obtain it from current
-      // frame selection. The fallback value will be 0.
-      size_t start = range.IsValid()
-                           ? range.start()
-                           : GetCurrentCursorPositionInFrame(frame_);
+    // When request range is invalid we will try to obtain it from current
+    // frame selection. The fallback value will be 0.
+    size_t start = range.IsValid() ? range.start()
+                                   : GetCurrentCursorPositionInFrame(frame_);
 
-      WebLocalFrameImpl::FromFrame(frame_)->FirstRectForCharacterRange(
-          base::checked_cast<uint32_t>(start),
-          base::checked_cast<uint32_t>(range.length()), rect);
-    }
+    WebLocalFrameImpl::FromFrame(frame_)->FirstRectForCharacterRange(
+        base::checked_cast<uint32_t>(start),
+        base::checked_cast<uint32_t>(range.length()), rect);
   }
-
-  TextInputHost().GotFirstRectForRange(rect);
 }
 
 void LocalFrameMojoHandler::GetStringForRange(
@@ -1012,8 +1110,8 @@ void LocalFrameMojoHandler::GetStringForRange(
   ui::mojom::blink::AttributedStringPtr attributed_string = nullptr;
   base::apple::ScopedCFTypeRef<CFAttributedStringRef> string =
       SubstringUtil::AttributedSubstringInRange(
-          frame_, base::checked_cast<WTF::wtf_size_t>(range.start()),
-          base::checked_cast<WTF::wtf_size_t>(range.length()), baseline_point);
+          frame_, base::checked_cast<wtf_size_t>(range.start()),
+          base::checked_cast<wtf_size_t>(range.length()), baseline_point);
   if (string) {
     attributed_string = ui::mojom::blink::AttributedString::From(string.get());
   }
@@ -1067,15 +1165,16 @@ void LocalFrameMojoHandler::MixedContentFound(
     const KURL& url_before_redirects,
     bool had_redirect,
     network::mojom::blink::SourceLocationPtr source_location) {
-  std::unique_ptr<SourceLocation> source;
-  if (source_location) {
-    source = std::make_unique<SourceLocation>(source_location->url, String(),
-                                              source_location->line,
-                                              source_location->column, nullptr);
-  }
+  SourceLocation* source =
+      source_location
+          ? MakeGarbageCollected<SourceLocation>(
+                source_location->url, String(), source_location->line,
+                source_location->column, nullptr)
+          : nullptr;
+
   MixedContentChecker::MixedContentFound(
       frame_, main_resource_url, mixed_content_url, request_context,
-      was_allowed, url_before_redirects, had_redirect, std::move(source));
+      was_allowed, url_before_redirects, had_redirect, source);
 }
 
 void LocalFrameMojoHandler::BindDevToolsAgent(
@@ -1104,6 +1203,27 @@ void LocalFrameMojoHandler::HandleRendererDebugURL(const KURL& url) {
   if (url.ProtocolIs("javascript")) {
     // JavaScript URLs should be sent to Blink for handling.
     frame_->LoadJavaScriptURL(url);
+  } else if (url == kChromeUIV8OOMURL) {
+    LOG(ERROR) << "Intentionally causing V8 OOM because user navigated to "
+               << url;
+    // Handle this here rather than in HandleChromeDebugURL() because
+    // HandleChromeDebugURL() is in //third_party/blink/common, which cannot
+    // depend on //third_party/blink/renderer/core without a layering violation.
+    ReportV8OOMError("HandleRendererDebugURL",
+                     v8::OOMDetails{.is_heap_oom = true});
+  } else if (url == kChromeUIBlinkWorkerOOMURL) {
+    LOG(ERROR)
+        << "Intentionally causing Blink worker OOM because user navigated to "
+        << url;
+    // Handled here, because code in //third_party/blink/common cannot use
+    // //third_party/blink/renderer/core to create an actual worker thread.
+    auto worker_thread = std::make_unique<WorkerBackingThread>(
+        ThreadCreationParams(ThreadType::kDedicatedWorkerThread));
+    scoped_refptr<base::SingleThreadTaskRunner> task_runner =
+        worker_thread->BackingThread().GetTaskRunner();
+    PostCrossThreadTask(
+        *task_runner, FROM_HERE,
+        CrossThreadBindOnce(&SimulateBlinkWorkerOOM, std::move(worker_thread)));
   } else {
     // This is a Chrome Debug URL. Handle it.
     HandleChromeDebugURL(GURL(url));
@@ -1167,7 +1287,7 @@ void LocalFrameMojoHandler::SetNavigationApiHistoryEntriesForRestore(
 }
 
 void LocalFrameMojoHandler::NotifyNavigationApiOfDisposedEntries(
-    const WTF::Vector<WTF::String>& keys) {
+    const Vector<String>& keys) {
   frame_->DomWindow()->navigation()->DisposeEntriesForSessionHistoryRemoval(
       keys);
 }
@@ -1225,6 +1345,9 @@ void LocalFrameMojoHandler::ClosePage(
   // when unloading itself.
   IgnoreOpensDuringUnloadCountIncrementer ignore_opens_during_unload(
       frame_->GetDocument());
+  // Don't allow navigations to be triggered from the unload events below.
+  FrameNavigationDisabler navigation_disabler(*frame_);
+
   frame_->Loader().DispatchUnloadEventAndFillOldDocumentInfoIfNeeded(
       false /* need_unload_info_for_new_document */);
 
@@ -1297,36 +1420,36 @@ void LocalFrameMojoHandler::ZoomToFindInPageRect(
 void LocalFrameMojoHandler::InstallCoopAccessMonitor(
     const FrameToken& accessed_window,
     network::mojom::blink::CrossOriginOpenerPolicyReporterParamsPtr
-        coop_reporter_params,
-    bool is_in_same_virtual_coop_related_group) {
+        coop_reporter_params) {
   blink::Frame* accessed_frame = Frame::ResolveFrame(accessed_window);
   // The Frame might have been deleted during the cross-process communication.
   if (!accessed_frame)
     return;
 
   accessed_frame->DomWindow()->InstallCoopAccessMonitor(
-      frame_, std::move(coop_reporter_params),
-      is_in_same_virtual_coop_related_group);
+      frame_, std::move(coop_reporter_params));
 }
 
 void LocalFrameMojoHandler::UpdateBrowserControlsState(
     cc::BrowserControlsState constraints,
     cc::BrowserControlsState current,
     bool animate,
-    const std::optional<cc::BrowserControlsOffsetTagsInfo>& offset_tags_info) {
+    const std::optional<cc::BrowserControlsOffsetTagModifications>&
+        offset_tag_modifications) {
   DCHECK(frame_->IsOutermostMainFrame());
   TRACE_EVENT2("renderer", "LocalFrame::UpdateBrowserControlsState",
                "Constraint", static_cast<int>(constraints), "Current",
                static_cast<int>(current));
-  TRACE_EVENT_INSTANT1("renderer", "is_animated", TRACE_EVENT_SCOPE_THREAD,
-                       "animated", animate);
+  TRACE_EVENT_INSTANT("renderer", "is_animated", "animated", animate);
 
   frame_->GetWidgetForLocalRoot()->UpdateBrowserControlsState(
-      constraints, current, animate, offset_tags_info);
+      constraints, current, animate, offset_tag_modifications);
 }
 
-void LocalFrameMojoHandler::Discard() {
+void LocalFrameMojoHandler::Discard(
+    mojom::blink::LocalMainFrame::DiscardCallback completion_callback) {
   frame_->Discard();
+  std::move(completion_callback).Run();
 }
 
 void LocalFrameMojoHandler::FinalizeNavigationConfidence(
@@ -1337,7 +1460,6 @@ void LocalFrameMojoHandler::FinalizeNavigationConfidence(
 
 void LocalFrameMojoHandler::SetV8CompileHints(
     base::ReadOnlySharedMemoryRegion data) {
-  CHECK(base::FeatureList::IsEnabled(blink::features::kConsumeCompileHints));
   Page* page = GetPage();
   if (page == nullptr) {
     return;
@@ -1346,13 +1468,20 @@ void LocalFrameMojoHandler::SetV8CompileHints(
   if (!mapping.IsValid()) {
     return;
   }
-  const int64_t* memory = mapping.GetMemoryAs<int64_t>();
-  if (memory == nullptr) {
+  base::span<const int64_t> memory = mapping.GetMemoryAsSpan<int64_t>();
+  if (memory.empty()) {
     return;
   }
 
-  page->GetV8CrowdsourcedCompileHintsConsumer().SetData(memory,
-                                                        mapping.size() / 8);
+  page->GetV8CrowdsourcedCompileHintsConsumer().SetData(memory);
+}
+
+void LocalFrameMojoHandler::NotifyRelatedPagesFinalized(
+    bool has_other_related_pages) {
+  if (Page* page = GetPage()) {
+    page->NotifyRelatedPagesFinalized(has_other_related_pages);
+    frame_->Loader().ProcessPendingCrossDocumentFragment();
+  }
 }
 
 void LocalFrameMojoHandler::SnapshotDocumentForViewTransition(
@@ -1368,7 +1497,8 @@ void LocalFrameMojoHandler::NotifyViewTransitionAbortedToOldDocument() {
   if (auto* transition =
           ViewTransitionUtils::GetOutgoingCrossDocumentTransition(
               *frame_->GetDocument())) {
-    transition->SkipTransition();
+    transition->SkipTransition(ViewTransition::PromiseResponse::kRejectAbort,
+                               ViewTransitionSkipReason::kNavigationAborted);
   }
 }
 
@@ -1386,29 +1516,39 @@ void LocalFrameMojoHandler::AddResourceTimingEntryForFailedSubframeNavigation(
     base::TimeTicks redirect_time,
     base::TimeTicks request_start,
     base::TimeTicks response_start,
+    base::TimeTicks completion_time,
     uint32_t response_code,
-    const WTF::String& mime_type,
+    const String& mime_type,
     network::mojom::blink::LoadTimingInfoPtr load_timing_info,
     net::HttpConnectionInfo connection_info,
-    const WTF::String& alpn_negotiated_protocol,
+    const String& alpn_negotiated_protocol,
     bool is_secure_transport,
     bool is_validated,
-    const WTF::String& normalized_server_timing,
-    const network::URLLoaderCompletionStatus& completion_status) {
+    const String& normalized_server_timing,
+    mojom::blink::SubframeResourceLengthsPtr resource_lengths) {
   Frame* subframe = Frame::ResolveFrame(subframe_token);
   if (!subframe || !subframe->Owner()) {
     return;
   }
 
-  ResourceResponse response;
+  ResourceResponse response(initial_url);
   response.SetAlpnNegotiatedProtocol(AtomicString(alpn_negotiated_protocol));
   response.SetConnectionInfo(connection_info);
   response.SetConnectionReused(load_timing_info->socket_reused);
   response.SetTimingAllowPassed(true);
   response.SetIsValidated(is_validated);
-  response.SetDecodedBodyLength(completion_status.decoded_body_length);
-  response.SetEncodedBodyLength(completion_status.encoded_body_length);
-  response.SetEncodedDataLength(completion_status.encoded_data_length);
+  if (resource_lengths) {
+    response.SetDecodedBodyLength(
+        resource_lengths->decoded_body_length.InBytes());
+    response.SetEncodedBodyLength(
+        resource_lengths->encoded_body_length.InBytes());
+    response.SetEncodedDataLength(
+        resource_lengths->encoded_data_length.InBytes());
+  } else {
+    // Use -1 as a code for "no data received", and leave the body length
+    // fields at their default values.
+    response.SetEncodedDataLength(-1);
+  }
   response.SetHttpStatusCode(response_code);
   if (!normalized_server_timing.empty()) {
     response.SetHttpHeaderField(http_names::kServerTiming,
@@ -1417,11 +1557,17 @@ void LocalFrameMojoHandler::AddResourceTimingEntryForFailedSubframeNavigation(
 
   mojom::blink::ResourceTimingInfoPtr info =
       CreateResourceTimingInfo(start_time, initial_url, &response);
-  info->response_end = completion_status.completion_time;
+  info->response_end = completion_time;
   info->last_redirect_end_time = redirect_time;
   info->is_secure_transport = is_secure_transport;
   info->timing = std::move(load_timing_info);
   subframe->Owner()->AddResourceTiming(std::move(info));
+}
+
+void LocalFrameMojoHandler::GetScrollPosition(
+    GetScrollPositionCallback callback) {
+  std::move(callback).Run(gfx::ToFlooredPoint(
+      frame_->LocalFrameRoot().View()->LayoutViewport()->ScrollPosition()));
 }
 
 void LocalFrameMojoHandler::RequestFullscreenVideoElement() {
@@ -1447,6 +1593,7 @@ void LocalFrameMojoHandler::UpdatePrerenderURL(
   CHECK(SecurityOrigin::Create(matched_url)
             ->IsSameOriginWith(
                 &*GetDocument()->GetExecutionContext()->GetSecurityOrigin()));
+  TRACE_EVENT("navigation", "LocalFrameMojoHandler::UpdatePrerenderURL");
   auto* params = MakeGarbageCollected<NavigateEventDispatchParams>(
       matched_url, NavigateEventType::kPrerenderNoVarySearchActivation,
       WebFrameLoadType::kReplaceCurrentItem);
@@ -1466,8 +1613,16 @@ void LocalFrameMojoHandler::UpdatePrerenderURL(
           kPrerenderNoVarySearchActivation,
       /*data=*/nullptr, WebFrameLoadType::kReplaceCurrentItem,
       FirePopstate::kNo,
+      /*should_skip_screenshot=*/true, params->involvement,
+      params->interaction_id,
       /*is_browser_initiated=*/true);
   std::move(callback).Run();
 }
+
+#if BUILDFLAG(IS_ANDROID)
+void LocalFrameMojoHandler::PerformFullContentSpellCheck() {
+  frame_->PerformFullContentSpellCheck();
+}
+#endif
 
 }  // namespace blink

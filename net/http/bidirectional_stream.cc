@@ -4,6 +4,7 @@
 
 #include "net/http/bidirectional_stream.h"
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,13 +12,14 @@
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/notreached.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "net/base/load_flags.h"
 #include "net/base/net_errors.h"
+#include "net/cert/cert_status_flags.h"
 #include "net/http/bidirectional_stream_request_info.h"
 #include "net/http/http_network_session.h"
 #include "net/http/http_response_headers.h"
@@ -30,6 +32,7 @@
 #include "net/spdy/spdy_http_utils.h"
 #include "net/spdy/spdy_log_util.h"
 #include "net/ssl/ssl_cert_request_info.h"
+#include "net/ssl/ssl_info.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "url/gurl.h"
 
@@ -37,18 +40,18 @@ namespace net {
 
 namespace {
 
-base::Value::Dict NetLogHeadersParams(const quiche::HttpHeaderBlock* headers,
-                                      NetLogCaptureMode capture_mode) {
-  base::Value::Dict dict;
+base::DictValue NetLogHeadersParams(const quiche::HttpHeaderBlock* headers,
+                                    NetLogCaptureMode capture_mode) {
+  base::DictValue dict;
   dict.Set("headers", ElideHttpHeaderBlockForNetLog(*headers, capture_mode));
   return dict;
 }
 
-base::Value::Dict NetLogParams(const GURL& url,
-                               const std::string& method,
-                               const HttpRequestHeaders* headers,
-                               NetLogCaptureMode capture_mode) {
-  base::Value::Dict dict;
+base::DictValue NetLogParams(const GURL& url,
+                             const std::string& method,
+                             const HttpRequestHeaders* headers,
+                             NetLogCaptureMode capture_mode) {
+  base::DictValue dict;
   dict.Set("url", url.possibly_invalid_spec());
   dict.Set("method", method);
   base::Value headers_param(
@@ -169,8 +172,9 @@ void BidirectionalStream::SendvData(
 }
 
 NextProto BidirectionalStream::GetProtocol() const {
-  if (!stream_impl_)
-    return kProtoUnknown;
+  if (!stream_impl_) {
+    return NextProto::kProtoUnknown;
+  }
 
   return stream_impl_->GetProtocol();
 }
@@ -207,10 +211,11 @@ void BidirectionalStream::StartRequest() {
   http_request_info.method = request_info_->method;
   http_request_info.extra_headers = request_info_->extra_headers;
   http_request_info.socket_tag = request_info_->socket_tag;
+  http_request_info.target_network = request_info_->target_network;
   stream_request_ =
       session_->http_stream_factory()->RequestBidirectionalStreamImpl(
           http_request_info, request_info_->priority, /*allowed_bad_certs=*/{},
-          this, /* enable_ip_based_pooling = */ true,
+          this, /* enable_ip_based_pooling_for_h2 = */ true,
           /* enable_alternative_services = */ true, net_log_);
   // Check that this call does not fail.
   DCHECK(stream_request_);
@@ -257,10 +262,16 @@ void BidirectionalStream::OnHeadersReceived(
   }
   load_timing_info_.receive_headers_end = base::TimeTicks::Now();
   read_end_time_ = load_timing_info_.receive_headers_end;
-  session_->http_stream_factory()->ProcessAlternativeServices(
-      session_, NetworkAnonymizationKey(), response_info.headers.get(),
-      url::SchemeHostPort(request_info_->url));
-  delegate_->OnHeadersReceived(response_headers);
+  // Only trust Alt-Svc headers received over connections with valid
+  // certificates (with no errors, even bypassed ones).
+  std::optional<SSLInfo> ssl_info = stream_impl_->GetSSLInfo();
+  if (ssl_info && ssl_info->is_valid() &&
+      !IsCertStatusError(ssl_info->cert_status)) {
+    session_->http_stream_factory()->ProcessAlternativeServices(
+        session_, NetworkAnonymizationKey(), response_info.headers.get(),
+        url::SchemeHostPort(request_info_->url));
+  }
+  delegate_->OnHeadersReceived(response_headers, used_proxy_info_);
 }
 
 void BidirectionalStream::OnDataRead(int bytes_read) {
@@ -357,6 +368,8 @@ void BidirectionalStream::OnBidirectionalStreamImplReady(
         }
     )");
 
+  used_proxy_info_ = used_proxy_info;
+
   stream_request_.reset();
   stream_impl_ = std::move(stream);
   stream_impl_->Start(request_info_.get(), net_log_,
@@ -412,11 +425,6 @@ void BidirectionalStream::OnNeedsClientAuth(SSLCertRequestInfo* cert_info) {
 }
 
 void BidirectionalStream::OnQuicBroken() {}
-
-void BidirectionalStream::OnSwitchesToHttpStreamPool(
-    HttpStreamPoolSwitchingInfo switching_info) {
-  NOTREACHED();
-}
 
 void BidirectionalStream::NotifyFailed(int error) {
   delegate_->OnFailed(error);

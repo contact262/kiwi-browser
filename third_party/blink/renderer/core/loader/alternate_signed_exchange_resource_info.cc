@@ -2,11 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "third_party/blink/renderer/core/loader/alternate_signed_exchange_resource_info.h"
 
 #include "media/media_buildflags.h"
@@ -48,18 +43,17 @@ AlternateSignedExchangeMachingKey MakeKey(const String& anchor,
 void AddAlternateUrlIfValid(
     const LinkHeader& header,
     HashMap<AlternateSignedExchangeMachingKey, KURL>* alternate_urls) {
-  if (!header.Valid() || header.Url().empty() || !header.Anchor().has_value() ||
-      header.Anchor()->empty() ||
-      !EqualIgnoringASCIICase(header.Rel(), kAlternate) ||
+  if (!header.Valid() || header.Url().empty() || header.Anchor().empty() ||
+      !EqualIgnoringAsciiCase(header.Rel(), kAlternate) ||
       header.MimeType() != kSignedExchangeMimeType) {
     return;
   }
   const KURL alternative_url(header.Url());
-  const KURL anchor_url(*header.Anchor());
+  const KURL anchor_url(header.Anchor());
   if (!alternative_url.IsValid() || !anchor_url.IsValid())
     return;
   alternate_urls->Set(
-      MakeKey(*header.Anchor(), header.Variants(), header.VariantKey()),
+      MakeKey(header.Anchor(), header.Variants(), header.VariantKey()),
       alternative_url);
 }
 
@@ -69,7 +63,7 @@ CreateEntryForLinkHeaderIfValid(
     const HashMap<AlternateSignedExchangeMachingKey, KURL>& alternate_urls) {
   if (!header.Valid() || header.Url().empty() ||
       header.HeaderIntegrity().empty() ||
-      !EqualIgnoringASCIICase(header.Rel(), kAllowedAltSxg)) {
+      !EqualIgnoringAsciiCase(header.Rel(), kAllowedAltSxg)) {
     return nullptr;
   }
   const KURL anchor_url(header.Url());
@@ -181,8 +175,9 @@ AlternateSignedExchangeResourceInfo::FindMatchingEntry(
       matcher.FindBestMatchingVariantKey(variants, variant_keys_list);
   if (variant_keys_list_it == variant_keys_list.end())
     return nullptr;
-  return (entries.begin() + (variant_keys_list_it - variant_keys_list.begin()))
-      ->get();
+  return entries[CheckedDistance(variant_keys_list.cbegin(),
+                                 variant_keys_list_it)]
+      .get();
 }
 
 }  // namespace blink

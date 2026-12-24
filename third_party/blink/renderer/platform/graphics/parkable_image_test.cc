@@ -2,15 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
 
 #include "third_party/blink/renderer/platform/graphics/parkable_image.h"
 
 #include "base/containers/heap_array.h"
 #include "base/memory/raw_ptr.h"
+#include "base/run_loop.h"
 #include "base/synchronization/lock.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -22,6 +19,7 @@
 #include "third_party/blink/renderer/platform/graphics/parkable_image_manager.h"
 #include "third_party/blink/renderer/platform/image-decoders/image_decoder_test_helpers.h"
 #include "third_party/blink/renderer/platform/wtf/shared_buffer.h"
+#include "third_party/blink/renderer/platform/wtf/wtf.h"
 
 using ThreadPoolExecutionMode =
     base::test::TaskEnvironment::ThreadPoolExecutionMode;
@@ -40,11 +38,9 @@ class LambdaThreadDelegate : public base::PlatformThread::Delegate {
 };
 }  // namespace
 
-// Parent for ParkableImageTest and ParkableImageNoParkingTest. The only
-// difference between those two is whether parking is enabled or not.
-class ParkableImageBaseTest : public ::testing::Test {
+class ParkableImageTest : public ::testing::Test {
  public:
-  ParkableImageBaseTest()
+  ParkableImageTest()
       : task_env_(base::test::TaskEnvironment::TimeSource::MOCK_TIME,
                   ThreadPoolExecutionMode::DEFAULT) {}
 
@@ -112,10 +108,11 @@ class ParkableImageBaseTest : public ::testing::Test {
     return pi->impl_->is_frozen();
   }
 
-  scoped_refptr<ParkableImage> MakeParkableImageForTesting(base::span<const char> buffer) {
+  scoped_refptr<ParkableImage> MakeParkableImageForTesting(
+      base::span<const uint8_t> buffer) {
     auto pi = ParkableImage::Create();
 
-    pi->Append(WTF::SharedBuffer::Create(buffer.data(), buffer.size()).get(), 0);
+    pi->Append(SharedBuffer::Create(buffer).get(), 0);
 
     return pi;
   }
@@ -123,7 +120,7 @@ class ParkableImageBaseTest : public ::testing::Test {
   // Checks content matches the ParkableImage returned from
   // |MakeParkableImageForTesting|.
   static bool IsSameContent(scoped_refptr<ParkableImage> pi,
-                            base::span<const char> buffer) {
+                            base::span<const uint8_t> buffer) {
     if (pi->size() != buffer.size()) {
       return false;
     }
@@ -133,13 +130,14 @@ class ParkableImageBaseTest : public ::testing::Test {
 
     auto ro_buffer = pi->impl_->rw_buffer_->MakeROBufferSnapshot();
     ROBuffer::Iter iter(ro_buffer.get());
-    const char* cur = buffer.data();
     do {
-      if (memcmp(iter.data(), cur, iter.size()) != 0) {
+      auto iter_data = *iter;
+      auto [buffer_slice, rest] = buffer.split_at(iter_data.size());
+      if (iter_data != buffer_slice) {
         pi->UnlockData();
         return false;
       }
-      cur += iter.size();
+      buffer = rest;
     } while (iter.Next());
 
     pi->UnlockData();
@@ -153,8 +151,8 @@ class ParkableImageBaseTest : public ::testing::Test {
   //
   // Checks the counts for all 3 metrics, but only checks the value for
   // "Memory.ParkableImage.Write.Size", since the others can't be easily tested.
-  void ExpectWriteStatistics(base::HistogramBase::Sample sample,
-                             base::HistogramBase::Count expected_count) {
+  void ExpectWriteStatistics(base::HistogramBase::Sample32 sample,
+                             base::HistogramBase::Count32 expected_count) {
     histogram_tester_.ExpectTotalCount("Memory.ParkableImage.Write.Latency",
                                        expected_count);
     histogram_tester_.ExpectBucketCount("Memory.ParkableImage.Write.Size",
@@ -168,8 +166,8 @@ class ParkableImageBaseTest : public ::testing::Test {
   //
   // Checks the counts for both metrics, but not their values, since they can't
   // be easily tested.
-  void ExpectReadStatistics(base::HistogramBase::Sample sample,
-                            base::HistogramBase::Count expected_count) {
+  void ExpectReadStatistics(base::HistogramBase::Sample32 sample,
+                            base::HistogramBase::Count32 expected_count) {
     histogram_tester_.ExpectTotalCount("Memory.ParkableImage.Read.Latency",
                                        expected_count);
     histogram_tester_.ExpectTotalCount("Memory.ParkableImage.Read.Throughput",
@@ -183,48 +181,12 @@ class ParkableImageBaseTest : public ::testing::Test {
   raw_ptr<InMemoryDataAllocator> allocator_for_testing_;
 };
 
-// Parking is enabled for these tests.
-class ParkableImageTest : public ParkableImageBaseTest {
- public:
-  ParkableImageTest() {
-    fl_.InitWithFeatures({features::kParkableImagesToDisk},
-                         {kDelayParkingImages});
-  }
-
- private:
-  base::test::ScopedFeatureList fl_;
-};
-
-// Parking is delayed but enabled for these tests.
-class ParkableImageDelayedTest : public ParkableImageBaseTest {
- public:
-  ParkableImageDelayedTest() {
-    fl_.InitWithFeatures({features::kParkableImagesToDisk, kDelayParkingImages},
-                         {});
-  }
-
- private:
-  base::test::ScopedFeatureList fl_;
-};
-
-// Parking is disabled for these tests.
-class ParkableImageNoParkingTest : public ParkableImageBaseTest {
- public:
-  ParkableImageNoParkingTest() {
-    fl_.InitAndDisableFeature(features::kParkableImagesToDisk);
-  }
-
- private:
-  base::test::ScopedFeatureList fl_;
-};
-
-class ParkableImageWithLimitedDiskCapacityTest : public ParkableImageBaseTest {
+class ParkableImageWithLimitedDiskCapacityTest : public ParkableImageTest {
  public:
   ParkableImageWithLimitedDiskCapacityTest() {
     const std::vector<base::test::FeatureRefAndParams> enabled_features = {
-        {features::kParkableImagesToDisk, {}},
         {features::kCompressParkableStrings, {{"max_disk_capacity_mb", "1"}}}};
-    fl_.InitWithFeaturesAndParameters(enabled_features, {kDelayParkingImages});
+    fl_.InitWithFeaturesAndParameters(enabled_features, {});
   }
 
  private:
@@ -287,13 +249,13 @@ TEST_F(ParkableImageTest, LockAndUnlock) {
 // Tests that |Append|ing to a ParkableImage correctly adds data to it.
 TEST_F(ParkableImageTest, Append) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto pi = ParkableImage::Create();
   ASSERT_EQ(pi->size(), 0u);  // Should be empty when created.
 
-  pi->Append(WTF::SharedBuffer::Create(data.data(), data.size()).get(), 0);
+  pi->Append(SharedBuffer::Create(data).get(), 0);
 
   EXPECT_TRUE(IsSameContent(pi, data));
 }
@@ -301,20 +263,20 @@ TEST_F(ParkableImageTest, Append) {
 // Tests that multiple |Append|s correctly add data to the end of ParkableImage.
 TEST_F(ParkableImageTest, AppendMultiple) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto pi = ParkableImage::Create();
   ASSERT_EQ(pi->size(), 0u);  // Should be empty when created.
 
-  auto sb = WTF::SharedBuffer::Create(data.data(), data.size());
+  auto sb = SharedBuffer::Create(data);
   ASSERT_EQ(sb->size(), kDataSize);
 
   pi->Append(sb.get(), 0);
 
   EXPECT_TRUE(IsSameContent(pi, data));
 
-  sb->Append(data.data(), kDataSize);
+  sb->Append(data);
   ASSERT_EQ(sb->size(), 2 * kDataSize);
 
   pi->Append(sb.get(), pi->size());
@@ -325,7 +287,7 @@ TEST_F(ParkableImageTest, AppendMultiple) {
 // Tests that we can read/write to disk correctly, preserving the data.
 TEST_F(ParkableImageTest, ParkAndUnpark) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   // We have no images currently.
@@ -342,6 +304,7 @@ TEST_F(ParkableImageTest, ParkAndUnpark) {
   // Should _not_ be on disk now.
   EXPECT_FALSE(is_on_disk(pi));
 
+  pi->Data();
   pi->Freeze();
 
   // Parkable now that it's frozen.
@@ -369,7 +332,7 @@ TEST_F(ParkableImageTest, ParkAndUnpark) {
 // Tests that trying to park multiple times doesn't add any extra tasks.
 TEST_F(ParkableImageTest, ParkTwiceAndUnpark) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   // We have no images currently.
@@ -379,6 +342,7 @@ TEST_F(ParkableImageTest, ParkTwiceAndUnpark) {
 
   // We now have 1 image.
   ASSERT_EQ(1u, ParkableImageManager::Instance().Size());
+  pi->Data();
   pi->Freeze();
 
   // Attempt to park the image twice in a row. This should have the same effect
@@ -409,7 +373,7 @@ TEST_F(ParkableImageTest, ParkTwiceAndUnpark) {
 // disk the first time.
 TEST_F(ParkableImageTest, ParkAndUnparkSync) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   // We have no images currently.
@@ -426,6 +390,7 @@ TEST_F(ParkableImageTest, ParkAndUnparkSync) {
   // Should _not_ be on disk now.
   EXPECT_FALSE(is_on_disk(pi));
 
+  pi->Data();
   pi->Freeze();
 
   // Parkable now that it's frozen.
@@ -480,7 +445,7 @@ TEST_F(ParkableImageTest, ParkAndUnparkSync) {
 // discarding the data.
 TEST_F(ParkableImageTest, ParkAndUnparkAborted) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   // We have no images currently.
@@ -494,6 +459,7 @@ TEST_F(ParkableImageTest, ParkAndUnparkAborted) {
   // Should _not_ be on disk now.
   ASSERT_FALSE(is_on_disk(pi));
 
+  pi->Data();
   pi->Freeze();
 
   // Parkable now that it's frozen.
@@ -554,7 +520,7 @@ TEST_F(ParkableImageTest, ParkAndUnparkAborted) {
 // Tests that a frozen image will be written to disk by the manager.
 TEST_F(ParkableImageTest, ManagerSimple) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -571,6 +537,7 @@ TEST_F(ParkableImageTest, ManagerSimple) {
   EXPECT_EQ(2u, GetPendingMainThreadTaskCount());
 
   WaitForParking();
+  WaitForDelayedParking();
 
   // Image should be on disk now.
   EXPECT_TRUE(is_on_disk(pi));
@@ -591,7 +558,7 @@ TEST_F(ParkableImageTest, ManagerSimple) {
 // Tests that a small image is not kept in the manager.
 TEST_F(ParkableImageTest, ManagerSmall) {
   const size_t kDataSize = ParkableImageImpl::kMinSizeToPark - 10;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -620,7 +587,7 @@ TEST_F(ParkableImageTest, ManagerSmall) {
 // created at once.
 TEST_F(ParkableImageTest, ManagerTwo) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -637,6 +604,7 @@ TEST_F(ParkableImageTest, ManagerTwo) {
   EXPECT_EQ(2u, GetPendingMainThreadTaskCount());
 
   WaitForParking();
+  WaitForDelayedParking();
 
   // Image should be on disk now.
   EXPECT_TRUE(is_on_disk(pi));
@@ -657,7 +625,7 @@ TEST_F(ParkableImageTest, ManagerTwo) {
 // Test that a non-frozen image will not be written to disk.
 TEST_F(ParkableImageTest, ManagerNonFrozen) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -683,34 +651,11 @@ TEST_F(ParkableImageTest, ManagerNonFrozen) {
   ExpectReadStatistics(0, 0);
 }
 
-// Check that trying to unpark a ParkableImage when parking is disabled has no
-// effect.
-TEST_F(ParkableImageNoParkingTest, Unpark) {
-  const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
-  PrepareReferenceData(data);
-
-  auto pi = MakeParkableImageForTesting(data);
-
-  pi->Freeze();
-
-  ASSERT_FALSE(is_on_disk(pi));
-
-  // This is a no-op when parking is disabled.
-  Unpark(pi);
-
-  EXPECT_TRUE(IsSameContent(pi, data));
-
-  // No data should be written or read when parking is disabled.
-  ExpectWriteStatistics(kDataSize / 1024, 0);
-  ExpectReadStatistics(kDataSize / 1024, 0);
-}
-
 // Tests that the ParkableImageManager is correctly recording statistics after 5
 // minutes.
 TEST_F(ParkableImageTest, ManagerStatistics5min) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto pi = MakeParkableImageForTesting(data);
@@ -733,68 +678,10 @@ TEST_F(ParkableImageTest, ManagerStatistics5min) {
                                      1);
 }
 
-// Tests that the ParkableImageManager is correctly recording statistics after 5
-// minutes, even when parking is disabled. Only bookkeeping metrics should be
-// recorded in this case, since no reads/writes will happen.
-TEST_F(ParkableImageNoParkingTest, ManagerStatistics5min) {
-  const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
-  PrepareReferenceData(data);
-
-  auto pi = MakeParkableImageForTesting(data);
-  pi->Freeze();
-
-  Wait5MinForStatistics();
-
-  // Note that we expect 0 counts of some of these metrics.
-  histogram_tester_.ExpectTotalCount(
-      "Memory.ParkableImage.OnDiskFootprintKb.5min", 0);
-  histogram_tester_.ExpectTotalCount("Memory.ParkableImage.OnDiskSize.5min", 1);
-  histogram_tester_.ExpectTotalCount("Memory.ParkableImage.TotalReadTime.5min",
-                                     0);
-  histogram_tester_.ExpectTotalCount("Memory.ParkableImage.TotalSize.5min", 1);
-  histogram_tester_.ExpectTotalCount("Memory.ParkableImage.TotalWriteTime.5min",
-                                     0);
-  histogram_tester_.ExpectTotalCount("Memory.ParkableImage.UnparkedSize.5min",
-                                     1);
-}
-
-// Tests that the manager doesn't try to park any images when parking is
-// disabled.
-TEST_F(ParkableImageNoParkingTest, ManagerSimple) {
-  const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
-  PrepareReferenceData(data);
-
-  auto pi = MakeParkableImageForTesting(data);
-
-  auto& manager = ParkableImageManager::Instance();
-  // The manager still keeps track of all images when parking is disabled, but
-  // should not park them.
-  EXPECT_EQ(1u, manager.Size());
-
-  pi->Freeze();
-
-  // This is the delayed
-  // accounting task |ParkableImageManager::RecordStatisticsAfter5Minutes|.
-  EXPECT_EQ(1u, GetPendingMainThreadTaskCount());
-
-  // This should not do anything, since parking is disabled.
-  WaitForParking();
-
-  EXPECT_FALSE(is_on_disk(pi));
-
-  EXPECT_TRUE(IsSameContent(pi, data));
-
-  // No data should be written or read when parking is disabled.
-  ExpectWriteStatistics(kDataSize / 1024, 0);
-  ExpectReadStatistics(kDataSize / 1024, 0);
-}
-
 // Test a locked image will not be written to disk.
 TEST_F(ParkableImageTest, ManagerNotUnlocked) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -810,6 +697,7 @@ TEST_F(ParkableImageTest, ManagerNotUnlocked) {
   Lock(pi);
 
   WaitForParking();
+  WaitForDelayedParking();
 
   // Can't park because it is locked.
   EXPECT_FALSE(is_on_disk(pi));
@@ -821,7 +709,7 @@ TEST_F(ParkableImageTest, ManagerNotUnlocked) {
 // unfrozen ParkableImages.
 TEST_F(ParkableImageTest, ManagerRescheduleUnfrozen) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -848,6 +736,7 @@ TEST_F(ParkableImageTest, ManagerRescheduleUnfrozen) {
   Lock(pi);
 
   WaitForParking();
+  WaitForDelayedParking();
 
   // Locked ParkableImages are never parked.
   ASSERT_FALSE(is_on_disk(pi));
@@ -863,7 +752,7 @@ TEST_F(ParkableImageTest, ManagerRescheduleUnfrozen) {
 // inefficient, but the safest way to do it.
 TEST_F(ParkableImageTest, DestroyOnSeparateThread) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -908,10 +797,11 @@ TEST_F(ParkableImageTest, DestroyOnSeparateThread) {
 
 TEST_F(ParkableImageTest, FailedWrite) {
   auto& manager = ParkableImageManager::Instance();
-  set_may_write(false);
 
-  const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  // Exceed InMemoryDataAllocator::kMaxSize so TryReserveChunk() succeeds on the
+  // main thread while DoWrite() fails in WriteToDiskInBackground().
+  const size_t kDataSize = InMemoryDataAllocator::kMaxSize + 1;
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   EXPECT_EQ(0u, manager.Size());
@@ -920,10 +810,27 @@ TEST_F(ParkableImageTest, FailedWrite) {
 
   {
     auto pi = MakeParkableImageForTesting(data);
+    pi->Data();
     pi->Freeze();
     manager.MaybeParkImagesForTesting();
     EXPECT_EQ(1u, manager.Size());
   }
+
+  // Pump main-thread tasks without going idle (which in MOCK_TIME would flush
+  // the ThreadPool before running main-thread tasks), so
+  // NotifyWriteToDiskFinished can run as soon as it is posted by the worker.
+  base::RunLoop run_loop;
+  base::RepeatingClosure poll_until_destroyed =
+      base::BindLambdaForTesting([&]() {
+        if (manager.Size() == 0u) {
+          run_loop.Quit();
+          return;
+        }
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, poll_until_destroyed);
+      });
+  poll_until_destroyed.Run();
+  run_loop.Run();
 
   WaitForParking();
 
@@ -931,9 +838,9 @@ TEST_F(ParkableImageTest, FailedWrite) {
 }
 
 // Test that we park only after 30 seconds, not immediately after freezing.
-TEST_F(ParkableImageDelayedTest, Simple) {
+TEST_F(ParkableImageTest, DelayedSimple) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -965,9 +872,9 @@ TEST_F(ParkableImageDelayedTest, Simple) {
 
 // Test that we park only after 30 seconds or once we have read the data, not
 // immediately after freezing.
-TEST_F(ParkableImageDelayedTest, Read) {
+TEST_F(ParkableImageTest, DelayedRead) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto& manager = ParkableImageManager::Instance();
@@ -1001,9 +908,9 @@ TEST_F(ParkableImageDelayedTest, Read) {
 
 // 30 seconds should be counted from when we freeze, and not be affected by
 // parking/unparking.
-TEST_F(ParkableImageDelayedTest, ParkAndUnpark) {
+TEST_F(ParkableImageTest, DelayedParkAndUnpark) {
   const size_t kDataSize = 3.5 * 4096;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   // We have no images currently.
@@ -1042,10 +949,11 @@ TEST_F(ParkableImageDelayedTest, ParkAndUnpark) {
 TEST_F(ParkableImageWithLimitedDiskCapacityTest, ParkWithLimitedDiskCapacity) {
   constexpr size_t kMB = 1024 * 1024;
   constexpr size_t kDataSize = kMB;
-  auto data = base::HeapArray<char>::Uninit(kDataSize);
+  auto data = base::HeapArray<uint8_t>::Uninit(kDataSize);
   PrepareReferenceData(data);
 
   auto pi = MakeParkableImageForTesting(data);
+  pi->Data();
   pi->Freeze();
   EXPECT_TRUE(MaybePark(pi));
   RunPostedTasks();
@@ -1053,6 +961,7 @@ TEST_F(ParkableImageWithLimitedDiskCapacityTest, ParkWithLimitedDiskCapacity) {
 
   // Create another parkable image and attempt to write to disk.
   auto pi2 = MakeParkableImageForTesting(data);
+  pi2->Data();
   pi2->Freeze();
   // Should be false because there is no free space.
   EXPECT_FALSE(MaybePark(pi2));

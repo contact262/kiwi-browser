@@ -3,14 +3,11 @@
 # found in the LICENSE file.
 
 import("//build/config/features.gni")
-import("//build/config/nacl/config.gni")
-import("//ppapi/buildflags/buildflags.gni")
 import("//tools/grit/grit_rule.gni")
 
 # Applied by targets internal to content.
 config("content_implementation") {
   defines = [ "CONTENT_IMPLEMENTATION" ]
-  configs = [ "//build/config/compiler:wexit_time_destructors" ]
 }
 
 assert(use_blink, "Chromium without blink shouldn't use anything in //content")
@@ -71,10 +68,6 @@ content_shared_components = [
   "//content/public/utility:utility_sources",
 ]
 
-if (enable_ppapi) {
-  content_shared_components += [ "//content/ppapi_plugin:ppapi_plugin_sources" ]
-}
-
 if (is_component_build) {
   component("content") {
     public_deps =
@@ -96,7 +89,7 @@ grit("content_resources") {
     "content_resources.pak",
   ]
 
-  if (is_chromeos_ash) {
+  if (is_chromeos) {
     deps = [
       "//mojo/public/mojom/base:base_js__generator",
       "//ui/base/mojom:mojom_js__generator",
@@ -124,6 +117,11 @@ source_set("sandbox_helper_win") {
       "public/app/sandbox_helper_win.h",
     ]
 
-    deps = [ "//sandbox" ]
+    deps = [
+      "//base",
+      "//sandbox",
+      "//sandbox/policy",
+      "//sandbox/policy/mojom",
+    ]
   }
 }

@@ -11,11 +11,15 @@
 #include "third_party/blink/renderer/core/layout/box_fragment_builder.h"
 #include "third_party/blink/renderer/core/layout/constraint_space.h"
 #include "third_party/blink/renderer/core/layout/constraint_space_builder.h"
+#include "third_party/blink/renderer/core/layout/disable_layout_side_effects_scope.h"
+#include "third_party/blink/renderer/core/layout/fragmented_oof_container.h"
 #include "third_party/blink/renderer/core/layout/length_utils.h"
 #include "third_party/blink/renderer/core/layout/logical_box_fragment.h"
+#include "third_party/blink/renderer/core/layout/oof_positioned_node.h"
+#include "third_party/blink/renderer/core/layout/pagination_utils.h"
 #include "third_party/blink/renderer/core/layout/physical_box_fragment.h"
+#include "third_party/blink/renderer/core/layout/space_utils.h"
 #include "third_party/blink/renderer/core/style/computed_style.h"
-#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace blink {
 
@@ -77,6 +81,58 @@ bool ShouldCloneBlockStartBorderPadding(const BoxFragmentBuilder& builder) {
   return !previous_break_token->IsAtBlockEnd();
 }
 
+void PostProcessFragmentedOofContainer(FragmentedOofContainer* container,
+                                       const LayoutBox* containing_block) {
+  InlineContainingBlockMap& inline_containing_block_map =
+      container->GetInlineContainingBlockMap();
+  if (!inline_containing_block_map.empty()) {
+    DCHECK(containing_block);
+    ComputeInlineContainerGeometry(*containing_block,
+                                   &inline_containing_block_map);
+  }
+
+  for (auto [child_containing_block, child] : container->Children()) {
+    PostProcessFragmentedOofContainer(child, child_containing_block);
+  }
+}
+
+bool BuildFragmentedOofContainerTreeForNode(
+    const LogicalOofPositionedNode& oof_node,
+    const FragmentedOofPath* source,
+    FragmentedOofContainer* container) {
+  const LayoutBox& containing_block = source->GetLayoutBox();
+  WritingDirectionMode writing_direction =
+      containing_block.Style().GetWritingDirection();
+  WritingModeConverter converter(writing_direction,
+                                 containing_block.StitchedSize());
+  LayoutUnit containing_block_size =
+      converter.ToLogical(containing_block.PhysicalPaddingBoxRect().size)
+          .block_size;
+
+  FragmentedOofContainer& child_container =
+      container->EnsureChild(containing_block, containing_block_size);
+  if (const FragmentedOofPath* child_source = source->Child()) {
+    // Build and walk down to the containing block of the OOF.
+    return BuildFragmentedOofContainerTreeForNode(oof_node, child_source,
+                                                  &child_container);
+  }
+
+  child_container.AddOofPositionedNode(oof_node);
+  const OofInlineContainer<LogicalOffset>& inline_container_info =
+      oof_node.InlineContainerInfo();
+  if (const LayoutInline* inline_container =
+          inline_container_info.Container()) {
+    child_container.EnsureInlineContainingBlock(
+        *inline_container, inline_container_info.RelativeOffset());
+  }
+
+  const FragmentedOofInfo& info = source->GetFragmentedOofInfo();
+  bool is_paginated_root = containing_block.IsLayoutView();
+  return info.WasDiscoveredTooLate() ||
+         (!is_paginated_root &&
+          containing_block_size != info.ContainingBlockSizeUsed());
+}
+
 }  // anonymous namespace
 
 EBreakBetween JoinFragmentainerBreakValues(EBreakBetween first_value,
@@ -130,8 +186,10 @@ template bool CORE_TEMPLATE_EXPORT IsAvoidBreakValue(const ConstraintSpace&,
 EBreakBetween CalculateBreakBetweenValue(LayoutInputNode child,
                                          const LayoutResult& layout_result,
                                          const BoxFragmentBuilder& builder) {
-  if (child.IsInline())
-    return EBreakBetween::kAuto;
+  if (child.IsInline()) {
+    // Inline children may carry propagated break values from block descendants.
+    return builder.JoinedBreakBetweenValue(layout_result.InitialBreakBefore());
+  }
 
   // Since it's not an inline node, if we have a fragment at all, it has to be a
   // box fragment.
@@ -163,11 +221,34 @@ EBreakBetween CalculateBreakBetweenValue(LayoutInputNode child,
     }
     // If the page name propagated from the child differs from what we already
     // have, we need to break before the child.
-    if (box_fragment->PageName() != current_name) {
+    AtomicString child_page_name =
+        PageNameForChildFragment(builder, *box_fragment);
+    if (child_page_name != current_name) {
       return EBreakBetween::kPage;
     }
   }
   return break_before;
+}
+
+AtomicString PageNameForChildFragment(const BoxFragmentBuilder& builder,
+                                      const PhysicalBoxFragment& child) {
+  if (const AtomicString propagated_name = child.PropagatedPageName()) {
+    return propagated_name;
+  }
+  if (const AtomicString& local_name = child.Style().Page()) {
+    return local_name;
+  }
+  return builder.GetConstraintSpace().PageName();
+}
+
+bool ShouldAvoidBreakInside(const ConstraintSpace& space,
+                            const LayoutResult& result) {
+  const auto& fragment = result.GetPhysicalFragment();
+  if (fragment.IsMonolithic()) {
+    return true;
+  }
+  return fragment.IsBox() &&
+         IsAvoidBreakValue(space, fragment.Style().BreakInside());
 }
 
 bool IsBreakableAtStartOfResumedContainer(
@@ -282,31 +363,11 @@ BreakAppeal CalculateBreakAppealInside(
   return appeal;
 }
 
-LogicalSize FragmentainerLogicalCapacity(
-    const PhysicalBoxFragment& fragmentainer) {
-  DCHECK(fragmentainer.IsFragmentainerBox());
-  LogicalSize logical_size =
-      WritingModeConverter(fragmentainer.Style().GetWritingDirection())
-          .ToLogical(fragmentainer.Size());
-  // TODO(layout-dev): This should really be checking if there are any
-  // descendants that take up block space rather than if it has overflow. In
-  // other words, we would still want to clamp a zero height fragmentainer if
-  // it had content with zero inline size and non-zero block size. This would
-  // likely require us to store an extra flag on PhysicalBoxFragment.
-  if (fragmentainer.HasScrollableOverflow()) {
-    // Don't clamp the fragmentainer to a block size of 1 if it is truly a
-    // zero-height column.
-    logical_size.block_size =
-        ClampedToValidFragmentainerCapacity(logical_size.block_size);
-  }
-  return logical_size;
-}
-
 LogicalOffset GetFragmentainerProgression(const BoxFragmentBuilder& builder,
                                           FragmentationType type) {
   if (type == kFragmentColumn) {
     LayoutUnit column_inline_progression = ColumnInlineProgression(
-        builder.ChildAvailableSize().inline_size, builder.Style());
+        builder.Style(), builder.ChildAvailableSize().inline_size);
     return LogicalOffset(column_inline_progression, LayoutUnit());
   }
   DCHECK_EQ(type, kFragmentPage);
@@ -345,6 +406,7 @@ void SetupSpaceBuilderForFragmentation(const ConstraintSpace& parent_space,
 
   if (parent_space.IsInsideBalancedColumns())
     builder->SetIsInsideBalancedColumns();
+  builder->SetIsInsideBreakAvoid(parent_space.IsInsideBreakAvoid());
 
   // We lack the required machinery to resume layout inside out-of-flow
   // positioned elements during regular layout. OOFs are handled by regular
@@ -380,10 +442,14 @@ void SetupSpaceBuilderForFragmentation(
   LayoutUnit fragmentainer_block_offset =
       FragmentainerOffset(parent_fragment_builder, /*is_for_children=*/true) +
       fragmentainer_offset_delta;
-  return SetupSpaceBuilderForFragmentation(
+  SetupSpaceBuilderForFragmentation(
       parent_fragment_builder.GetConstraintSpace(), child,
       fragmentainer_block_offset, fragmentainer_block_size,
       parent_fragment_builder.RequiresContentBeforeBreaking(), builder);
+  if (IsAvoidBreakValue(parent_fragment_builder.GetConstraintSpace(),
+                        parent_fragment_builder.Style().BreakInside())) {
+    builder->SetIsInsideBreakAvoid(true);
+  }
 }
 
 void SetupFragmentBuilderForFragmentation(
@@ -392,9 +458,8 @@ void SetupFragmentBuilderForFragmentation(
     const BlockBreakToken* previous_break_token,
     BoxFragmentBuilder* builder) {
   // When resuming layout after a break, we may not be allowed to break again
-  // (because of clipped overflow). In such situations, we should not call
-  // SetHasBlockFragmentation(), but we still need to resume layout correctly,
-  // based on the previous break token.
+  // (because of clipped overflow). In such situations we still need to resume
+  // layout correctly, based on the previous break token.
   DCHECK(space.HasBlockFragmentation() || previous_break_token);
   // If the node itself is monolithic, we shouldn't be here.
   DCHECK(!node.IsMonolithic() || space.IsAnonymous());
@@ -413,12 +478,6 @@ void SetupFragmentBuilderForFragmentation(
   builder->SetIsMonolithic(!space.IsAnonymous() &&
                            space.IsBlockFragmentationForcedOff() &&
                            !IsBreakInside(previous_break_token));
-
-  if (space.HasBlockFragmentation())
-    builder->SetHasBlockFragmentation();
-
-  if (space.IsInitialColumnBalancingPass())
-    builder->SetIsInitialColumnBalancingPass();
 
   unsigned sequence_number = 0;
   if (previous_break_token && !previous_break_token->IsBreakBefore()) {
@@ -509,7 +568,7 @@ void SetupFragmentBuilderForFragmentation(
     }
   }
 
-  if (builder->IsInitialColumnBalancingPass()) {
+  if (space.IsInitialColumnBalancingPass()) {
     const BoxStrut& unbreakable = builder->BorderScrollbarPadding();
     builder->PropagateTallestUnbreakableBlockSize(unbreakable.block_start);
     builder->PropagateTallestUnbreakableBlockSize(unbreakable.block_end);
@@ -527,7 +586,8 @@ bool ShouldIncludeBlockEndBorderPadding(const BoxFragmentBuilder& builder) {
     // Past the block-end, and therefore past block-end border+padding.
     return false;
   }
-  if (!builder.ShouldBreakInside() || builder.IsKnownToFitInFragmentainer() ||
+  if (!builder.ShouldBreakInsideForContent() ||
+      builder.IsKnownToFitInFragmentainer() ||
       builder.ShouldCloneBoxEndDecorations()) {
     return true;
   }
@@ -593,13 +653,6 @@ BreakStatus FinishFragmentation(BoxFragmentBuilder* builder) {
     // node is concerned.
     space_left = std::max(
         space_left, desired_intrinsic_block_size - subtractable_border_padding);
-  }
-
-  if (space.IsPaginated()) {
-    // Descendants take precedence, but if none of them propagated a page name,
-    // use the one specified on this element (or on something in the ancestry)
-    // now, if any.
-    builder->SetPageNameIfNeeded(space.PageName());
   }
 
   if (builder->FoundColumnSpanner())
@@ -687,18 +740,22 @@ BreakStatus FinishFragmentation(BoxFragmentBuilder* builder) {
                                 final_block_size);
   builder->SetFragmentBlockSize(final_block_size);
 
-  if (builder->FoundColumnSpanner() || !space.HasBlockFragmentation())
+  if (!space.HasBlockFragmentation()) {
     return BreakStatus::kContinue;
+  }
 
   bool was_broken_by_child = builder->HasInflowChildBreakInside();
   if (!was_broken_by_child && space.IsNewFormattingContext())
     was_broken_by_child = builder->GetExclusionSpace().HasFragmentainerBreak();
 
-  if (space_left == kIndefiniteSize) {
-    // We don't know how space is available (initial column balancing pass), so
-    // we won't break.
-    if (!was_broken_by_child)
+  if (space_left == kIndefiniteSize || builder->FoundColumnSpanner()) {
+    // We don't know how much space is available (initial column balancing
+    // pass), so we won't break. Mark that we're at the block end unless there's
+    // a (forced) break inside, or if we were already at the block end before
+    // laying out this fragment.
+    if (!was_broken_by_child || is_past_end) {
       builder->SetIsAtBlockEnd();
+    }
     return BreakStatus::kContinue;
   }
 
@@ -716,7 +773,7 @@ BreakStatus FinishFragmentation(BoxFragmentBuilder* builder) {
     }
   }
 
-  if (builder->ShouldBreakInside()) {
+  if (builder->ShouldBreakInsideForContent()) {
     // We need to break before or inside one of our children (or have already
     // done so). Even if we fit within the remaining space, and even if the
     // child involved in the break were to be in a parallel flow, we still need
@@ -748,7 +805,7 @@ BreakStatus FinishFragmentation(BoxFragmentBuilder* builder) {
       // at the end. If block-size is unconstrained (or at least allowed to grow
       // a bit more), we're only at the end if no in-flow content inside broke.
       if (!was_broken_by_child || builder->IsKnownToFitInFragmentainer()) {
-        if (node.HasNonVisibleBlockOverflow() && builder->ShouldBreakInside()) {
+        if (node.HasNonVisibleBlockOverflow()) {
           // We have reached the end of a fragmentable node that clips overflow
           // in the block direction. If something broke inside at this point, we
           // need to relayout without fragmentation, so that we don't generate
@@ -767,8 +824,7 @@ BreakStatus FinishFragmentation(BoxFragmentBuilder* builder) {
       // consumed block-size includes the entire remainder of the fragmentainer.
       // The fragment will normally take up all that space, but not if we've
       // reached the end of the node (and we are breaking because of
-      // overflow). We include the entire fragmentainer in consumed block-size
-      // in order to write offsets correctly back to legacy layout.
+      // overflow).
       builder->SetConsumedBlockSize(previously_consumed_block_size +
                                     std::max(final_block_size, space_left));
     } else {
@@ -843,23 +899,6 @@ BreakStatus FinishFragmentationForFragmentainer(BoxFragmentBuilder* builder) {
     consumed_block_size += fragmentainer_capacity;
     builder->SetConsumedBlockSize(consumed_block_size);
 
-    // We clamp the fragmentainer block size from 0 to 1 for legacy write-back
-    // if there is content that overflows the zero-height fragmentainer.
-    // Set the consumed block size adjustment for legacy if this results
-    // in a different consumed block size than is used for NG layout.
-    LayoutUnit consumed_block_size_for_legacy =
-        previous_break_token
-            ? previous_break_token->ConsumedBlockSizeForLegacy()
-            : LayoutUnit();
-    LayoutUnit legacy_fragmentainer_block_size =
-        (builder->IntrinsicBlockSize() > LayoutUnit()) ? fragmentainer_capacity
-                                                       : block_size;
-    LayoutUnit consumed_block_size_legacy_adjustment =
-        consumed_block_size_for_legacy + legacy_fragmentainer_block_size -
-        consumed_block_size;
-    builder->SetConsumedBlockSizeLegacyAdjustment(
-        consumed_block_size_legacy_adjustment);
-
     if (previous_break_token && previous_break_token->MonolithicOverflow()) {
       // Add pages as long as there's monolithic overflow that requires it.
       LayoutUnit remaining_overflow =
@@ -910,16 +949,15 @@ bool HasBreakOpportunityBeforeNextChild(
   return fragment.BlockSize() != LayoutUnit();
 }
 
-BreakStatus BreakBeforeChildIfNeeded(
-    const ConstraintSpace& space,
-    LayoutInputNode child,
-    const LayoutResult& layout_result,
-    LayoutUnit fragmentainer_block_offset,
-    LayoutUnit fragmentainer_block_size,
-    bool has_container_separation,
-    BoxFragmentBuilder* builder,
-    bool is_row_item,
-    FlexColumnBreakInfo* flex_column_break_info) {
+BreakStatus BreakBeforeChildIfNeeded(LayoutInputNode child,
+                                     const LayoutResult& layout_result,
+                                     LayoutUnit fragmentainer_block_offset,
+                                     LayoutUnit fragmentainer_block_size,
+                                     bool has_container_separation,
+                                     BoxFragmentBuilder* builder,
+                                     bool is_row_item,
+                                     ColumnBreakInfo* column_break_info) {
+  const ConstraintSpace& space = builder->GetConstraintSpace();
   DCHECK(space.HasBlockFragmentation());
 
   // Break-before and break-after are handled at the row level.
@@ -927,7 +965,7 @@ BreakStatus BreakBeforeChildIfNeeded(
     EBreakBetween break_between =
         CalculateBreakBetweenValue(child, layout_result, *builder);
     if (IsForcedBreakValue(space, break_between)) {
-      BreakBeforeChild(space, child, &layout_result, fragmentainer_block_offset,
+      BreakBeforeChild(child, &layout_result, fragmentainer_block_offset,
                        fragmentainer_block_size, kBreakAppealPerfect,
                        /*is_forced_break=*/true, builder);
       return BreakStatus::kBrokeBefore;
@@ -942,25 +980,24 @@ BreakStatus BreakBeforeChildIfNeeded(
   if (MovePastBreakpoint(space, child, layout_result,
                          fragmentainer_block_offset, fragmentainer_block_size,
                          appeal_before, builder, is_row_item,
-                         flex_column_break_info)) {
+                         column_break_info)) {
     return BreakStatus::kContinue;
   }
 
   // Breaking inside the child isn't appealing, and we're out of space. Figure
   // out where to insert a soft break. It will either be before this child, or
   // before an earlier sibling, if there's a more appealing breakpoint there.
-  if (!AttemptSoftBreak(
-          space, child, &layout_result, fragmentainer_block_offset,
-          fragmentainer_block_size, appeal_before, builder,
-          /*block_size_override=*/std::nullopt, flex_column_break_info)) {
+  if (!AttemptSoftBreak(child, &layout_result, fragmentainer_block_offset,
+                        fragmentainer_block_size, appeal_before, builder,
+                        /*block_size_override=*/std::nullopt,
+                        column_break_info)) {
     return BreakStatus::kNeedsEarlierBreak;
   }
 
   return BreakStatus::kBrokeBefore;
 }
 
-void BreakBeforeChild(const ConstraintSpace& space,
-                      LayoutInputNode child,
+void BreakBeforeChild(LayoutInputNode child,
                       const LayoutResult* layout_result,
                       LayoutUnit fragmentainer_block_offset,
                       LayoutUnit fragmentainer_block_size,
@@ -979,8 +1016,9 @@ void BreakBeforeChild(const ConstraintSpace& space,
   }
 #endif
 
+  const ConstraintSpace& space = builder->GetConstraintSpace();
   if (space.HasKnownFragmentainerBlockSize()) {
-    PropagateSpaceShortage(space, layout_result, fragmentainer_block_offset,
+    PropagateSpaceShortage(layout_result, fragmentainer_block_offset,
                            fragmentainer_block_size, builder,
                            block_size_override);
   }
@@ -994,13 +1032,29 @@ void BreakBeforeChild(const ConstraintSpace& space,
   builder->AddBreakBeforeChild(child, appeal, is_forced_break);
 }
 
-void PropagateSpaceShortage(const ConstraintSpace& space,
-                            const LayoutResult* layout_result,
+LayoutUnit CalculateUnbreakableBlockSize(
+    const ConstraintSpace& space,
+    const LayoutResult& result,
+    LayoutUnit fragmentainer_block_offset) {
+  LayoutUnit block_size =
+      BlockSizeForFragmentation(result, space.GetWritingDirection());
+
+  // Whatever is before the block-start of the fragmentainer isn't considered to
+  // intersect with the fragmentainer, so subtract it (by adding the negative
+  // offset).
+  if (fragmentainer_block_offset < LayoutUnit()) {
+    block_size += fragmentainer_block_offset;
+  }
+  return block_size;
+}
+
+void PropagateSpaceShortage(const LayoutResult* layout_result,
                             LayoutUnit fragmentainer_block_offset,
                             LayoutUnit fragmentainer_block_size,
                             FragmentBuilder* builder,
                             std::optional<LayoutUnit> block_size_override) {
   // Only multicol cares about space shortage.
+  const ConstraintSpace& space = builder->GetConstraintSpace();
   if (space.BlockFragmentationType() != kFragmentColumn)
     return;
 
@@ -1040,9 +1094,10 @@ LayoutUnit CalculateSpaceShortage(
     if (layout_result->Status() != LayoutResult::kSuccess) {
       return kIndefiniteSize;
     }
-    LogicalFragment fragment(space.GetWritingDirection(),
-                             layout_result->GetPhysicalFragment());
-    space_shortage = fragmentainer_block_offset + fragment.BlockSize() -
+
+    LayoutUnit child_block_size =
+        BlockSizeForFragmentation(*layout_result, space.GetWritingDirection());
+    space_shortage = fragmentainer_block_offset + child_block_size -
                      fragmentainer_block_size;
   } else {
     // However, if space shortage was reported inside the child, use that. If we
@@ -1074,7 +1129,7 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
                         BreakAppeal appeal_before,
                         BoxFragmentBuilder* builder,
                         bool is_row_item,
-                        FlexColumnBreakInfo* flex_column_break_info) {
+                        ColumnBreakInfo* column_break_info) {
   if (layout_result.Status() != LayoutResult::kSuccess) {
     // Layout aborted - no fragment was produced. There's nothing to move
     // past. We need to break before.
@@ -1108,25 +1163,20 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
     }
   }
 
-  if (!space.HasKnownFragmentainerBlockSize() &&
-      space.IsInitialColumnBalancingPass() && builder) {
-    if (layout_result.GetPhysicalFragment().IsMonolithic() ||
-        (child.IsBlock() &&
-         IsAvoidBreakValue(space, child.Style().BreakInside()))) {
-      // If this is the initial column balancing pass, attempt to make the
-      // column block-size at least as large as the tallest piece of monolithic
-      // content and/or block with break-inside:avoid.
-      LayoutUnit block_size =
-          BlockSizeForFragmentation(layout_result, space.GetWritingDirection());
-      PropagateUnbreakableBlockSize(block_size, fragmentainer_block_offset,
-                                    builder);
-    }
+  if (space.IsInitialColumnBalancingPass() && builder &&
+      ShouldAvoidBreakInside(space, layout_result)) {
+    // If this is the initial column balancing pass, attempt to make the column
+    // block-size at least as large as the tallest piece of monolithic content
+    // and/or block with break-inside:avoid.
+    LayoutUnit block_size = CalculateUnbreakableBlockSize(
+        space, layout_result, fragmentainer_block_offset);
+    builder->PropagateTallestUnbreakableBlockSize(block_size);
   }
 
   bool move_past =
       MovePastBreakpoint(space, layout_result, fragmentainer_block_offset,
                          fragmentainer_block_size, appeal_before, builder,
-                         is_row_item, flex_column_break_info);
+                         is_row_item, column_break_info);
 
   if (move_past && builder && child.IsBlock() && !is_row_item) {
     // We're tentatively not going to break before this child, but we'll check
@@ -1136,9 +1186,8 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
     // that we know what do to in order to honor orphans and widows, if at all
     // possible. We also only do this for non-row items since items in a row
     // will be parallel to one another.)
-    UpdateEarlyBreakAtBlockChild(space, To<BlockNode>(child), layout_result,
-                                 appeal_before, builder,
-                                 flex_column_break_info);
+    UpdateEarlyBreakAtBlockChild(To<BlockNode>(child), layout_result,
+                                 appeal_before, builder, column_break_info);
   }
 
   return move_past;
@@ -1151,7 +1200,7 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
                         BreakAppeal appeal_before,
                         BoxFragmentBuilder* builder,
                         bool is_row_item,
-                        FlexColumnBreakInfo* flex_column_break_info) {
+                        ColumnBreakInfo* column_break_info) {
   DCHECK_EQ(layout_result.Status(), LayoutResult::kSuccess);
 
   if (!space.HasKnownFragmentainerBlockSize()) {
@@ -1212,10 +1261,10 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
         // it has the same appeal or higher than breaking before or breaking
         // earlier.
         if (appeal_inside >= appeal_before) {
-          if (flex_column_break_info) {
-            if (!flex_column_break_info->early_break ||
+          if (column_break_info) {
+            if (!column_break_info->early_break ||
                 appeal_inside >=
-                    flex_column_break_info->early_break->GetBreakAppeal()) {
+                    column_break_info->early_break->GetBreakAppeal()) {
               move_past = true;
             }
           } else if (!builder || !builder->HasEarlyBreak() ||
@@ -1241,8 +1290,7 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
         // We're moving past the breakpoint even if the child doesn't fit. This
         // may happen with monolithic content at the beginning of the
         // fragmentainer. Report space shortage.
-        PropagateSpaceShortage(space, &layout_result,
-                               fragmentainer_block_offset,
+        PropagateSpaceShortage(&layout_result, fragmentainer_block_offset,
                                fragmentainer_block_size, builder);
       }
     }
@@ -1253,12 +1301,11 @@ bool MovePastBreakpoint(const ConstraintSpace& space,
   return false;
 }
 
-void UpdateEarlyBreakAtBlockChild(const ConstraintSpace& space,
-                                  BlockNode child,
+void UpdateEarlyBreakAtBlockChild(BlockNode child,
                                   const LayoutResult& layout_result,
                                   BreakAppeal appeal_before,
                                   BoxFragmentBuilder* builder,
-                                  FlexColumnBreakInfo* flex_column_break_info) {
+                                  ColumnBreakInfo* column_break_info) {
   // We may need to create early-breaks even if we have broken inside the child,
   // in case it establishes a parallel flow, in which case a break inside won't
   // help honor any break avoidance requests that come after this child. But
@@ -1271,17 +1318,18 @@ void UpdateEarlyBreakAtBlockChild(const ConstraintSpace& space,
     // If the child broke inside, it shouldn't have any early-break.
     DCHECK(!IsBreakInside(break_token));
 
+    const ConstraintSpace& space = builder->GetConstraintSpace();
     appeal_inside = CalculateBreakAppealInside(space, layout_result,
                                                breakpoint->GetBreakAppeal());
-    if (flex_column_break_info) {
-      if (!flex_column_break_info->early_break ||
-          flex_column_break_info->early_break->GetBreakAppeal() <=
+    if (column_break_info) {
+      if (!column_break_info->early_break ||
+          column_break_info->early_break->GetBreakAppeal() <=
               breakpoint->GetBreakAppeal()) {
         // Found a good breakpoint inside the child. Add the child to the early
         // break chain for the current column.
         auto* parent_break =
             MakeGarbageCollected<EarlyBreak>(child, appeal_inside, breakpoint);
-        flex_column_break_info->early_break = parent_break;
+        column_break_info->early_break = parent_break;
       }
     } else if (!builder->HasEarlyBreak() ||
                builder->GetEarlyBreak().GetBreakAppeal() <=
@@ -1301,12 +1349,12 @@ void UpdateEarlyBreakAtBlockChild(const ConstraintSpace& space,
   if (appeal_before <= appeal_inside)
     return;
 
-  if (flex_column_break_info) {
-    if (flex_column_break_info->early_break &&
-        flex_column_break_info->early_break->GetBreakAppeal() > appeal_before) {
+  if (column_break_info) {
+    if (column_break_info->early_break &&
+        column_break_info->early_break->GetBreakAppeal() > appeal_before) {
       return;
     }
-    flex_column_break_info->early_break =
+    column_break_info->early_break =
         MakeGarbageCollected<EarlyBreak>(child, appeal_before);
     return;
   }
@@ -1320,23 +1368,22 @@ void UpdateEarlyBreakAtBlockChild(const ConstraintSpace& space,
       MakeGarbageCollected<EarlyBreak>(child, appeal_before));
 }
 
-bool AttemptSoftBreak(const ConstraintSpace& space,
-                      LayoutInputNode child,
+bool AttemptSoftBreak(LayoutInputNode child,
                       const LayoutResult* layout_result,
                       LayoutUnit fragmentainer_block_offset,
                       LayoutUnit fragmentainer_block_size,
                       BreakAppeal appeal_before,
                       BoxFragmentBuilder* builder,
                       std::optional<LayoutUnit> block_size_override,
-                      FlexColumnBreakInfo* flex_column_break_info) {
+                      ColumnBreakInfo* column_break_info) {
   DCHECK(layout_result || block_size_override);
   // If there's a breakpoint with higher appeal among earlier siblings, we need
   // to abort and re-layout to that breakpoint.
   bool found_earlier_break = false;
-  if (flex_column_break_info) {
+  if (column_break_info) {
     found_earlier_break =
-        flex_column_break_info->early_break &&
-        flex_column_break_info->early_break->GetBreakAppeal() > appeal_before;
+        column_break_info->early_break &&
+        column_break_info->early_break->GetBreakAppeal() > appeal_before;
   } else {
     found_earlier_break =
         builder->HasEarlyBreak() &&
@@ -1345,7 +1392,7 @@ bool AttemptSoftBreak(const ConstraintSpace& space,
   if (found_earlier_break) {
     // Found a better place to break. Before aborting, calculate and report
     // space shortage from where we'd actually break.
-    PropagateSpaceShortage(space, layout_result, fragmentainer_block_offset,
+    PropagateSpaceShortage(layout_result, fragmentainer_block_offset,
                            fragmentainer_block_size, builder,
                            block_size_override);
     return false;
@@ -1354,10 +1401,26 @@ bool AttemptSoftBreak(const ConstraintSpace& space,
   // Break before the child. Note that there may be a better break further up
   // with higher appeal (but it's too early to tell), in which case this
   // breakpoint will be replaced.
-  BreakBeforeChild(space, child, layout_result, fragmentainer_block_offset,
+  BreakBeforeChild(child, layout_result, fragmentainer_block_offset,
                    fragmentainer_block_size, appeal_before,
-                   /* is_forced_break */ false, builder, block_size_override);
+                   /*is_forced_break=*/false, builder, block_size_override);
   return true;
+}
+
+FragmentationLayoutInput GetFragmentationLayoutInputForChild(
+    BlockNode child,
+    const BlockBreakToken* child_break_token,
+    const EarlyBreak* early_break,
+    const BoxFragmentBuilder& builder) {
+  const EarlyBreak* early_break_in_child = nullptr;
+  if (early_break) {
+    early_break_in_child = EnterEarlyBreakInChild(child, *early_break);
+  }
+  const FragmentedOofContainer* fragmented_oof_container =
+      builder.FragmentedOofContainerForChildNode(child);
+
+  return FragmentationLayoutInput(child_break_token, early_break_in_child,
+                                  fragmented_oof_container);
 }
 
 const EarlyBreak* EnterEarlyBreakInChild(const BlockNode& child,
@@ -1388,7 +1451,9 @@ ConstraintSpace CreateConstraintSpaceForFragmentainer(
     LogicalSize fragmentainer_size,
     LogicalSize percentage_resolution_size,
     bool balance_columns,
-    BreakAppeal min_break_appeal) {
+    BreakAppeal min_break_appeal,
+    LayoutUnit block_start_annotation_space,
+    const BoxFragmentBuilder* container_builder) {
   ConstraintSpaceBuilder space_builder(
       parent_space, parent_space.GetWritingDirection(), /* is_new_fc */ true);
   space_builder.SetAvailableSize(fragmentainer_size);
@@ -1398,6 +1463,9 @@ ConstraintSpace CreateConstraintSpaceForFragmentainer(
   space_builder.SetShouldPropagateChildBreakValues();
   space_builder.SetFragmentainerBlockSize(fragmentainer_size.block_size);
   space_builder.SetIsAnonymous(true);
+  if (RuntimeEnabledFeatures::AnnotationSpaceForMultiColEnabled()) {
+    space_builder.SetBlockStartAnnotationSpace(block_start_annotation_space);
+  }
   if (fragmentation_type == kFragmentColumn) {
     space_builder.SetIsInColumnBfc();
   }
@@ -1405,9 +1473,14 @@ ConstraintSpace CreateConstraintSpaceForFragmentainer(
     DCHECK_EQ(fragmentation_type, kFragmentColumn);
     space_builder.SetIsInsideBalancedColumns();
   }
+  space_builder.SetIsInsideBreakAvoid(false);
   space_builder.SetMinBreakAppeal(min_break_appeal);
   space_builder.SetBaselineAlgorithmType(
       parent_space.GetBaselineAlgorithmType());
+
+  if (container_builder && container_builder->ShouldTextBoxTrim()) {
+    SetTextBoxTrimOnChildSpaceBuilder(*container_builder, &space_builder);
+  }
 
   return space_builder.ToConstraintSpace();
 }
@@ -1472,44 +1545,17 @@ const BlockBreakToken* FindPreviousBreakToken(
   return previous_fragment->GetBreakToken();
 }
 
+const BreakTokenAlgorithmData* GetFirstFragmentBreakTokenData(
+    const PhysicalBoxFragment& fragment) {
+  const auto* box = To<LayoutBox>(fragment.GetLayoutObject());
+  const auto* first_break_token = box->GetPhysicalFragment(0)->GetBreakToken();
+  return first_break_token ? first_break_token->TokenData() : nullptr;
+}
+
 wtf_size_t BoxFragmentIndex(const PhysicalBoxFragment& fragment) {
   DCHECK(!fragment.IsInlineBox());
   const BlockBreakToken* token = FindPreviousBreakToken(fragment);
   return token ? token->SequenceNumber() + 1 : 0;
-}
-
-wtf_size_t PreviousInnerFragmentainerIndex(
-    const PhysicalBoxFragment& fragment) {
-  // This should be a fragmentation context root, typically a multicol
-  // container.
-  DCHECK(fragment.IsFragmentationContextRoot());
-
-  const LayoutBox* box = To<LayoutBox>(fragment.GetLayoutObject());
-  DCHECK_GE(box->PhysicalFragmentCount(), 1u);
-  if (box->PhysicalFragmentCount() == 1)
-    return 0;
-
-  wtf_size_t idx = 0;
-  // Walk the list of fragments generated by the node, until we reach the
-  // specified one. Note that some fragments may not contain any fragmentainers
-  // at all, if all the space is taken up by column spanners, for instance.
-  for (const PhysicalBoxFragment& walker : box->PhysicalFragments()) {
-    if (&walker == &fragment)
-      return idx;
-    // Find the last fragmentainer inside this fragment.
-    auto children = walker.Children();
-    for (auto& child : base::Reversed(children)) {
-      if (!child->IsFragmentainerBox()) {
-        // Not a fragmentainer (could be a spanner, OOF, etc.)
-        continue;
-      }
-      const auto* token = To<BlockBreakToken>(child->GetBreakToken());
-      idx = token->SequenceNumber() + 1;
-      break;
-    }
-  }
-
-  NOTREACHED();
 }
 
 PhysicalOffset OffsetInStitchedFragments(
@@ -1520,44 +1566,13 @@ PhysicalOffset OffsetInStitchedFragments(
   LayoutUnit fragment_block_offset;
   const LayoutBox* layout_box = To<LayoutBox>(fragment.GetLayoutObject());
   const auto& first_fragment = *layout_box->GetPhysicalFragment(0);
-  if (first_fragment.GetBreakToken() &&
-      first_fragment.GetBreakToken()->IsRepeated()) {
-    // Repeated content isn't stitched.
-    stitched_block_size =
-        LogicalFragment(writing_direction, first_fragment).BlockSize();
-  } else {
+  if (!first_fragment.GetBreakToken() ||
+      !first_fragment.GetBreakToken()->IsRepeated()) {
     if (const auto* previous_break_token = FindPreviousBreakToken(fragment)) {
       fragment_block_offset = previous_break_token->ConsumedBlockSize();
     }
-    if (fragment.IsOnlyForNode()) {
-      stitched_block_size =
-          LogicalFragment(writing_direction, fragment).BlockSize();
-    } else {
-      wtf_size_t idx = layout_box->PhysicalFragmentCount();
-      DCHECK_GT(idx, 1u);
-      idx--;
-      // Calculating the stitched size is straight-forward if the node isn't
-      // overflowed: Just add the consumed block-size of the last break token
-      // and the block-size of the last fragment. If it is overflowed, on the
-      // other hand, we need to search backwards until we find the end of the
-      // block-end border edge.
-      while (idx) {
-        const PhysicalBoxFragment* walker =
-            layout_box->GetPhysicalFragment(idx);
-        stitched_block_size =
-            LogicalFragment(writing_direction, *walker).BlockSize();
-
-        // Look at the preceding break token.
-        idx--;
-        const BlockBreakToken* break_token =
-            layout_box->GetPhysicalFragment(idx)->GetBreakToken();
-        if (!break_token->IsAtBlockEnd()) {
-          stitched_block_size += break_token->ConsumedBlockSize();
-          break;
-        }
-      }
-    }
   }
+  stitched_block_size = layout_box->StitchedBlockSize();
   LogicalSize stitched_fragments_logical_size(
       LogicalFragment(writing_direction, fragment).InlineSize(),
       stitched_block_size);
@@ -1581,12 +1596,22 @@ LayoutUnit BlockSizeForFragmentation(
     // other kind of monolithic content.
     WritingMode writing_mode = container_writing_direction.GetWritingMode();
     LogicalSize logical_size =
-        result.GetPhysicalFragment().Size().ConvertToLogical(writing_mode);
+        ToLogicalSize(result.GetPhysicalFragment().Size(), writing_mode);
     block_size = logical_size.block_size;
 
     // Then remove any block-end trimming, since it shouldn't take up space in
     // ancestry layout.
     block_size -= result.TrimBlockEndBy().value_or(LayoutUnit());
+
+    if (const auto* box_fragment =
+            DynamicTo<PhysicalBoxFragment>(&result.GetPhysicalFragment())) {
+      if (box_fragment->IsFloating()) {
+        // Margins on floats do not break or truncate.
+        BoxStrut margins = box_fragment->Margins().ConvertToLogical(
+            container_writing_direction);
+        block_size += margins.BlockSum();
+      }
+    }
   }
 
   // Ruby annotations do not take up space in the line box, so we need this to
@@ -1598,6 +1623,67 @@ LayoutUnit BlockSizeForFragmentation(
     block_size += annotation_overflow;
 
   return block_size;
+}
+
+bool BuildFragmentedOofContainerTree(const LayoutResult& layout_result,
+                                     BoxFragmentBuilder* builder) {
+  DCHECK(!builder->GetConstraintSpace().HasBlockFragmentation());
+
+  // For successful layout, at the outermost fragmentation context root, if
+  // side-effects are allowed, go through all fragmentable OOFs and see if they
+  // belong in an earlier fragmentainer than where they were discovered, or
+  // whether the final (stitched) containing block-size wasn't known upon
+  // layout, and this affects positioning or layout. Out-of-flow layout is
+  // always disabled if side-effects are disabled, so bail in that case, and
+  // also on unsuccessful layout.
+  if (DisableLayoutSideEffectsScope::IsDisabled() ||
+      layout_result.Status() != LayoutResult::kSuccess) {
+    return false;
+  }
+
+  const auto& fragment =
+      To<PhysicalBoxFragment>(layout_result.GetPhysicalFragment());
+  base::span<PhysicalOofPositionedNode> propagated_oofs =
+      fragment.OutOfFlowPositionedDescendants();
+  if (propagated_oofs.empty()) {
+    return false;
+  }
+
+  auto* fragmented_oof_container_root =
+      MakeGarbageCollected<FragmentedOofContainer>(LayoutUnit());
+  WritingModeConverter converter(fragment.Style().GetWritingDirection(),
+                                 fragment.Size());
+  bool needs_relayout = false;
+  for (const PhysicalOofPositionedNode& descendant : propagated_oofs) {
+    const FragmentedOofPath* path = descendant.GetFragmentedOofPath();
+    if (!path) {
+      // This OOF doesn't participate in fragmentation.
+      continue;
+    }
+    LogicalOofPositionedNode logical_descendant =
+        PhysicalOofPositionedNodeToLogical(descendant, converter);
+
+    if (const FragmentedOofPath* source = path->Child()) {
+      needs_relayout |= BuildFragmentedOofContainerTreeForNode(
+          logical_descendant, source, fragmented_oof_container_root);
+    } else {
+      // This happens when the containing block of an OOF is the initial
+      // containing block (only for pagination). These will always have the
+      // right dimensions in the first layout pass, but in case we need another
+      // pass because of something else, they need to be in the list, so that
+      // they get picked up and laid out during layout.
+      fragmented_oof_container_root->AddOofPositionedNode(logical_descendant);
+    }
+  }
+
+  PostProcessFragmentedOofContainer(fragmented_oof_container_root,
+                                    /*containing_block=*/nullptr);
+
+  // Set it in the current builder. It will then be picked up by the re-layout
+  // algorithm.
+  builder->SetFragmentedOofContainer(fragmented_oof_container_root);
+
+  return needs_relayout;
 }
 
 bool CanPaintMultipleFragments(const PhysicalBoxFragment& fragment) {

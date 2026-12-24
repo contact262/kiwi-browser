@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 #include "third_party/blink/renderer/core/dom/document.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
+#include "third_party/blink/renderer/core/layout/layout_object.h"
 #include "third_party/blink/renderer/core/style/computed_style.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
 
@@ -74,9 +74,9 @@ TEST_F(ForceDarkTest, ForcedColorScheme) {
   UpdateAllLifecyclePhasesForTest();
 
   TestCase test_cases_preferred_light[] = {
-      {"t1", true, true}, {"t2", true, true}, {"t3", true, true},
-      {"t4", true, true}, {"t5", true, true}, {"t6", true, true},
-      {"t7", true, true}, {"t8", true, true},
+      {"t1", true, true},   {"t2", true, true},   {"t3", true, true},
+      {"t4", true, true},   {"t5", false, false}, {"t6", true, false},
+      {"t7", false, false}, {"t8", true, true},
   };
 
   for (const auto& test_case : test_cases_preferred_light) {
@@ -117,7 +117,7 @@ TEST_F(ForceDarkTest, ForcedColorSchemeInvalidation) {
 
   ASSERT_TRUE(GetDocument().GetSettings()->GetForceDarkModeEnabled());
   GetDocument().GetSettings()->SetForceDarkModeEnabled(false);
-  auto* t3 = GetDocument().getElementById(AtomicString("t3"));
+  auto* t3 = GetElementById("t3");
   t3->SetInlineStyleProperty(CSSPropertyID::kColorScheme, "dark");
   GetDocument().UpdateStyleAndLayoutTree();
 

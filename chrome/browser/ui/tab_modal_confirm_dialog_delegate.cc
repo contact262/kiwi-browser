@@ -8,6 +8,7 @@
 #include "content/public/browser/web_contents.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/mojom/dialog_button.mojom.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/ui_base_types.h"
 
 using content::WebContents;
@@ -27,8 +28,9 @@ TabModalConfirmDialogDelegate::~TabModalConfirmDialogDelegate() {
 }
 
 void TabModalConfirmDialogDelegate::Cancel() {
-  if (closing_)
+  if (closing_) {
     return;
+  }
   // Make sure we won't do anything when another action occurs.
   closing_ = true;
   OnCanceled();
@@ -36,8 +38,9 @@ void TabModalConfirmDialogDelegate::Cancel() {
 }
 
 void TabModalConfirmDialogDelegate::Accept() {
-  if (closing_)
+  if (closing_) {
     return;
+  }
   // Make sure we won't do anything when another action occurs.
   closing_ = true;
   OnAccepted();
@@ -45,8 +48,9 @@ void TabModalConfirmDialogDelegate::Accept() {
 }
 
 void TabModalConfirmDialogDelegate::Close() {
-  if (closing_)
+  if (closing_) {
     return;
+  }
   // Make sure we won't do anything when another action occurs.
   closing_ = true;
   OnClosed();
@@ -54,9 +58,10 @@ void TabModalConfirmDialogDelegate::Close() {
 }
 
 void TabModalConfirmDialogDelegate::LinkClicked(
-    WindowOpenDisposition disposition) {
-  if (closing_)
+    ui::mojom::WindowOpenDisposition disposition) {
+  if (closing_) {
     return;
+  }
   OnLinkClicked(disposition);
 }
 
@@ -94,13 +99,14 @@ void TabModalConfirmDialogDelegate::OnAccepted() {}
 void TabModalConfirmDialogDelegate::OnCanceled() {}
 
 void TabModalConfirmDialogDelegate::OnLinkClicked(
-    WindowOpenDisposition disposition) {}
+    ui::mojom::WindowOpenDisposition disposition) {}
 
 void TabModalConfirmDialogDelegate::OnClosed() {}
 
 void TabModalConfirmDialogDelegate::CloseDialog() {
-  if (close_delegate_)
+  if (close_delegate_) {
     close_delegate_->CloseDialog();
+  }
 }
 
 std::optional<int> TabModalConfirmDialogDelegate::GetDefaultDialogButton() {

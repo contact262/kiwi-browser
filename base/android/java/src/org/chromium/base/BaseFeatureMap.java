@@ -7,6 +7,9 @@ package org.chromium.base;
 import org.jni_zero.JNINamespace;
 import org.jni_zero.NativeMethods;
 
+import org.chromium.build.annotations.NullMarked;
+
+@NullMarked
 @JNINamespace("base::android")
 public class BaseFeatureMap extends FeatureMap {
     private static final BaseFeatureMap sInstance = new BaseFeatureMap();
@@ -14,9 +17,7 @@ public class BaseFeatureMap extends FeatureMap {
     // Do not instantiate this class.
     private BaseFeatureMap() {}
 
-    /**
-     * @return the singleton UiAndroidFeatureMap.
-     */
+    /** Returns the singleton BaseFeatureMap. */
     public static BaseFeatureMap getInstance() {
         return sInstance;
     }

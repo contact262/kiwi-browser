@@ -6,20 +6,22 @@
 
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/renderer/core/dom/dom_token_list.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
 #include "third_party/blink/renderer/core/dom/tag_collection.h"
 #include "third_party/blink/renderer/core/layout/base_layout_algorithm_test.h"
 #include "third_party/blink/renderer/core/layout/block_break_token.h"
 #include "third_party/blink/renderer/core/layout/block_node.h"
 #include "third_party/blink/renderer/core/layout/constraint_space.h"
 #include "third_party/blink/renderer/core/layout/constraint_space_builder.h"
+#include "third_party/blink/renderer/core/layout/inline/inline_cursor.h"
 #include "third_party/blink/renderer/core/layout/layout_block_flow.h"
+#include "third_party/blink/renderer/core/layout/layout_object_inlines.h"
 #include "third_party/blink/renderer/core/layout/layout_result.h"
 #include "third_party/blink/renderer/core/layout/length_utils.h"
 #include "third_party/blink/renderer/core/layout/physical_box_fragment.h"
 #include "third_party/blink/renderer/core/layout/physical_fragment.h"
 #include "third_party/blink/renderer/core/style/computed_style.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
+#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 
 namespace blink {
 namespace {
@@ -51,7 +53,8 @@ class BlockLayoutAlgorithmTest : public BaseLayoutAlgorithmTest {
         space, node, /* break_token */ nullptr, /* is_intrinsic */ true);
 
     BlockLayoutAlgorithm algorithm({node, fragment_geometry, space});
-    return algorithm.ComputeMinMaxSizes(MinMaxSizesFloatInput()).sizes;
+    return algorithm.ComputeMinMaxSizes(MinMaxSizesInput::Unconstrained())
+        .sizes;
   }
 
   const LayoutResult* RunCachedLayoutResult(const ConstraintSpace& space,
@@ -59,7 +62,7 @@ class BlockLayoutAlgorithmTest : public BaseLayoutAlgorithmTest {
     LayoutCacheStatus cache_status;
     std::optional<FragmentGeometry> initial_fragment_geometry;
     return To<LayoutBlockFlow>(node.GetLayoutBox())
-        ->CachedLayoutResult(space, nullptr, nullptr, nullptr,
+        ->CachedLayoutResult(space, FragmentationLayoutInput(),
                              &initial_fragment_geometry, &cache_status);
   }
 
@@ -75,9 +78,9 @@ class BlockLayoutAlgorithmTest : public BaseLayoutAlgorithmTest {
   template <typename UpdateFunc>
   void UpdateStyleForElement(Element* element, const UpdateFunc& update) {
     auto* layout_object = element->GetLayoutObject();
-    ComputedStyleBuilder builder(layout_object->StyleRef());
+    ComputedStyleBuilder builder(layout_object->Style());
     update(builder);
-    layout_object->SetStyle(builder.TakeStyle(),
+    layout_object->SetStyle(*builder.TakeStyle(),
                             LayoutObject::ApplyStyleChanges::kNo);
     layout_object->SetNeedsLayout("");
     UpdateAllLifecyclePhasesForTest();
@@ -109,46 +112,55 @@ TEST_F(BlockLayoutAlgorithmTest, Caching) {
   )HTML");
 
   AdvanceToLayoutPhase();
-  ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
-      {WritingMode::kHorizontalTb, TextDirection::kLtr},
-      LogicalSize(LayoutUnit(100), LayoutUnit(100)));
 
   auto* block_flow = To<LayoutBlockFlow>(GetLayoutObjectByElementId("box"));
   BlockNode node(block_flow);
 
-  const LayoutResult* result = node.Layout(space, nullptr);
-  EXPECT_EQ(PhysicalSize(30, 40), result->GetPhysicalFragment().Size());
+  {
+    const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(100), LayoutUnit(100)));
 
-  // Test pointer-equal constraint space.
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_NE(result, nullptr);
+    const LayoutResult* result = node.Layout(space);
+    EXPECT_EQ(PhysicalSize(30, 40), result->GetPhysicalFragment().Size());
 
-  // Test identical, but not pointer-equal, constraint space.
-  space = ConstructBlockLayoutTestConstraintSpace(
-      {WritingMode::kHorizontalTb, TextDirection::kLtr},
-      LogicalSize(LayoutUnit(100), LayoutUnit(100)));
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_NE(result, nullptr);
+    // Test pointer-equal constraint space.
+    result = RunCachedLayoutResult(space, node);
+    EXPECT_NE(result, nullptr);
+  }
 
-  // Test different constraint space.
-  space = ConstructBlockLayoutTestConstraintSpace(
-      {WritingMode::kHorizontalTb, TextDirection::kLtr},
-      LogicalSize(LayoutUnit(200), LayoutUnit(100)));
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_NE(result, nullptr);
+  {
+    // Test identical, but not pointer-equal, constraint space.
+    const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(100), LayoutUnit(100)));
+    const LayoutResult* result = RunCachedLayoutResult(space, node);
+    EXPECT_NE(result, nullptr);
+  }
 
-  // Test a different constraint space that will actually result in a different
-  // sized fragment.
-  space = ConstructBlockLayoutTestConstraintSpace(
-      {WritingMode::kHorizontalTb, TextDirection::kLtr},
-      LogicalSize(LayoutUnit(200), LayoutUnit(200)));
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_EQ(result, nullptr);
+  {
+    // Test different constraint space.
+    const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(200), LayoutUnit(100)));
+    const LayoutResult* result = RunCachedLayoutResult(space, node);
+    EXPECT_NE(result, nullptr);
+  }
 
-  // Test layout invalidation
-  block_flow->SetNeedsLayout("");
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_EQ(result, nullptr);
+  {
+    // Test a different constraint space that will actually result in a
+    // different sized fragment.
+    const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(200), LayoutUnit(200)));
+    const LayoutResult* result = RunCachedLayoutResult(space, node);
+    EXPECT_EQ(result, nullptr);
+
+    // Test layout invalidation
+    block_flow->SetNeedsLayout("");
+    result = RunCachedLayoutResult(space, node);
+    EXPECT_EQ(result, nullptr);
+  }
 }
 
 TEST_F(BlockLayoutAlgorithmTest, MinInlineSizeCaching) {
@@ -156,41 +168,49 @@ TEST_F(BlockLayoutAlgorithmTest, MinInlineSizeCaching) {
     <div id="box" style="min-width:30%; width: 10px; height:40px;"></div>
   )HTML");
 
-  ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
-      {WritingMode::kHorizontalTb, TextDirection::kLtr},
-      LogicalSize(LayoutUnit(100), LayoutUnit(100)));
-
   auto* block_flow = To<LayoutBlockFlow>(GetLayoutObjectByElementId("box"));
   BlockNode node(block_flow);
 
-  const LayoutResult* result = node.Layout(space, nullptr);
-  EXPECT_EQ(PhysicalSize(30, 40), result->GetPhysicalFragment().Size());
+  {
+    const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(100), LayoutUnit(100)));
 
-  // Test pointer-equal constraint space.
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_NE(result, nullptr);
+    const LayoutResult* result = node.Layout(space);
+    EXPECT_EQ(PhysicalSize(30, 40), result->GetPhysicalFragment().Size());
 
-  // Test identical, but not pointer-equal, constraint space.
-  space = ConstructBlockLayoutTestConstraintSpace(
-      {WritingMode::kHorizontalTb, TextDirection::kLtr},
-      LogicalSize(LayoutUnit(100), LayoutUnit(100)));
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_NE(result, nullptr);
+    // Test pointer-equal constraint space.
+    result = RunCachedLayoutResult(space, node);
+    EXPECT_NE(result, nullptr);
+  }
 
-  // Test different constraint space.
-  space = ConstructBlockLayoutTestConstraintSpace(
-      {WritingMode::kHorizontalTb, TextDirection::kLtr},
-      LogicalSize(LayoutUnit(100), LayoutUnit(200)));
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_NE(result, nullptr);
+  {
+    // Test identical, but not pointer-equal, constraint space.
+    const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(100), LayoutUnit(100)));
+    const LayoutResult* result = RunCachedLayoutResult(space, node);
+    EXPECT_NE(result, nullptr);
+  }
 
-  // Test a different constraint space that will actually result in a different
-  // size.
-  space = ConstructBlockLayoutTestConstraintSpace(
-      {WritingMode::kHorizontalTb, TextDirection::kLtr},
-      LogicalSize(LayoutUnit(200), LayoutUnit(100)));
-  result = RunCachedLayoutResult(space, node);
-  EXPECT_EQ(result, nullptr);
+  {
+    // Test different constraint space.
+    const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(100), LayoutUnit(200)));
+    const LayoutResult* result = RunCachedLayoutResult(space, node);
+    EXPECT_NE(result, nullptr);
+  }
+
+  {
+    // Test a different constraint space that will actually result in a
+    // different size.
+    const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(200), LayoutUnit(100)));
+    const LayoutResult* result = RunCachedLayoutResult(space, node);
+    EXPECT_EQ(result, nullptr);
+  }
 }
 
 TEST_F(BlockLayoutAlgorithmTest, PercentageBlockSizeQuirkDescendantsCaching) {
@@ -918,7 +938,8 @@ TEST_F(BlockLayoutAlgorithmTest, CollapsingMarginsEmptyBlockWithClearance) {
     LayoutBlockFlow* child;
     // #float
     child = To<LayoutBlockFlow>(GetLayoutObjectByElementId("float"));
-    EXPECT_EQ(PhysicalSize(LayoutUnit(50), LayoutUnit(50)), child->Size());
+    EXPECT_EQ(PhysicalSize(LayoutUnit(50), LayoutUnit(50)),
+              child->StitchedSize());
     EXPECT_EQ(PhysicalOffset(0, 0), child->PhysicalLocation());
 
     // We need to manually test the position of #zero, #abs, #inflow.
@@ -2032,7 +2053,7 @@ TEST_F(BlockLayoutAlgorithmTest, DISABLED_FloatFragmentationParallelFlows) {
   LayoutUnit kFragmentainerSpaceAvailable(150);
 
   BlockNode node(To<LayoutBlockFlow>(GetLayoutObjectByElementId("container")));
-  ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+  const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
       {WritingMode::kHorizontalTb, TextDirection::kLtr},
       LogicalSize(LayoutUnit(1000), kIndefiniteSize),
       /* stretch_inline_size_if_auto */ true,
@@ -2055,13 +2076,13 @@ TEST_F(BlockLayoutAlgorithmTest, DISABLED_FloatFragmentationParallelFlows) {
   EXPECT_EQ(PhysicalSize(75, 150), child->Size());
   EXPECT_EQ(PhysicalOffset(65, 10), offset);
 
-  space = ConstructBlockLayoutTestConstraintSpace(
+  const ConstraintSpace space2 = ConstructBlockLayoutTestConstraintSpace(
       {WritingMode::kHorizontalTb, TextDirection::kLtr},
       LogicalSize(LayoutUnit(1000), kIndefiniteSize),
       /* stretch_inline_size_if_auto */ true,
       node.CreatesNewFormattingContext(), kFragmentainerSpaceAvailable);
 
-  fragment = RunBlockLayoutAlgorithm(node, space, fragment->GetBreakToken());
+  fragment = RunBlockLayoutAlgorithm(node, space2, fragment->GetBreakToken());
   EXPECT_EQ(PhysicalSize(150, 0), fragment->Size());
   ASSERT_FALSE(fragment->GetBreakToken());
 
@@ -2157,7 +2178,7 @@ TEST_F(BlockLayoutAlgorithmTest, DISABLED_FloatFragmentationZeroHeight) {
   LayoutUnit kFragmentainerSpaceAvailable(150);
 
   BlockNode node(To<LayoutBlockFlow>(GetLayoutObjectByElementId("container")));
-  ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
+  const ConstraintSpace space = ConstructBlockLayoutTestConstraintSpace(
       {WritingMode::kHorizontalTb, TextDirection::kLtr},
       LogicalSize(LayoutUnit(1000), kIndefiniteSize),
       /* stretch_inline_size_if_auto */ true,
@@ -2177,13 +2198,13 @@ TEST_F(BlockLayoutAlgorithmTest, DISABLED_FloatFragmentationZeroHeight) {
   EXPECT_EQ(PhysicalSize(75, 150), child->Size());
   EXPECT_EQ(PhysicalOffset(10, 10), offset);
 
-  space = ConstructBlockLayoutTestConstraintSpace(
+  const ConstraintSpace space2 = ConstructBlockLayoutTestConstraintSpace(
       {WritingMode::kHorizontalTb, TextDirection::kLtr},
       LogicalSize(LayoutUnit(1000), kIndefiniteSize),
       /* stretch_inline_size_if_auto */ true,
       node.CreatesNewFormattingContext(), kFragmentainerSpaceAvailable);
 
-  fragment = RunBlockLayoutAlgorithm(node, space, fragment->GetBreakToken());
+  fragment = RunBlockLayoutAlgorithm(node, space2, fragment->GetBreakToken());
   EXPECT_EQ(PhysicalSize(150, 0), fragment->Size());
   ASSERT_FALSE(fragment->GetBreakToken());
 
@@ -2387,7 +2408,6 @@ TEST_F(BlockLayoutAlgorithmTest, RootFragmentOffsetInsideLegacy) {
   UpdateAllLifecyclePhasesForTest();
   const LayoutObject* innerNGRoot = GetLayoutObjectByElementId("innerNGRoot");
 
-  ASSERT_TRUE(innerNGRoot->IsLayoutNGObject());
   const PhysicalBoxFragment* fragment =
       CurrentFragmentFor(To<LayoutBlockFlow>(innerNGRoot));
 
@@ -2422,6 +2442,332 @@ input::first-line {
   auto* input = GetElementById("i1");
   input->setAttribute(html_names::kPlaceholderAttr, AtomicString("z"));
   UpdateAllLifecyclePhasesForTest();
+}
+
+TEST_F(BlockLayoutAlgorithmTest, ComputeInitialBlockStartAnnotationSpace) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #target1 {
+        margin-top: 20px;
+        padding-top: 10px;
+        border-top: 0 solid black;
+        overflow: visible;
+      }
+      #target2 {
+        margin-top: 20px;
+        padding-top: 10px;
+        border-top: 5px solid black;
+        overflow: visible;
+      }
+      #target3 {
+        margin-top: 20px;
+        padding-top: 10px;
+        border-top: 0 solid black;
+        overflow: hidden;
+      }
+      #target4 {
+        margin-top: 20px;
+        padding-top: 10px;
+        border-top: 0 solid black;
+        overflow: visible;
+        contain: paint;
+      }
+      #target5 {
+        margin-top: -20px;
+        padding-top: 10px;
+        border-top: 0 solid black;
+        overflow: visible;
+      }
+    </style>
+    <div id="target1"><ruby>base<rt>annotation</rt></ruby></div>
+    <div id="target2"></div>
+    <div id="target3"></div>
+    <div id="target4"></div>
+    <div id="target5"></div>
+  )HTML");
+
+  BlockNode node1(GetLayoutBoxByElementId("target1"));
+  ConstraintSpace space1 = ConstructBlockLayoutTestConstraintSpace(
+      {WritingMode::kHorizontalTb, TextDirection::kLtr},
+      LogicalSize(LayoutUnit(1000), kIndefiniteSize),
+      /* stretch_inline_size_if_auto */ true,
+      /* is_new_formatting_context */ node1.CreatesNewFormattingContext());
+  FragmentGeometry fragment_geometry1 = CalculateInitialFragmentGeometry(
+      space1, node1, /* break_token */ nullptr, /* is_intrinsic */ false);
+
+  // 1. Flag OFF test
+  {
+    ScopedAnnotationSpaceOnStartForTest enable_flag(false);
+    BlockLayoutAlgorithm algorithm({node1, fragment_geometry1, space1});
+    EXPECT_EQ(LayoutUnit(10),
+              algorithm.ComputeInitialBlockStartAnnotationSpace());
+  }
+
+  // 2. Flag ON & conditions matched test (border=0, overflow=visible)
+  // margin-top(20) + padding-top(10) = 30
+  {
+    ScopedAnnotationSpaceOnStartForTest enable_flag(true);
+    ConstraintSpaceBuilder builder(
+        WritingMode::kHorizontalTb,
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        node1.CreatesNewFormattingContext());
+    builder.SetAvailableSize(LogicalSize(LayoutUnit(1000), kIndefiniteSize));
+    builder.SetPercentageResolutionSize(
+        LogicalSize(LayoutUnit(1000), kIndefiniteSize));
+    builder.SetInlineAutoBehavior(AutoSizeBehavior::kStretchImplicit);
+    builder.SetContainsAnnotations(true);
+    ConstraintSpace space = builder.ToConstraintSpace();
+    BlockLayoutAlgorithm algorithm({node1, fragment_geometry1, space});
+    EXPECT_EQ(LayoutUnit(30),
+              algorithm.ComputeInitialBlockStartAnnotationSpace());
+  }
+
+  // 3. Flag ON & border != 0 test
+  {
+    ScopedAnnotationSpaceOnStartForTest enable_flag(true);
+    BlockNode node2(GetLayoutBoxByElementId("target2"));
+    ConstraintSpace space2 = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(1000), kIndefiniteSize),
+        /* stretch_inline_size_if_auto */ true,
+        /* is_new_formatting_context */ node2.CreatesNewFormattingContext());
+    FragmentGeometry fragment_geometry2 = CalculateInitialFragmentGeometry(
+        space2, node2, /* break_token */ nullptr, /* is_intrinsic */ false);
+    BlockLayoutAlgorithm algorithm({node2, fragment_geometry2, space2});
+    // Should fallback to padding-top (10)
+    EXPECT_EQ(LayoutUnit(10),
+              algorithm.ComputeInitialBlockStartAnnotationSpace());
+  }
+
+  // 4. Flag ON & overflow != visible test
+  {
+    ScopedAnnotationSpaceOnStartForTest enable_flag(true);
+    BlockNode node3(GetLayoutBoxByElementId("target3"));
+    ConstraintSpace space3 = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(1000), kIndefiniteSize),
+        /* stretch_inline_size_if_auto */ true,
+        /* is_new_formatting_context */ node3.CreatesNewFormattingContext());
+    FragmentGeometry fragment_geometry3 = CalculateInitialFragmentGeometry(
+        space3, node3, /* break_token */ nullptr, /* is_intrinsic */ false);
+    BlockLayoutAlgorithm algorithm({node3, fragment_geometry3, space3});
+    // Should fallback to padding-top (10)
+    EXPECT_EQ(LayoutUnit(10),
+              algorithm.ComputeInitialBlockStartAnnotationSpace());
+  }
+
+  // 5. Flag ON & paint containment (is_new_formatting_context) test
+  {
+    ScopedAnnotationSpaceOnStartForTest enable_flag(true);
+    BlockNode node4(GetLayoutBoxByElementId("target4"));
+    ConstraintSpace space4 = ConstructBlockLayoutTestConstraintSpace(
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        LogicalSize(LayoutUnit(1000), kIndefiniteSize),
+        /* stretch_inline_size_if_auto */ true,
+        /* is_new_formatting_context */ node4.CreatesNewFormattingContext());
+    FragmentGeometry fragment_geometry4 = CalculateInitialFragmentGeometry(
+        space4, node4, /* break_token */ nullptr, /* is_intrinsic */ false);
+    BlockLayoutAlgorithm algorithm({node4, fragment_geometry4, space4});
+    // Should fallback to padding-top (10)
+    EXPECT_EQ(LayoutUnit(10),
+              algorithm.ComputeInitialBlockStartAnnotationSpace());
+  }
+
+  // 6. Flag ON & negative margin test
+  {
+    ScopedAnnotationSpaceOnStartForTest enable_flag(true);
+    BlockNode node5(GetLayoutBoxByElementId("target5"));
+    ConstraintSpaceBuilder builder(
+        WritingMode::kHorizontalTb,
+        {WritingMode::kHorizontalTb, TextDirection::kLtr},
+        node5.CreatesNewFormattingContext());
+    builder.SetAvailableSize(LogicalSize(LayoutUnit(1000), kIndefiniteSize));
+    builder.SetPercentageResolutionSize(
+        LogicalSize(LayoutUnit(1000), kIndefiniteSize));
+    builder.SetInlineAutoBehavior(AutoSizeBehavior::kStretchImplicit);
+    builder.SetContainsAnnotations(true);
+    ConstraintSpace space = builder.ToConstraintSpace();
+    FragmentGeometry fragment_geometry5 = CalculateInitialFragmentGeometry(
+        space, node5, /* break_token */ nullptr, /* is_intrinsic */ false);
+    BlockLayoutAlgorithm algorithm({node5, fragment_geometry5, space});
+    // Should fallback to padding-top (10)
+    EXPECT_EQ(LayoutUnit(10),
+              algorithm.ComputeInitialBlockStartAnnotationSpace());
+  }
+}
+
+TEST_F(BlockLayoutAlgorithmTest, PreviousSiblingBlockEndAnnotationSpace) {
+  ScopedAnnotationSpaceOnStartForTest enable_flag(true);
+  LoadAhem();
+
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      div { font: 10px/1 Ahem; }
+      .container { writing-mode: horizontal-tb; width: 200px; }
+      .prev-basic { border-bottom: 0 solid black; overflow: visible; }
+      .prev-border { border-bottom: 5px solid black; overflow: visible; }
+      .prev-hidden { border-bottom: 0 solid black; overflow: hidden; }
+      .prev-vertical {
+        writing-mode: vertical-rl;
+        border-left: 0 solid black;
+        overflow: visible;
+      }
+      .prev-small-height { height: 10px; overflow: visible; }
+
+      #target1, #target2, #target3, #target4, #target5 {
+        margin-top: 0px;
+        padding-top: 0px;
+        border-top: 0 solid black;
+        overflow: visible;
+      }
+      #target7 {
+        margin-top: 0px;
+        padding-top: 0px;
+        border-top: 0 solid black;
+        overflow: clip;
+      }
+      .prev-ruby { font-size: 10px; line-height: 60px; }
+      .prev-rt { font-size: 5px; line-height: 5px; ruby-position: under; }
+      .prev-no-ruby {
+        font-size: 10px;
+        line-height: 60px;
+        border-bottom: 0 solid black;
+        overflow: visible;
+      }
+      .target-ruby {
+        font-size: 10px;
+        line-height: 10px;
+        ruby-position: over;
+      }
+      .target-rt { font-size: 20px; line-height: 20px; }
+    </style>
+
+    <!-- Case 1: Matching conditions (Border=0, overflow=visible,
+         matching writing mode) -->
+    <div id="c1" class="container">
+      <div id="prev1" class="prev-basic">
+        <ruby class="prev-ruby">base<rt class="prev-rt">annotation</rt></ruby>
+      </div>
+      <div id="target1">
+        <ruby class="target-ruby">base<rt class="target-rt">annotation</rt></ruby>
+      </div>
+    </div>
+
+    <!-- Case 2: Block Prev has insufficient height and content overflows -->
+    <div id="c2" class="container">
+      <div id="prev2" class="prev-small-height">
+        line1<br>
+        <ruby class="prev-ruby">base<rt class="prev-rt">annotation</rt></ruby>
+      </div>
+      <div id="target2">
+        <ruby class="target-ruby">base<rt class="target-rt">annotation</rt></ruby>
+      </div>
+    </div>
+
+    <!-- Case 3: Sibling has border-bottom (propagation should be blocked) -->
+    <div id="c3" class="container">
+      <div id="prev3" class="prev-border">
+        <ruby class="prev-ruby">base<rt class="prev-rt">annotation</rt></ruby>
+      </div>
+      <div id="target3">
+        <ruby class="target-ruby">base<rt class="target-rt">annotation</rt></ruby>
+      </div>
+    </div>
+
+    <!-- Case 4: Sibling has overflow: hidden (propagation should be blocked) -->
+    <div id="c4" class="container">
+      <div id="prev4" class="prev-hidden">
+        <ruby class="prev-ruby">base<rt class="prev-rt">annotation</rt></ruby>
+      </div>
+      <div id="target4">
+        <ruby class="target-ruby">base<rt class="target-rt">annotation</rt></ruby>
+      </div>
+    </div>
+
+    <!-- Case 5: Writing mode mismatch (propagation should be blocked) -->
+    <div id="c5" class="container">
+      <div id="prev5" class="prev-vertical">
+        <ruby class="prev-ruby">base<rt class="prev-rt">annotation</rt></ruby>
+      </div>
+      <div id="target5">
+        <ruby class="target-ruby">base<rt class="target-rt">annotation</rt></ruby>
+      </div>
+    </div>
+
+    <!-- Case 6: Sibling has no ruby, but has large line-height (half-leading) -->
+    <div id="c6" class="container">
+      <div id="prev6" class="prev-no-ruby">
+        normal text
+      </div>
+      <div id="target6">
+        <ruby class="target-ruby">base<rt class="target-rt">annotation</rt></ruby>
+      </div>
+    </div>
+
+    <!-- Case 7: target has overflow:clip -->
+    <div id="c7" class="container">
+      <div id="prev7" class="prev-basic">
+        <ruby class="prev-ruby">base<rt class="prev-rt">annotation</rt></ruby>
+      </div>
+      <div id="target7">
+        <ruby class="target-ruby">base<rt class="target-rt">annotation</rt></ruby>
+      </div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  const auto* prev1 = GetLayoutBoxByElementId("prev1")->GetLayoutResult(0);
+  EXPECT_GT(prev1->BlockEndAnnotationSpace(), LayoutUnit(0));
+
+  const auto* prev2 = GetLayoutBoxByElementId("prev2")->GetLayoutResult(0);
+  EXPECT_EQ(prev2->BlockEndAnnotationSpace(), LayoutUnit(0));
+
+  const auto* prev3 = GetLayoutBoxByElementId("prev3")->GetLayoutResult(0);
+  EXPECT_EQ(prev3->BlockEndAnnotationSpace(), LayoutUnit(0));
+
+  const auto* prev4 = GetLayoutBoxByElementId("prev4")->GetLayoutResult(0);
+  EXPECT_EQ(prev4->BlockEndAnnotationSpace(), LayoutUnit(0));
+
+  const auto* prev5 = GetLayoutBoxByElementId("prev5")->GetLayoutResult(0);
+  // prev5 itself is a writing-mode root and has no block-end annotation space
+  EXPECT_EQ(prev5->BlockEndAnnotationSpace(), LayoutUnit(0));
+
+  const auto* prev6 = GetLayoutBoxByElementId("prev6")->GetLayoutResult(0);
+  EXPECT_GT(prev6->BlockEndAnnotationSpace(), LayoutUnit(0));
+
+  const auto* prev7 = GetLayoutBoxByElementId("prev7")->GetLayoutResult(0);
+  EXPECT_GT(prev7->BlockEndAnnotationSpace(), LayoutUnit(0));
+
+  // Helper to get first line offset inside target
+  auto get_first_line_offset = [this](const char* target_id) -> LayoutUnit {
+    LayoutBlockFlow* block_flow = GetLayoutBlockFlowByElementId(target_id);
+    InlineCursor cursor(*block_flow);
+    cursor.MoveToFirstLine();
+    DCHECK(cursor.IsNotNull());
+    return cursor.Current().OffsetInContainerFragment().top;
+  };
+
+  // target1, target6, and target7 have BlockStartAnnotationSpace
+  // from their previous siblings. They have line-height 60px, so their
+  // BlockEndAnnotationSpace is around 25px.
+  // Targets' annotation overflow is 20px (because rt font-size is 20px).
+  // Since 20px <= 25px, the overflow is fully accommodated, so offset should
+  // be 0.
+  //
+  // target3, target4, target5 have no BlockStartAnnotationSpace,
+  // so their lines should be pushed down by the 20px annotation.
+  //
+  // target2 also should be pushed down because prev2 has height constraint and
+  // no annotation space.
+  constexpr LayoutUnit kPushDown(20);
+  constexpr LayoutUnit kOverflowToPrevious(0);
+  EXPECT_EQ(kOverflowToPrevious, get_first_line_offset("target1"));
+  EXPECT_EQ(kPushDown, get_first_line_offset("target2"));
+  EXPECT_EQ(kPushDown, get_first_line_offset("target3"));
+  EXPECT_EQ(kPushDown, get_first_line_offset("target4"));
+  EXPECT_EQ(kPushDown, get_first_line_offset("target5"));
+  EXPECT_EQ(kOverflowToPrevious, get_first_line_offset("target6"));
+  EXPECT_EQ(kOverflowToPrevious, get_first_line_offset("target7"));
 }
 
 }  // namespace

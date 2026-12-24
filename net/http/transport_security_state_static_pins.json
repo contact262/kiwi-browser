@@ -31,7 +31,7 @@
 // the 'static_spki_hashes' and 'bad_static_spki_hashes' fields in 'pinsets'
 // refer to, and the timestamp at which the pins list was last updated.
 //
-// Last updated: 2025-01-06 12:55 UTC
+// Last updated: 2026-11-11 13:39 UTC
 //
 {
   "pinsets": [
@@ -39,49 +39,29 @@
       "name": "test",
       "static_spki_hashes": [
         "TestSPKI"
-      ],
-      "report_uri": "http://report-example.test/test"
+      ]
     },
     {
       "name": "google",
       "static_spki_hashes": [
         "GoogleBackup2048",
         "GTSRootR1",
-        "GTSRootR2",
-        "GTSRootR3",
         "GTSRootR4",
-        "GlobalSignR4_owned_by_Google"
+        "GlobalSignR4_owned_by_Google",
+        "WR1_GoogleTrustServices",
+        "WR2_GoogleTrustServices",
+        "WR3_GoogleTrustServices",
+        "WR4_GoogleTrustServices",
+        "WE1_GoogleTrustServices",
+        "WE2_GoogleTrustServices",
+        "WE3_GoogleTrustServices",
+        "WE4_GoogleTrustServices",
+        "AE1_GoogleTrustServices"
       ],
       "bad_static_spki_hashes": [
         "GlobalSignExtendedValidationCA",
         "GlobalSignExtendedValidationCA_G2",
         "GlobalSignExtendedValidationCA_SHA256_G2"
-      ],
-      "report_uri": "http://clients3.google.com/cert_upload_json"
-    },
-    {
-      "name": "facebook",
-      "static_spki_hashes": [
-        "ComodoRSACertificationAuthority",
-        "ComodoECCCertificationAuthority",
-        "UserTrustRSACertificationAuthority",
-        "UserTrustECCCertificationAuthority",
-        "DigiCertGlobalRoot",
-        "DigiCertGlobalRootG2",
-        "DigiCertGlobalRootG3",
-        "DigiCertEVRoot",
-        "DigiCertTrustedRootG4",
-        "DigiCertTLSRSA4096RootG5",
-        "DigiCertTLSECCP384RootG5",
-        "GlobalSignRootCA",
-        "GlobalSignRootCA_R3",
-        "GlobalSignRootCA_R6",
-        "GlobalSignRootR46",
-        "ISRGRootX1",
-        "ISRGRootX2",
-        "FacebookBackup",
-        "SymantecClass3EVG3",
-        "DigiCertECCSecureServerCA"
       ]
     }
   ],
@@ -112,252 +92,17 @@
       "pins": "google"
     },
     {
-      "name": "mail.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "plus.sandbox.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "remotedesktop.corp.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
       "name": "corp.goog",
       "include_subdomains": true,
       "pins": "google"
     },
     {
-      "name": "accounts.google.com",
+      "name": "crossmediapanel.com",
       "include_subdomains": true,
       "pins": "google"
     },
     {
-      "name": "admin.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "apis.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "appengine.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "calendar.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "checkout.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "chrome.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "classroom.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "cloud.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "code.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "contributor.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "datastudio.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "dl.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "docs.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "domains.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "drive.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "encrypted.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "fi.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "glass.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "goto.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "groups.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "hangouts.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "history.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "hostedtalkgadget.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "inbox.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "lens.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "login.corp.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "mail-settings.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "meet.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "myaccount.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "myactivity.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "passwords.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "pixel.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "play.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "plus.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "profiles.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "script.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "security.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "sites.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "spreadsheets.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "talkgadget.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "talk.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wallet.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "payments.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "xn--7xa.google.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "dns.google.com",
+      "name": "mfg-inspector.com",
       "include_subdomains": true,
       "pins": "google"
     },
@@ -378,26 +123,6 @@
     },
     {
       "name": "chrome.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "chrome-devtools-frontend.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "chromereporting-pa.googleapis.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "chromiumcodereview.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "codereview.appspot.com",
       "include_subdomains": true,
       "pins": "google"
     },
@@ -447,6 +172,11 @@
       "pins": "google"
     },
     {
+      "name": "gmail.kz",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
       "name": "goo.gl",
       "include_subdomains": true,
       "pins": "google"
@@ -478,31 +208,6 @@
     },
     {
       "name": "gvt3.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "developer.android.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "market.android.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "oauthaccountmanager.googleapis.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "passwordsleakcheck-pa.googleapis.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "translate.googleapis.com",
       "include_subdomains": true,
       "pins": "google"
     },
@@ -542,97 +247,12 @@
       "pins": "google"
     },
     {
-      "name": "stats.g.doubleclick.net",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "chromiumbugs.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
       "name": "youtube.com",
       "include_subdomains": true,
       "pins": "google"
     },
     {
       "name": "ua5v.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "webfilings.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "webfilings-eu.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "webfilings-eu-mirror.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "webfilings-mirror-hrd.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-bigsky-master.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-demo-eu.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-demo-hrd.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-dogfood-hrd.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-pentest.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-staging-hr.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-training-hrd.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-training-master.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "wf-trial-hrd.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "w-spotlight.appspot.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
-      "name": "xbrlsuccess.appspot.com",
       "include_subdomains": true,
       "pins": "google"
     },
@@ -702,6 +322,11 @@
       "pins": "google"
     },
     {
+      "name": "google.al",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
       "name": "google.am",
       "include_subdomains": true,
       "pins": "google"
@@ -762,6 +387,11 @@
       "pins": "google"
     },
     {
+      "name": "google.bt",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
       "name": "google.by",
       "include_subdomains": true,
       "pins": "google"
@@ -773,6 +403,11 @@
     },
     {
       "name": "google.cat",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
+      "name": "google.eus",
       "include_subdomains": true,
       "pins": "google"
     },
@@ -1062,6 +697,11 @@
       "pins": "google"
     },
     {
+      "name": "google.com.kz",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
       "name": "google.com.lb",
       "include_subdomains": true,
       "pins": "google"
@@ -1073,6 +713,11 @@
     },
     {
       "name": "googlecommerce.com",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
+      "name": "google.com.mm",
       "include_subdomains": true,
       "pins": "google"
     },
@@ -1133,6 +778,11 @@
     },
     {
       "name": "google.com.pe",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
+      "name": "google.com.pg",
       "include_subdomains": true,
       "pins": "google"
     },
@@ -1707,6 +1357,11 @@
       "pins": "google"
     },
     {
+      "name": "google.sr",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
       "name": "google.st",
       "include_subdomains": true,
       "pins": "google"
@@ -1837,11 +1492,6 @@
       "pins": "google"
     },
     {
-      "name": "www.googlegroups.com",
-      "include_subdomains": true,
-      "pins": "google"
-    },
-    {
       "name": "youtu.be",
       "include_subdomains": true,
       "pins": "google"
@@ -1852,99 +1502,39 @@
       "pins": "google"
     },
     {
+      "name": "youtube.com.kz",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
+      "name": "youtube.kz",
+      "include_subdomains": true,
+      "pins": "google"
+    },
+    {
       "name": "ytimg.com",
       "include_subdomains": true,
       "pins": "google"
     },
     {
-      "name": "facebook.com",
+      "name": "gmail.co.ug",
       "include_subdomains": true,
-      "pins": "facebook"
+      "pins": "google"
     },
     {
-      "name": "www.facebook.com",
+      "name": "google.ug",
       "include_subdomains": true,
-      "pins": "facebook"
+      "pins": "google"
     },
     {
-      "name": "m.facebook.com",
+      "name": "youtube.co.ug",
       "include_subdomains": true,
-      "pins": "facebook"
+      "pins": "google"
     },
     {
-      "name": "tablet.facebook.com",
+      "name": "youtube.ug",
       "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "secure.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "pixel.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "apps.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "upload.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "developers.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "touch.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "mbasic.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "code.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "t.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "mtouch.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "business.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "research.facebook.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "messenger.com",
-      "include_subdomains": true,
-      "pins": "facebook"
-    },
-    {
-      "name": "www.messenger.com",
-      "include_subdomains": true,
-      "pins": "facebook"
+      "pins": "google"
     }
   ]
 }

@@ -4,267 +4,80 @@
 
 #include "chrome/browser/tab/web_contents_state.h"
 
-#include <stddef.h>
-#include <stdint.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/android/jni_android.h"
 #include "base/android/jni_bytebuffer.h"
 #include "base/android/jni_string.h"
+#include "base/containers/span.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/pickle.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/common/webui_url_constants.h"
 #include "components/sessions/content/content_serialized_navigation_builder.h"
 #include "components/sessions/core/serialized_navigation_entry.h"
 #include "components/sessions/core/session_command.h"
+#include "content/public/browser/browser_context.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/restore_type.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/referrer.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
+#include "third_party/jni_zero/default_conversions.h"
+#include "third_party/jni_zero/jni_zero.h"
+#include "ui/base/page_transition_types.h"
 
-// Must come after all headers that specialize FromJniType() / ToJniType().
-#include "chrome/browser/tab/jni_headers/WebContentsStateBridge_jni.h"
+// Must come after headers that provide symbols used by @JniType.
+#include "chrome/browser/tab/jni_headers/WebContentsState_jni.h"
 
-using base::android::ConvertUTF16ToJavaString;
-using base::android::ConvertUTF8ToJavaString;
-using base::android::JavaParamRef;
-using base::android::MethodID;
-using base::android::ScopedJavaLocalRef;
+using content::BrowserContext;
 using content::NavigationController;
 using content::WebContents;
-
-WebContentsStateByteBuffer::WebContentsStateByteBuffer(
-    base::android::ScopedJavaLocalRef<jobject> web_contents_byte_buffer_result,
-    int saved_state_version)
-    : state_version(saved_state_version) {
-  JNIEnv* env = base::android::AttachCurrentThread();
-  java_buffer.Reset(web_contents_byte_buffer_result);
-  backing_buffer = base::android::JavaByteBufferToSpan(env, java_buffer.obj());
-}
-
-WebContentsStateByteBuffer::WebContentsStateByteBuffer(
-    base::raw_span<const uint8_t> raw_data,
-    int saved_state_version)
-    : backing_buffer(raw_data), state_version(saved_state_version) {}
-
-WebContentsStateByteBuffer::~WebContentsStateByteBuffer() = default;
-
-WebContentsStateByteBuffer& WebContentsStateByteBuffer::operator=(
-    WebContentsStateByteBuffer&& other) noexcept = default;
-WebContentsStateByteBuffer::WebContentsStateByteBuffer(
-    WebContentsStateByteBuffer&& other) noexcept = default;
+using jni_zero::JavaRef;
+using jni_zero::ScopedJavaLocalRef;
 
 namespace {
 
-ScopedJavaLocalRef<jobject> CreateByteBufferDirect(JNIEnv* env, jint size) {
-  ScopedJavaLocalRef<jclass> clazz =
-      base::android::GetClass(env, "java/nio/ByteBuffer");
-  jmethodID method = MethodID::Get<MethodID::TYPE_STATIC>(
-      env, clazz.obj(), "allocateDirect", "(I)Ljava/nio/ByteBuffer;");
-  jobject ret = env->CallStaticObjectMethod(clazz.obj(), method, size);
-  if (base::android::ClearException(env)) {
-    return {};
-  }
-  return base::android::ScopedJavaLocalRef<jobject>(env, ret);
+// Represents the un-pickled header of a WebContentsState buffer.
+struct StateHeader {
+  bool is_off_the_record = false;
+  int entry_count = 0;
+  int current_entry_index = 0;
+};
+
+// Max size for serialized navigation entries taken from
+// CommandStorageManager::CreateUpdateTabNavigationCommand, leaving headroom for
+// session command overhead.
+constexpr size_t kSessionCommandOverheadBytes = 1024;
+constexpr size_t kMaxNavigationStateSize =
+    std::numeric_limits<sessions::SessionCommand::size_type>::max() -
+    kSessionCommandOverheadBytes;
+
+ScopedJavaLocalRef<jobject> CreateByteBufferDirect(JNIEnv* env, int size) {
+  return jni_zero::ByteBufferAllocateDirect(env, size);
 }
 
-void WriteStateHeaderToPickle(bool off_the_record,
-                              int entry_count,
-                              int current_entry_index,
-                              base::Pickle* pickle) {
-  pickle->WriteBool(off_the_record);
-  pickle->WriteInt(entry_count);
-  pickle->WriteInt(current_entry_index);
+void WriteStateHeaderToPickle(const StateHeader& header, base::Pickle* pickle) {
+  pickle->WriteBool(header.is_off_the_record);
+  pickle->WriteInt(header.entry_count);
+  pickle->WriteInt(header.current_entry_index);
 }
 
-// Migrates a pickled SerializedNavigationEntry from Android tab version 0 to
-// 2 or (Chrome 18->26).
-//
-// Due to the fact that all SerializedNavigationEntrys were previously stored
-// in a single pickle on Android, this function has to read the fields exactly
-// how they were written on m18 which is a custom format and different other
-// chromes.
-//
-// This uses the fields from SerializedNavigationEntry/TabNavigation from:
-// https://gerrit-int.chromium.org/gitweb?p=clank/internal/apps.git;
-//              a=blob;f=native/framework/chrome/tab.cc;hb=refs/heads/m18
-//
-// 1. For each tab navigation:
-//   virtual_url
-//   title
-//   content_state
-//   transition_type
-//   type_mask
-//
-// 2. For each tab navigation:
-//   referrer
-//   is_overriding_user_agent
-//
-void UpgradeNavigationFromV0ToV2(
-    std::vector<sessions::SerializedNavigationEntry>* navigations,
-    int entry_count,
-    base::PickleIterator* iterator) {
-  for (int i = 0; i < entry_count; ++i) {
-    base::Pickle v2_pickle;
-    std::string virtual_url_spec;
-    std::string str_referrer;
-    std::u16string title;
-    std::string content_state;
-    int transition_type_int;
-    if (!iterator->ReadString(&virtual_url_spec) ||
-        !iterator->ReadString(&str_referrer) ||
-        !iterator->ReadString16(&title) ||
-        !iterator->ReadString(&content_state) ||
-        !iterator->ReadInt(&transition_type_int)) {
-      return;
-    }
-
-    // Write back the fields that were just read.
-    v2_pickle.WriteInt(i);
-    v2_pickle.WriteString(virtual_url_spec);
-    v2_pickle.WriteString16(title);
-    v2_pickle.WriteString(content_state);
-    v2_pickle.WriteInt(transition_type_int);
-
-    // type_mask
-    v2_pickle.WriteInt(0);
-    // referrer_spec
-    v2_pickle.WriteString(str_referrer);
-    // policy_int
-    v2_pickle.WriteInt(0);
-    // original_request_url_spec
-    v2_pickle.WriteString(std::string());
-    // is_overriding_user_agent
-    v2_pickle.WriteBool(false);
-    // timestamp_internal_value
-    v2_pickle.WriteInt64(0);
-    // search_terms
-    v2_pickle.WriteString16(std::u16string());
-
-    base::PickleIterator tab_navigation_pickle_iterator(v2_pickle);
-    sessions::SerializedNavigationEntry nav;
-    if (nav.ReadFromPickle(&tab_navigation_pickle_iterator)) {
-      navigations->push_back(nav);
-    } else {
-      LOG(ERROR) << "Failed to read SerializedNavigationEntry from pickle "
-                 << "(index=" << i << ", url=" << virtual_url_spec;
-    }
-  }
-
-  for (int i = 0; i < entry_count; ++i) {
-    std::string initial_url;
-    bool user_agent_overridden;
-    if (!iterator->ReadString(&initial_url) ||
-        !iterator->ReadBool(&user_agent_overridden)) {
-      break;
-    }
-  }
-}
-
-// Migrates a pickled SerializedNavigationEntry from Android tab version 0 to 1
-// (or Chrome 25->26)
-//
-// Due to the fact that all SerializedNavigationEntrys were previously stored in
-// a single pickle on Android, this function reads all the old fields,
-// re-outputs them and appends an empty string16, representing the new
-// search_terms field, and ensures that reading a v0 SerializedNavigationEntry
-// won't consume bytes from a subsequent SerializedNavigationEntry.
-//
-// This uses the fields from SerializedNavigationEntry/TabNavigation prior to
-// https://chromiumcodereview.appspot.com/11876045 which are:
-//
-// index
-// virtual_url
-// title
-// content_state
-// transition_type
-// type_mask
-// referrer
-// original_request_url
-// is_overriding_user_agent
-// timestamp
-//
-// And finally search_terms was added and this function appends it.
-void UpgradeNavigationFromV1ToV2(
-    std::vector<sessions::SerializedNavigationEntry>* navigations,
-    int entry_count,
-    base::PickleIterator* iterator) {
-  for (int i = 0; i < entry_count; ++i) {
-    base::Pickle v2_pickle;
-
-    int index;
-    std::string virtual_url_spec;
-    std::u16string title;
-    std::string content_state;
-    int transition_type_int;
-    if (!iterator->ReadInt(&index) ||
-        !iterator->ReadString(&virtual_url_spec) ||
-        !iterator->ReadString16(&title) ||
-        !iterator->ReadString(&content_state) ||
-        !iterator->ReadInt(&transition_type_int)) {
-      return;
-    }
-
-    // Write back the fields that were just read.
-    v2_pickle.WriteInt(index);
-    v2_pickle.WriteString(virtual_url_spec);
-    v2_pickle.WriteString16(title);
-    v2_pickle.WriteString(content_state);
-    v2_pickle.WriteInt(transition_type_int);
-
-    int type_mask = 0;
-    if (!iterator->ReadInt(&type_mask)) {
-      continue;
-    }
-    v2_pickle.WriteInt(type_mask);
-
-    std::string referrer_spec;
-    if (iterator->ReadString(&referrer_spec)) {
-      v2_pickle.WriteString(referrer_spec);
-    }
-
-    int policy_int;
-    if (iterator->ReadInt(&policy_int)) {
-      v2_pickle.WriteInt(policy_int);
-    }
-
-    std::string original_request_url_spec;
-    if (iterator->ReadString(&original_request_url_spec)) {
-      v2_pickle.WriteString(original_request_url_spec);
-    }
-
-    bool is_overriding_user_agent;
-    if (iterator->ReadBool(&is_overriding_user_agent)) {
-      v2_pickle.WriteBool(is_overriding_user_agent);
-    }
-
-    int64_t timestamp_internal_value = 0;
-    if (iterator->ReadInt64(&timestamp_internal_value)) {
-      v2_pickle.WriteInt64(timestamp_internal_value);
-    }
-
-    // Force output of search_terms
-    v2_pickle.WriteString16(std::u16string());
-
-    base::PickleIterator tab_navigation_pickle_iterator(v2_pickle);
-    sessions::SerializedNavigationEntry nav;
-    if (nav.ReadFromPickle(&tab_navigation_pickle_iterator)) {
-      navigations->push_back(nav);
-    } else {
-      LOG(ERROR) << "Failed to read SerializedNavigationEntry from pickle "
-                 << "(index=" << i << ", url=" << virtual_url_spec;
-    }
-  }
+bool ReadStateHeaderFromPickle(base::PickleIterator* iter,
+                               StateHeader* header) {
+  return iter->ReadBool(&header->is_off_the_record) &&
+         iter->ReadInt(&header->entry_count) &&
+         iter->ReadInt(&header->current_entry_index);
 }
 
 base::Pickle WriteSerializedNavigationsAsPickle(
@@ -272,7 +85,9 @@ base::Pickle WriteSerializedNavigationsAsPickle(
     const std::vector<sessions::SerializedNavigationEntry>& navigations,
     int current_entry) {
   base::Pickle pickle;
-  WriteStateHeaderToPickle(is_off_the_record, navigations.size(), current_entry,
+  WriteStateHeaderToPickle({.is_off_the_record = is_off_the_record,
+                            .entry_count = static_cast<int>(navigations.size()),
+                            .current_entry_index = current_entry},
                            &pickle);
 
   // Write out all of the NavigationEntrys.
@@ -280,14 +95,9 @@ base::Pickle WriteSerializedNavigationsAsPickle(
     // Write each SerializedNavigationEntry as a separate pickle to avoid
     // optional reads of one tab bleeding into the next tab's data.
     base::Pickle tab_navigation_pickle;
-    // Max size taken from
-    // CommandStorageManager::CreateUpdateTabNavigationCommand.
-    static const size_t max_state_size =
-        std::numeric_limits<sessions::SessionCommand::size_type>::max() - 1024;
-    navigation.WriteToPickle(max_state_size, &tab_navigation_pickle);
+    navigation.WriteToPickle(kMaxNavigationStateSize, &tab_navigation_pickle);
     pickle.WriteInt(tab_navigation_pickle.size());
-    pickle.WriteBytes(tab_navigation_pickle.data(),
-                      tab_navigation_pickle.size());
+    pickle.WriteBytes(tab_navigation_pickle.AsBytes());
   }
   return pickle;
 }
@@ -300,21 +110,23 @@ ScopedJavaLocalRef<jobject> WriteSerializedNavigationsAsByteBuffer(
   base::Pickle pickle = WriteSerializedNavigationsAsPickle(
       is_off_the_record, navigations, current_entry);
   ScopedJavaLocalRef<jobject> buffer =
-      CreateByteBufferDirect(env, static_cast<jint>(pickle.size()));
+      CreateByteBufferDirect(env, static_cast<int>(pickle.size()));
   if (buffer) {
-    memcpy(env->GetDirectBufferAddress(buffer.obj()), pickle.data(),
-           pickle.size());
+    base::span<uint8_t> buffer_span =
+        base::android::JavaByteBufferToMutableSpan(env, buffer);
+    buffer_span.copy_from(pickle);
   }
   return buffer;
 }
 
 std::vector<sessions::SerializedNavigationEntry> SerializeNavigations(
-    const std::vector<content::NavigationEntry*>& navigations) {
+    base::span<content::NavigationEntry* const> navigations) {
   std::vector<sessions::SerializedNavigationEntry> serialized;
+  serialized.reserve(navigations.size());
   for (size_t i = 0; i < navigations.size(); ++i) {
     serialized.push_back(
         sessions::ContentSerializedNavigationBuilder::FromNavigationEntry(
-            i, navigations[i]));
+            static_cast<int>(i), navigations[i]));
   }
   return serialized;
 }
@@ -325,7 +137,7 @@ std::vector<sessions::SerializedNavigationEntry> SerializeNavigations(
 ScopedJavaLocalRef<jobject> WriteNavigationsAsByteBuffer(
     JNIEnv* env,
     bool is_off_the_record,
-    const std::vector<content::NavigationEntry*>& navigations,
+    base::span<content::NavigationEntry* const> navigations,
     int current_entry) {
   std::vector<sessions::SerializedNavigationEntry> serialized =
       SerializeNavigations(navigations);
@@ -333,49 +145,10 @@ ScopedJavaLocalRef<jobject> WriteNavigationsAsByteBuffer(
                                                 serialized, current_entry);
 }
 
-std::unique_ptr<content::NavigationEntry> CreatePendingNavigationEntry(
-    JNIEnv* env,
-    jstring title,
-    jstring url,
-    jstring referrer_url,
-    jint referrer_policy,
-    const base::android::JavaParamRef<jobject>& jinitiator_origin,
-    jboolean is_off_the_record) {
-  content::Referrer referrer;
-  if (referrer_url) {
-    referrer = content::Referrer(
-        GURL(base::android::ConvertJavaStringToUTF8(env, referrer_url)),
-        content::Referrer::ConvertToPolicy(referrer_policy));
-  }
-
-  url::Origin initiator_origin;
-  if (jinitiator_origin) {
-    initiator_origin = url::Origin::FromJavaObject(env, jinitiator_origin);
-  }
-  // TODO(crbug.com/40062134): Deal with getting initiator_base_url
-  // plumbed here too.
-  auto navigation_entry = content::NavigationController::CreateNavigationEntry(
-      GURL(base::android::ConvertJavaStringToUTF8(env, url)), referrer,
-      initiator_origin, /* initiator_base_url= */ std::nullopt,
-      ui::PAGE_TRANSITION_LINK,
-      true,  // is_renderer_initiated
-      "",    // extra_headers
-      ProfileManager::GetActiveUserProfile(),
-      nullptr /* blob_url_loader_factory */);
-  if (title) {
-    navigation_entry->SetTitle(
-        base::android::ConvertJavaStringToUTF16(env, title));
-  }
-  return navigation_entry;
-}
-
-}  // namespace
-
-ScopedJavaLocalRef<jobject> WebContentsState::GetContentsStateAsByteBuffer(
-    JNIEnv* env,
+std::optional<base::Pickle> WriteContentsStateAsPickle(
     content::WebContents* web_contents) {
   if (!web_contents) {
-    return ScopedJavaLocalRef<jobject>();
+    return std::nullopt;
   }
 
   content::NavigationController& controller = web_contents->GetController();
@@ -383,8 +156,9 @@ ScopedJavaLocalRef<jobject> WebContentsState::GetContentsStateAsByteBuffer(
   // Don't try to persist initial NavigationEntry, as it is not actually
   // associated with any navigation and will just result in about:blank on
   // session restore.
-  if (controller.GetLastCommittedEntry()->IsInitialEntry()) {
-    return ScopedJavaLocalRef<jobject>();
+  if (!controller.GetLastCommittedEntry() ||
+      controller.GetLastCommittedEntry()->IsInitialEntry()) {
+    return std::nullopt;
   }
 
   std::vector<content::NavigationEntry*> navigations(entry_count);
@@ -392,9 +166,89 @@ ScopedJavaLocalRef<jobject> WebContentsState::GetContentsStateAsByteBuffer(
     navigations[i] = controller.GetEntryAtIndex(i);
   }
 
-  return WriteNavigationsAsByteBuffer(
-      env, web_contents->GetBrowserContext()->IsOffTheRecord(), navigations,
+  std::vector<sessions::SerializedNavigationEntry> serialized =
+      SerializeNavigations(navigations);
+  return WriteSerializedNavigationsAsPickle(
+      web_contents->GetBrowserContext()->IsOffTheRecord(), serialized,
       controller.GetLastCommittedEntryIndex());
+}
+
+std::unique_ptr<content::NavigationEntry> CreatePendingNavigationEntry(
+    BrowserContext* browser_context,
+    std::u16string&& title,
+    GURL&& url,
+    GURL&& referrer_url,
+    int referrer_policy,
+    std::optional<url::Origin>&& optional_initiator_origin) {
+  content::Referrer referrer;
+  if (!referrer_url.is_empty()) {
+    referrer.url = std::move(referrer_url);
+    referrer.policy = content::Referrer::ConvertToPolicy(referrer_policy);
+  }
+
+  url::Origin initiator_origin =
+      std::move(optional_initiator_origin).value_or(url::Origin());
+  // TODO(crbug.com/40062134): Deal with getting initiator_base_url
+  // plumbed here too.
+  auto navigation_entry = content::NavigationController::CreateNavigationEntry(
+      std::move(url), referrer, initiator_origin,
+      /* initiator_base_url= */ std::nullopt, ui::PAGE_TRANSITION_LINK,
+      /* is_renderer_initiated= */ true,
+      /* extra_headers= */ "", browser_context,
+      /* blob_url_loader_factory= */ nullptr);
+  navigation_entry->SetTitle(std::move(title));
+  return navigation_entry;
+}
+
+}  // namespace
+
+WebContentsStateByteBuffer::WebContentsStateByteBuffer(
+    ScopedJavaLocalRef<jobject> web_contents_byte_buffer_result,
+    int saved_state_version)
+    : state_version_(saved_state_version) {
+  java_buffer_.Reset(web_contents_byte_buffer_result);
+}
+
+WebContentsStateByteBuffer::~WebContentsStateByteBuffer() = default;
+
+WebContentsStateByteBuffer& WebContentsStateByteBuffer::operator=(
+    WebContentsStateByteBuffer&& other) noexcept = default;
+WebContentsStateByteBuffer::WebContentsStateByteBuffer(
+    WebContentsStateByteBuffer&& other) noexcept = default;
+
+base::span<const uint8_t> WebContentsStateByteBuffer::GetBuffer() const {
+  return base::android::JavaByteBufferToSpan(
+      base::android::AttachCurrentThread(), java_buffer_);
+}
+
+// static
+bool WebContentsState::WriteContentsState(content::WebContents* web_contents,
+                                          std::string* output) {
+  CHECK(output);
+  std::optional<base::Pickle> pickle = WriteContentsStateAsPickle(web_contents);
+  if (!pickle.has_value()) {
+    return false;
+  }
+  output->assign(reinterpret_cast<const char*>(pickle->data()), pickle->size());
+  return true;
+}
+
+ScopedJavaLocalRef<jobject> WebContentsState::GetContentsStateAsByteBuffer(
+    JNIEnv* env,
+    content::WebContents* web_contents) {
+  std::optional<base::Pickle> pickle = WriteContentsStateAsPickle(web_contents);
+  if (!pickle.has_value()) {
+    return nullptr;
+  }
+
+  ScopedJavaLocalRef<jobject> buffer =
+      CreateByteBufferDirect(env, static_cast<int>(pickle->size()));
+  if (buffer) {
+    base::span<uint8_t> buffer_span =
+        base::android::JavaByteBufferToMutableSpan(env, buffer);
+    buffer_span.copy_from(*pickle);
+  }
+  return buffer;
 }
 
 ScopedJavaLocalRef<jobject>
@@ -410,14 +264,16 @@ WebContentsState::DeleteNavigationEntriesFromByteBuffer(
       buffer, saved_state_version, &is_off_the_record, &current_entry_index,
       &navigations);
   if (!success) {
-    return ScopedJavaLocalRef<jobject>();
+    return nullptr;
   }
 
-  std::vector<sessions::SerializedNavigationEntry> new_navigations;
+  size_t original_size = navigations.size();
   int deleted_navigations = 0;
-  for (auto& navigation : navigations) {
+  size_t write_index = 0;
+  for (size_t read_index = 0; read_index < original_size; ++read_index) {
+    sessions::SerializedNavigationEntry& navigation = navigations[read_index];
     if (current_entry_index != navigation.index() &&
-        predicate.Run(navigation)) {
+        predicate.Run(navigations[read_index])) {
       deleted_navigations++;
     } else {
       // Adjust indices according to number of deleted navigations.
@@ -425,92 +281,30 @@ WebContentsState::DeleteNavigationEntriesFromByteBuffer(
         current_entry_index -= deleted_navigations;
       }
       navigation.set_index(navigation.index() - deleted_navigations);
-      new_navigations.push_back(std::move(navigation));
+      if (write_index != read_index) {
+        navigations[write_index] = std::move(navigation);
+      }
+      write_index++;
     }
   }
-  if (deleted_navigations == 0) {
-    return ScopedJavaLocalRef<jobject>();
+
+  if (write_index == original_size) {
+    return nullptr;
   }
+
+  navigations.resize(write_index);
 
   return WriteSerializedNavigationsAsByteBuffer(
-      env, is_off_the_record, new_navigations, current_entry_index);
-}
-
-ScopedJavaLocalRef<jstring> WebContentsState::GetDisplayTitleFromByteBuffer(
-    JNIEnv* env,
-    base::span<const uint8_t> buffer,
-    int saved_state_version) {
-  bool is_off_the_record;
-  int current_entry_index;
-  std::vector<sessions::SerializedNavigationEntry> navigations;
-  bool success = WebContentsState::ExtractNavigationEntries(
-      buffer, saved_state_version, &is_off_the_record, &current_entry_index,
-      &navigations);
-  if (!success) {
-    return ScopedJavaLocalRef<jstring>();
-  }
-
-  sessions::SerializedNavigationEntry nav_entry =
-      navigations.at(current_entry_index);
-  return ConvertUTF16ToJavaString(env, nav_entry.title());
-}
-
-ScopedJavaLocalRef<jstring> WebContentsState::GetVirtualUrlFromByteBuffer(
-    JNIEnv* env,
-    base::span<const uint8_t> buffer,
-    int saved_state_version) {
-  bool is_off_the_record;
-  int current_entry_index;
-  std::vector<sessions::SerializedNavigationEntry> navigations;
-  bool success = WebContentsState::ExtractNavigationEntries(
-      buffer, saved_state_version, &is_off_the_record, &current_entry_index,
-      &navigations);
-  if (!success) {
-    return ScopedJavaLocalRef<jstring>();
-  }
-
-  sessions::SerializedNavigationEntry nav_entry =
-      navigations.at(current_entry_index);
-  return ConvertUTF8ToJavaString(env, nav_entry.virtual_url().spec());
-}
-
-ScopedJavaLocalRef<jobject> WebContentsState::RestoreContentsFromByteBuffer(
-    JNIEnv* env,
-    jobject state,
-    jint saved_state_version,
-    jboolean initially_hidden,
-    jboolean no_renderer) {
-  base::span<const uint8_t> span =
-      base::android::JavaByteBufferToSpan(env, state);
-
-  WebContents* web_contents =
-      WebContentsState::RestoreContentsFromByteBufferImpl(
-          span, saved_state_version, initially_hidden, no_renderer)
-          .release();
-
-  if (web_contents) {
-    return web_contents->GetJavaWebContents();
-  } else {
-    return ScopedJavaLocalRef<jobject>();
-  }
+      env, is_off_the_record, navigations, current_entry_index);
 }
 
 std::unique_ptr<WebContents> WebContentsState::RestoreContentsFromByteBuffer(
-    const WebContentsStateByteBuffer* byte_buffer,
-    bool initially_hidden,
-    bool no_renderer) {
-  return WebContentsState::RestoreContentsFromByteBufferImpl(
-      byte_buffer->backing_buffer, byte_buffer->state_version, initially_hidden,
-      no_renderer);
-}
-
-std::unique_ptr<WebContents>
-WebContentsState::RestoreContentsFromByteBufferImpl(
+    BrowserContext* browser_context,
     base::span<const uint8_t> buffer,
     int saved_state_version,
     bool initially_hidden,
     bool no_renderer) {
-  bool is_off_the_record;
+  bool is_off_the_record = browser_context->IsOffTheRecord();
   int current_entry_index;
   std::vector<sessions::SerializedNavigationEntry> navigations;
   bool success = WebContentsState::ExtractNavigationEntries(
@@ -520,19 +314,11 @@ WebContentsState::RestoreContentsFromByteBufferImpl(
     return nullptr;
   }
 
-  Profile* profile = ProfileManager::GetActiveUserProfile();
   std::vector<std::unique_ptr<content::NavigationEntry>> entries =
       sessions::ContentSerializedNavigationBuilder::ToNavigationEntries(
-          navigations, profile);
+          navigations, browser_context);
 
-  if (is_off_the_record) {
-    // Serialization and deserialization related functionalities are only
-    // supported for Incognito tabbed Activities and they use primary OTR
-    // profile.
-    profile = profile->GetPrimaryOTRProfile(/*create_if_needed=*/true);
-  }
-
-  WebContents::CreateParams params(profile);
+  WebContents::CreateParams params(browser_context);
 
   params.initially_hidden = initially_hidden;
   if (no_renderer) {
@@ -545,59 +331,60 @@ WebContentsState::RestoreContentsFromByteBufferImpl(
   return web_contents;
 }
 
+std::unique_ptr<WebContents> WebContentsState::RestoreContentsFromByteBuffer(
+    BrowserContext* browser_context,
+    const WebContentsStateByteBuffer* byte_buffer,
+    bool initially_hidden,
+    bool no_renderer) {
+  if (!byte_buffer) {
+    return nullptr;
+  }
+  return WebContentsState::RestoreContentsFromByteBuffer(
+      browser_context, byte_buffer->GetBuffer(), byte_buffer->state_version(),
+      initially_hidden, no_renderer);
+}
+
 bool WebContentsState::ExtractNavigationEntries(
     base::span<const uint8_t> buffer,
     int saved_state_version,
     bool* is_off_the_record,
     int* current_entry_index,
     std::vector<sessions::SerializedNavigationEntry>* navigations) {
-  int entry_count;
-  base::Pickle pickle = base::Pickle::WithUnownedBuffer(buffer);
-  base::PickleIterator iter(pickle);
-  if (!iter.ReadBool(is_off_the_record) || !iter.ReadInt(&entry_count) ||
-      !iter.ReadInt(current_entry_index)) {
+  base::PickleIterator iter = base::PickleIterator::WithData(buffer);
+  StateHeader header;
+  if (!ReadStateHeaderFromPickle(&iter, &header)) {
     LOG(ERROR) << "Failed to restore state from byte array (length="
                << buffer.size() << ").";
     return false;
   }
+  *is_off_the_record = header.is_off_the_record;
+  *current_entry_index = header.current_entry_index;
 
-  // TODO(crbug.com/41493935): Remove this once we have enough data to
-  // conclude whether V0 and V1 are still used.
-  constexpr size_t kHighestVersion = 3;
-  UMA_HISTOGRAM_EXACT_LINEAR("Android.WebContentsState.SavedStateVersion",
-                             saved_state_version, kHighestVersion);
+  // Support for versions 0 and 1 is removed in M142/M143. Metrics suggests
+  // in-the-wild usage is virtually non-existent (see crbug.com/41493935).
+  if (saved_state_version < kMinSupportedVersion) {
+    LOG(ERROR) << "Unsupported saved_state_version: " << saved_state_version;
+    return false;
+  }
 
-  if (!saved_state_version) {
-    // When |saved_state_version| is 0, it predates our notion of each tab
-    // having a saved version id. For that version of tab serialization, we
-    // used a single pickle for all |SerializedNavigationEntry|s.
-    UpgradeNavigationFromV0ToV2(navigations, entry_count, &iter);
-  } else if (saved_state_version == 1) {
-    // When |saved_state_version| is 1, it predates our notion of each tab
-    // having a saved version id. For that version of tab serialization, we
-    // used a single pickle for all |SerializedNavigationEntry|s.
-    UpgradeNavigationFromV1ToV2(navigations, entry_count, &iter);
-  } else {
-    // |saved_state_version| == 2 and greater.
-    for (int i = 0; i < entry_count; ++i) {
-      // Read each SerializedNavigationEntry as a separate pickle to avoid
-      // optional reads of one tab bleeding into the next tab's data.
-      std::optional<base::span<const uint8_t>> tab_entry = iter.ReadData();
-      if (!tab_entry.has_value()) {
-        LOG(ERROR) << "Failed to restore tab entry from byte array.";
-        return false;  // It's dangerous to keep deserializing now, give up.
-      }
-      base::Pickle tab_navigation_pickle =
-          base::Pickle::WithUnownedBuffer(*tab_entry);
-      base::PickleIterator tab_navigation_pickle_iterator(
-          tab_navigation_pickle);
-      sessions::SerializedNavigationEntry nav;
-      if (!nav.ReadFromPickle(&tab_navigation_pickle_iterator)) {
-        return false;  // If we failed to read a navigation, give up on others.
-      }
-
-      navigations->push_back(nav);
+  // `saved_state_version` == 2 and greater.
+  navigations->reserve(header.entry_count);
+  for (int i = 0; i < header.entry_count; ++i) {
+    // Read each SerializedNavigationEntry as a separate pickle to avoid
+    // optional reads of one tab bleeding into the next tab's data.
+    std::optional<base::span<const uint8_t>> tab_entry = iter.ReadData();
+    if (!tab_entry.has_value()) {
+      LOG(ERROR) << "Failed to restore tab entry from byte array.";
+      return false;  // It's dangerous to keep deserializing now, give up.
     }
+    base::PickleIterator tab_navigation_pickle_iterator =
+        base::PickleIterator::WithData(*tab_entry);
+    sessions::SerializedNavigationEntry nav;
+    if (!nav.ReadFromPickle(&tab_navigation_pickle_iterator)) {
+      return false;  // If we failed to read a navigation, give up on others.
+    }
+
+    navigations->push_back(std::move(nav));
   }
 
   // Validate the data.
@@ -609,122 +396,183 @@ bool WebContentsState::ExtractNavigationEntries(
   return true;
 }
 
+bool WebContentsState::ExtractMetadata(base::span<const uint8_t> buffer,
+                                       int saved_state_version,
+                                       bool* is_off_the_record,
+                                       std::u16string* title,
+                                       std::string* virtual_url) {
+  if (saved_state_version != kCurrentVersion) {
+    return false;
+  }
+
+  base::PickleIterator iter = base::PickleIterator::WithData(buffer);
+  StateHeader header;
+  if (!ReadStateHeaderFromPickle(&iter, &header)) {
+    return false;
+  }
+
+  *is_off_the_record = header.is_off_the_record;
+
+  if (header.current_entry_index < 0 ||
+      header.current_entry_index >= header.entry_count) {
+    return false;
+  }
+
+  // Skip entries before the active one.
+  for (int i = 0; i < header.current_entry_index; ++i) {
+    if (!iter.ReadData().has_value()) {
+      return false;
+    }
+  }
+
+  // Read the active entry.
+  std::optional<base::span<const uint8_t>> active_tab_entry = iter.ReadData();
+  if (!active_tab_entry.has_value()) {
+    return false;
+  }
+
+  base::PickleIterator tab_navigation_pickle_iterator =
+      base::PickleIterator::WithData(*active_tab_entry);
+  int index;
+  if (!tab_navigation_pickle_iterator.ReadInt(&index) ||
+      !tab_navigation_pickle_iterator.ReadString(virtual_url) ||
+      !tab_navigation_pickle_iterator.ReadString16(title)) {
+    return false;
+  }
+
+  // To match the sanitization in ChromeSerializedNavigationDriver::Sanitize.
+  std::string_view newtab_no_slash = chrome::kChromeUINewTabURL;
+  if (!newtab_no_slash.empty() && newtab_no_slash.back() == '/') {
+    newtab_no_slash.remove_suffix(1);
+  }
+  if (*virtual_url == chrome::kChromeUINewTabURL ||
+      *virtual_url == newtab_no_slash) {
+    *virtual_url = chrome::kChromeUINativeNewTabURL;
+  }
+
+  return true;
+}
+
 ScopedJavaLocalRef<jobject>
 WebContentsState::CreateSingleNavigationStateAsByteBuffer(
     JNIEnv* env,
-    jstring title,
-    jstring url,
-    jstring referrer_url,
-    jint referrer_policy,
-    const base::android::JavaParamRef<jobject>& jinitiator_origin,
-    jboolean is_off_the_record) {
+    BrowserContext* browser_context,
+    std::u16string&& title,
+    GURL&& url,
+    GURL&& referrer_url,
+    int referrer_policy,
+    std::optional<url::Origin>&& initiator_origin) {
+  bool is_off_the_record = browser_context->IsOffTheRecord();
   std::unique_ptr<content::NavigationEntry> entry =
-      CreatePendingNavigationEntry(env, title, url, referrer_url,
-                                   referrer_policy, jinitiator_origin,
-                                   is_off_the_record);
+      CreatePendingNavigationEntry(browser_context, std::move(title),
+                                   std::move(url), std::move(referrer_url),
+                                   referrer_policy,
+                                   std::move(initiator_origin));
 
-  std::vector<content::NavigationEntry*> navigations(1);
-  navigations[0] = entry.get();
-
-  return WriteNavigationsAsByteBuffer(env, is_off_the_record, navigations, 0);
+  content::NavigationEntry* entry_ptr = entry.get();
+  return WriteNavigationsAsByteBuffer(env, is_off_the_record,
+                                      base::span_from_ref(entry_ptr), 0);
 }
 
 base::Pickle WebContentsState::CreateSingleNavigationStateAsPickle(
+    BrowserContext* browser_context,
     std::u16string title,
     const GURL& url,
     content::Referrer referrer,
-    url::Origin initiator_origin,
-    bool is_off_the_record) {
+    url::Origin initiator_origin) {
   base::Pickle pickle;
   std::unique_ptr<content::NavigationEntry> navigation_entry =
       content::NavigationController::CreateNavigationEntry(
           url, referrer, initiator_origin,
           /* initiator_base_url= */ std::nullopt, ui::PAGE_TRANSITION_LINK,
           /* is_renderer_initiated= */ true,
-          /* extra_headers= */ "", ProfileManager::GetActiveUserProfile(),
-          /* blob_url_loader_factory=*/nullptr);
+          /* extra_headers= */ "", browser_context,
+          /* blob_url_loader_factory= */ nullptr);
   navigation_entry->SetTitle(std::move(title));
 
+  content::NavigationEntry* entry_ptr = navigation_entry.get();
   std::vector<sessions::SerializedNavigationEntry> serialized =
-      SerializeNavigations({navigation_entry.get()});
+      SerializeNavigations(base::span_from_ref(entry_ptr));
 
-  return WriteSerializedNavigationsAsPickle(is_off_the_record, serialized, 0);
+  return WriteSerializedNavigationsAsPickle(browser_context->IsOffTheRecord(),
+                                            serialized, 0);
 }
 
 ScopedJavaLocalRef<jobject> WebContentsState::AppendPendingNavigation(
     JNIEnv* env,
+    BrowserContext* browser_context,
     base::span<const uint8_t> buffer,
     int saved_state_version,
-    jstring title,
-    jstring url,
-    jstring referrer_url,
-    jint referrer_policy,
-    const base::android::JavaParamRef<jobject>& jinitiator_origin,
-    jboolean jis_off_the_record) {
+    bool clobber_current_entry,
+    std::u16string&& title,
+    GURL&& url,
+    GURL&& referrer_url,
+    int referrer_policy,
+    std::optional<url::Origin>&& initiator_origin) {
   bool is_off_the_record;
+  bool is_context_off_the_record = browser_context->IsOffTheRecord();
   int current_entry_index;
   std::vector<sessions::SerializedNavigationEntry> navigations;
   bool success = WebContentsState::ExtractNavigationEntries(
       buffer, saved_state_version, &is_off_the_record, &current_entry_index,
       &navigations);
 
-  bool safeToAppend = success && jis_off_the_record == is_off_the_record;
+  bool safeToAppend = success && is_context_off_the_record == is_off_the_record;
   base::UmaHistogramBoolean(
       "Tabs.DeserializationResultForAppendPendingNavigation", safeToAppend);
   if (!safeToAppend) {
     LOG(WARNING) << "Failed to deserialize navigation entries, clobbering "
                     "previous navigation state.";
     return CreateSingleNavigationStateAsByteBuffer(
-        env, title, url, referrer_url, referrer_policy, jinitiator_origin,
-        jis_off_the_record);
+        env, browser_context, std::move(title), std::move(url),
+        std::move(referrer_url), referrer_policy, std::move(initiator_origin));
   }
 
-  std::vector<sessions::SerializedNavigationEntry> new_navigations;
-  for (int i = 0; i <= current_entry_index; i++) {
-    new_navigations.push_back(std::move(navigations[i]));
-  }
+  int new_entry_index = current_entry_index + (clobber_current_entry ? 0 : 1);
+  navigations.erase(std::next(navigations.begin(), new_entry_index),
+                    navigations.end());
 
-  int new_entry_index = current_entry_index + 1;
   std::unique_ptr<content::NavigationEntry> new_entry =
-      CreatePendingNavigationEntry(env, title, url, referrer_url,
-                                   referrer_policy, jinitiator_origin,
-                                   is_off_the_record);
-  new_navigations.push_back(
+      CreatePendingNavigationEntry(browser_context, std::move(title),
+                                   std::move(url), std::move(referrer_url),
+                                   referrer_policy,
+                                   std::move(initiator_origin));
+  navigations.push_back(
       sessions::ContentSerializedNavigationBuilder::FromNavigationEntry(
           new_entry_index, new_entry.get()));
 
   return WriteSerializedNavigationsAsByteBuffer(
-      env, is_off_the_record, new_navigations, new_entry_index);
+      env, is_off_the_record, navigations, new_entry_index);
 }
 
 // Static JNI methods.
 
-static ScopedJavaLocalRef<jobject>
-JNI_WebContentsStateBridge_RestoreContentsFromByteBuffer(
+static content::WebContents* JNI_WebContentsState_RestoreContentsFromByteBuffer(
     JNIEnv* env,
-    const JavaParamRef<jobject>& state,
-    jint saved_state_version,
-    jboolean initially_hidden,
-    jboolean no_renderer) {
+    Profile* profile,
+    const JavaRef<jobject>& state,
+    int32_t saved_state_version,
+    bool initially_hidden,
+    bool no_renderer) {
+  base::span<const uint8_t> span =
+      base::android::JavaByteBufferToSpan(env, state);
+
   return WebContentsState::RestoreContentsFromByteBuffer(
-      env, state, saved_state_version, initially_hidden, no_renderer);
+             profile, span, saved_state_version, initially_hidden, no_renderer)
+      .release();
 }
 
 static ScopedJavaLocalRef<jobject>
-JNI_WebContentsStateBridge_GetContentsStateAsByteBuffer(
-    JNIEnv* env,
-    const JavaParamRef<jobject>& jweb_contents) {
-  WebContents* web_contents =
-      content::WebContents::FromJavaWebContents(jweb_contents);
+JNI_WebContentsState_GetContentsStateAsByteBuffer(JNIEnv* env,
+                                                  WebContents* web_contents) {
   return WebContentsState::GetContentsStateAsByteBuffer(env, web_contents);
 }
 
-static base::android::ScopedJavaLocalRef<jobject>
-JNI_WebContentsStateBridge_DeleteNavigationEntries(
+static ScopedJavaLocalRef<jobject> JNI_WebContentsState_DeleteNavigationEntries(
     JNIEnv* env,
-    const base::android::JavaParamRef<jobject>& state,
-    jint saved_state_version,
-    jlong predicate_ptr) {
+    const JavaRef<jobject>& state,
+    int32_t saved_state_version,
+    int64_t predicate_ptr) {
   base::span<const uint8_t> span =
       base::android::JavaByteBufferToSpan(env, state);
 
@@ -736,62 +584,58 @@ JNI_WebContentsStateBridge_DeleteNavigationEntries(
 }
 
 static ScopedJavaLocalRef<jobject>
-JNI_WebContentsStateBridge_CreateSingleNavigationStateAsByteBuffer(
+JNI_WebContentsState_CreateSingleNavigationStateAsByteBuffer(
     JNIEnv* env,
-    const JavaParamRef<jstring>& title,
-    const JavaParamRef<jstring>& url,
-    const JavaParamRef<jstring>& referrer_url,
-    jint referrer_policy,
-    const JavaParamRef<jobject>& initiator_origin,
-    jboolean is_off_the_record) {
+    Profile* profile,
+    std::u16string&& title,
+    const std::string& url,
+    const std::string& referrer_url,
+    int32_t referrer_policy,
+    std::optional<url::Origin>&& initiator_origin) {
   return WebContentsState::CreateSingleNavigationStateAsByteBuffer(
-      env, title, url, referrer_url, referrer_policy, initiator_origin,
-      is_off_the_record);
+      env, profile, std::move(title), GURL(url), GURL(referrer_url),
+      referrer_policy, std::move(initiator_origin));
 }
 
-static ScopedJavaLocalRef<jobject>
-JNI_WebContentsStateBridge_AppendPendingNavigation(
+static ScopedJavaLocalRef<jobject> JNI_WebContentsState_AppendPendingNavigation(
     JNIEnv* env,
-    const JavaParamRef<jobject>& state,
-    jint saved_state_version,
-    const JavaParamRef<jstring>& title,
-    const JavaParamRef<jstring>& url,
-    const JavaParamRef<jstring>& referrer_url,
-    jint referrer_policy,
-    const JavaParamRef<jobject>& initiator_origin,
-    jboolean is_off_the_record) {
+    Profile* profile,
+    const JavaRef<jobject>& state,
+    int32_t saved_state_version,
+    bool clobber_current_entry,
+    std::u16string&& title,
+    const std::string& url,
+    const std::string& referrer_url,
+    int32_t referrer_policy,
+    std::optional<url::Origin>&& initiator_origin) {
   base::span<const uint8_t> span =
       base::android::JavaByteBufferToSpan(env, state);
 
   return WebContentsState::AppendPendingNavigation(
-      env, span, saved_state_version, title, url, referrer_url, referrer_policy,
-      initiator_origin, is_off_the_record);
+      env, profile, span, saved_state_version, clobber_current_entry,
+      std::move(title), GURL(url), GURL(referrer_url), referrer_policy,
+      std::move(initiator_origin));
 }
 
-static ScopedJavaLocalRef<jstring>
-JNI_WebContentsStateBridge_GetDisplayTitleFromByteBuffer(
+static ScopedJavaLocalRef<jobject> JNI_WebContentsState_GetMetadata(
     JNIEnv* env,
-    const JavaParamRef<jobject>& state,
-    jint saved_state_version) {
+    const JavaRef<jobject>& state,
+    int32_t saved_state_version) {
   base::span<const uint8_t> span =
       base::android::JavaByteBufferToSpan(env, state);
 
-  ScopedJavaLocalRef<jstring> result =
-      WebContentsState::GetDisplayTitleFromByteBuffer(env, span,
-                                                      saved_state_version);
-  return result;
+  bool is_off_the_record = false;
+  std::u16string title;
+  std::string virtual_url;
+
+  if (!WebContentsState::ExtractMetadata(span, saved_state_version,
+                                         &is_off_the_record, &title,
+                                         &virtual_url)) {
+    return nullptr;
+  }
+
+  return Java_WebContentsState_createMetadata(env, title, virtual_url,
+                                              is_off_the_record);
 }
 
-static ScopedJavaLocalRef<jstring>
-JNI_WebContentsStateBridge_GetVirtualUrlFromByteBuffer(
-    JNIEnv* env,
-    const JavaParamRef<jobject>& state,
-    jint saved_state_version) {
-  base::span<const uint8_t> span =
-      base::android::JavaByteBufferToSpan(env, state);
-
-  ScopedJavaLocalRef<jstring> result =
-      WebContentsState::GetVirtualUrlFromByteBuffer(env, span,
-                                                    saved_state_version);
-  return result;
-}
+DEFINE_JNI(WebContentsState)

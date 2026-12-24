@@ -4,12 +4,11 @@
 
 #include "chrome/browser/signin/signin_ui_util.h"
 
-#include "base/feature_list.h"
+#include "base/auto_reset.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/metrics/histogram_functions.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/metrics/user_metrics.h"
 #include "base/notreached.h"
 #include "base/strings/strcat.h"
@@ -20,25 +19,30 @@
 #include "base/supports_user_data.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/feature_engagement/tracker_factory.h"
+#include "chrome/browser/metrics/profile_metrics_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/signin/account_consistency_mode_manager.h"
+#include "chrome/browser/signin/account_preview_data_service_factory.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/signin/signin_ui_delegate.h"
-#include "chrome/browser/ui/browser.h"
-#include "chrome/browser/ui/browser_navigator.h"
-#include "chrome/browser/ui/browser_navigator_params.h"
+#include "chrome/browser/signin/signin_util.h"
+#include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/chrome_pages.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
+#include "chrome/browser/ui/signin/promos/signin_promo_tab_helper.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/ui_features.h"
-#include "chrome/browser/ui/webui/signin/turn_sync_on_helper.h"
 #include "chrome/common/pref_names.h"
 #include "components/feature_engagement/public/tracker.h"
 #include "components/prefs/pref_service.h"
+#include "components/signin/core/browser/account_preview_data_service.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/base/signin_metrics.h"
 #include "components/signin/public/base/signin_pref_names.h"
@@ -48,26 +52,28 @@
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/signin/public/identity_manager/identity_utils.h"
 #include "components/signin/public/identity_manager/primary_account_mutator.h"
+#include "components/sync/service/sync_service.h"
 #include "third_party/re2/src/re2/re2.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
+#include "ui/base/page_transition_types.h"
 #include "ui/gfx/font_list.h"
 #include "ui/gfx/text_elider.h"
+#include "url/gurl.h"
 
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/ash/profiles/profile_helper.h"
 #include "chrome/browser/signin/signin_ui_chromeos_util.h"
-#include "components/account_manager_core/account_manager_facade.h"
-#include "components/account_manager_core/chromeos/account_manager_facade_factory.h"
+#include "chrome/browser/ui/ash/account_manager/account_manager_dialog_coordinator.h"
+#include "chrome/browser/ui/ash/account_manager/account_manager_dialog_coordinator_factory.h"
 #include "components/user_manager/user.h"
-#endif  // BUILDFLAG(IS_CHROMEOS_ASH)
+#else
+#include "chrome/browser/ui/webui/signin/history_sync_optin_helper.h"
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 #include "chrome/browser/signin/dice_tab_helper.h"
 #include "chrome/browser/signin/signin_ui_delegate_impl_dice.h"
 #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
-
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-#include "chrome/browser/signin/signin_ui_delegate_impl_lacros.h"
-#endif  // BUILDFLAG(IS_CHROMEOS_LACROS)
 
 namespace signin_ui_util {
 namespace {
@@ -77,6 +83,8 @@ const char kAnimatedIdentityKeyName[] = "animated_identity_user_data";
 
 constexpr base::TimeDelta kDelayForCrossWindowAnimationReplay =
     base::Seconds(5);
+std::optional<base::TimeDelta>
+    g_delay_for_cross_window_animation_replay_for_testing;
 
 // UserData attached to the user profile, keeping track of the last time the
 // animation was shown to the user.
@@ -87,17 +95,18 @@ class AvatarButtonUserData : public base::SupportsUserData::Data {
   // Returns the  last time the animated identity was shown. Returns the null
   // time if it was never shown.
   static base::TimeTicks GetAnimatedIdentityLastShown(Profile* profile) {
-    DCHECK(profile);
+    CHECK(profile, base::NotFatalUntil::M162);
     AvatarButtonUserData* data = GetForProfile(profile);
-    if (!data)
+    if (!data) {
       return base::TimeTicks();
+    }
     return data->animated_identity_last_shown_;
   }
 
   // Sets the time when the animated identity was shown.
   static void SetAnimatedIdentityLastShown(Profile* profile,
                                            base::TimeTicks time) {
-    DCHECK(!time.is_null());
+    CHECK(!time.is_null(), base::NotFatalUntil::M162);
     GetOrCreateForProfile(profile)->animated_identity_last_shown_ = time;
   }
 
@@ -111,10 +120,11 @@ class AvatarButtonUserData : public base::SupportsUserData::Data {
 
   // Never returns nullptr.
   static AvatarButtonUserData* GetOrCreateForProfile(Profile* profile) {
-    DCHECK(profile);
+    CHECK(profile, base::NotFatalUntil::M162);
     AvatarButtonUserData* existing_data = GetForProfile(profile);
-    if (existing_data)
+    if (existing_data) {
       return existing_data;
+    }
 
     auto new_data = std::make_unique<AvatarButtonUserData>();
     auto* new_data_ptr = new_data.get();
@@ -125,42 +135,63 @@ class AvatarButtonUserData : public base::SupportsUserData::Data {
   base::TimeTicks animated_identity_last_shown_;
 };
 
-#if BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 SigninUiDelegate* g_signin_ui_delegate_for_testing = nullptr;
 
 SigninUiDelegate* GetSigninUiDelegate() {
-  if (g_signin_ui_delegate_for_testing)
+  if (g_signin_ui_delegate_for_testing) {
     return g_signin_ui_delegate_for_testing;
+  }
 
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-  static SigninUiDelegateImplLacros delegate;
-#else
   static SigninUiDelegateImplDice delegate;
-#endif  // BUILDFLAG(IS_CHROMEOS_LACROS)
   return &delegate;
 }
 
-#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
+// Returns the promo action to record when the user signs in with a new
+// account.
+signin_metrics::PromoAction GetPromoActionForNewAccount(
+    const signin::IdentityManager& identity_manager) {
+  return identity_manager.GetAccountsWithRefreshTokens().empty()
+             ? signin_metrics::PromoAction::
+                   PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT
+             : signin_metrics::PromoAction::
+                   PROMO_ACTION_NEW_ACCOUNT_EXISTING_ACCOUNT;
+}
+
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 }  // namespace
 
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+void ShowCrossDeviceSigninQrBubble(
+    BrowserWindowInterface* browser,
+    GURL qr_code_url,
+    base::OnceClosure closing_callback,
+    CrossDeviceSigninPromoEntryPoint entry_point) {
+  GetSigninUiDelegate()->ShowCrossDeviceSigninQrBubble(
+      browser, std::move(qr_code_url), std::move(closing_callback),
+      entry_point);
+}
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
 std::u16string GetAuthenticatedUsername(Profile* profile) {
-  DCHECK(profile);
+  CHECK(profile, base::NotFatalUntil::M162);
   std::string user_display_name;
   auto* identity_manager = IdentityManagerFactory::GetForProfile(profile);
-  if (identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSync)) {
+  if (identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin)) {
     user_display_name =
-        identity_manager->GetPrimaryAccountInfo(signin::ConsentLevel::kSync)
+        identity_manager->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin)
             .email;
-#if BUILDFLAG(IS_CHROMEOS_ASH)
-    // See https://crbug.com/994798 for details.
+#if BUILDFLAG(IS_CHROMEOS)
+    // See https://crbug.com/40640779 for details.
     user_manager::User* user =
         ash::ProfileHelper::Get()->GetUserByProfile(profile);
     // |user| may be null in tests.
-    if (user)
+    if (user) {
       user_display_name = user->GetDisplayEmail();
-#endif  // BUILDFLAG(IS_CHROMEOS_ASH)
+    }
+#endif  // BUILDFLAG(IS_CHROMEOS)
   }
 
   return base::UTF8ToUTF16(user_display_name);
@@ -171,7 +202,7 @@ void ShowSigninErrorLearnMorePage(Profile* profile) {
       "https://support.google.com/chrome/answer/1181420?";
   NavigateParams params(profile, GURL(kSigninErrorLearnMoreUrl),
                         ui::PAGE_TRANSITION_LINK);
-  params.disposition = WindowOpenDisposition::NEW_FOREGROUND_TAB;
+  params.disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
   Navigate(&params);
 }
 
@@ -192,101 +223,36 @@ void ShowReauthForPrimaryAccountWithAuthError(
 void ShowReauthForAccount(Profile* profile,
                           const std::string& email,
                           signin_metrics::AccessPoint access_point) {
-#if BUILDFLAG(IS_CHROMEOS_ASH)
-  ::GetAccountManagerFacade(profile->GetPath().value())
+#if BUILDFLAG(IS_CHROMEOS)
+  ash::AccountManagerDialogCoordinatorFactory::GetForProfile(profile)
       ->ShowReauthAccountDialog(
           GetAccountReauthSourceFromAccessPoint(access_point), email,
           base::DoNothing());
-#elif BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
-  // Pass `false` for `enable_sync`, as this function is not expected to start a
-  // sync setup flow after the reauth.
+#elif BUILDFLAG(ENABLE_DICE_SUPPORT)
+  // Pass `false` for `enable_history_sync`, as this function is not expected to
+  // start a history sync opt-in flow after the reauth.
   GetSigninUiDelegate()->ShowReauthUI(
       profile, email,
-      /*enable_sync=*/false, access_point,
+      /*enable_history_sync=*/false, access_point,
       signin_metrics::PromoAction::PROMO_ACTION_NO_SIGNIN_PROMO);
 #endif
-}
-
-void ShowExtensionSigninPrompt(Profile* profile,
-                               bool enable_sync,
-                               const std::string& email_hint) {
-#if BUILDFLAG(IS_CHROMEOS_ASH)
-  NOTREACHED();
-#elif BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
-  // There is no sign-in flow for guest or system profile.
-  if (profile->IsGuestSession() || profile->IsSystemProfile())
-    return;
-  // Locked profile should be unlocked with UserManager only.
-  ProfileAttributesEntry* entry =
-      g_browser_process->profile_manager()
-          ->GetProfileAttributesStorage()
-          .GetProfileAttributesWithPath(profile->GetPath());
-  if (entry && entry->IsSigninRequired()) {
-    return;
-  }
-
-  // This may be called in incognito. Redirect to the original profile.
-  profile = profile->GetOriginalProfile();
-
-  if (email_hint.empty()) {
-    // Add a new account.
-    GetSigninUiDelegate()->ShowSigninUI(
-        profile, enable_sync,
-        signin_metrics::AccessPoint::ACCESS_POINT_EXTENSIONS,
-        signin_metrics::PromoAction::PROMO_ACTION_NO_SIGNIN_PROMO);
-    return;
-  }
-
-  // Re-authenticate an existing account.
-  GetSigninUiDelegate()->ShowReauthUI(
-      profile, email_hint, enable_sync,
-      signin_metrics::AccessPoint::ACCESS_POINT_EXTENSIONS,
-      signin_metrics::PromoAction::PROMO_ACTION_NO_SIGNIN_PROMO);
-#endif  // BUILDFLAG(IS_CHROMEOS_ASH)
-}
-
-void ShowSigninPromptFromPromo(Profile* profile,
-                               signin_metrics::AccessPoint access_point) {
-#if BUILDFLAG(IS_CHROMEOS_ASH)
-  NOTREACHED();
-#elif BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
-  CHECK_NE(signin_metrics::AccessPoint::ACCESS_POINT_UNKNOWN, access_point);
-  CHECK(!profile->IsOffTheRecord());
-
-  signin::IdentityManager* identity_manager =
-      IdentityManagerFactory::GetForProfile(profile);
-  if (identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin)) {
-    DVLOG(1) << "The user is already signed in.";
-    return;
-  }
-
-  GetSigninUiDelegate()->ShowSigninUI(
-      profile, /*enable_sync=*/false, access_point,
-      signin_metrics::PromoAction::
-          PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT);
-#endif  // BUILDFLAG(IS_CHROMEOS_ASH)
 }
 
 void SignInFromSingleAccountPromo(Profile* profile,
                                   const CoreAccountInfo& account,
                                   signin_metrics::AccessPoint access_point) {
-#if BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
-  DCHECK_NE(signin_metrics::AccessPoint::ACCESS_POINT_UNKNOWN, access_point);
-  DCHECK(!profile->IsOffTheRecord());
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  CHECK(!profile->IsOffTheRecord(), base::NotFatalUntil::M162);
 
   signin::IdentityManager* identity_manager =
       IdentityManagerFactory::GetForProfile(profile);
 
   // No account with refresh tokens is present.
   if (account.IsEmpty()) {
-    signin_metrics::PromoAction new_account_promo_action =
-        identity_manager->GetAccountsWithRefreshTokens().empty()
-            ? signin_metrics::PromoAction::
-                  PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT
-            : signin_metrics::PromoAction::
-                  PROMO_ACTION_NEW_ACCOUNT_EXISTING_ACCOUNT;
-    GetSigninUiDelegate()->ShowSigninUI(profile, /*enable_sync=*/false,
-                                        access_point, new_account_promo_action);
+    GetSigninUiDelegate()->ShowSigninUI(
+        profile, /*enable_history_sync=*/false, access_point,
+        GetPromoActionForNewAccount(*identity_manager),
+        /*extension_name=*/"");
     return;
   }
 
@@ -306,43 +272,45 @@ void SignInFromSingleAccountPromo(Profile* profile,
       identity_manager->GetPrimaryAccountId(signin::ConsentLevel::kSignin) ==
           account.account_id &&
       !needs_reauth_before_signin) {
-    DVLOG(1) << "There is already a primary account.";
     return;
   }
 
   if (needs_reauth_before_signin) {
     GetSigninUiDelegate()->ShowReauthUI(
         profile, account.email,
-        /*enable_sync=*/false, access_point,
+        /*enable_history_sync=*/false, access_point,
         signin_metrics::PromoAction::PROMO_ACTION_WITH_DEFAULT);
     return;
   }
 
   // If the account's refresh token are fine, sign in directly.
+  signin_metrics::RecordSigninUserActionForAccessPoint(access_point);
+  signin_metrics::LogSignInStarted(
+      access_point, *ProfileMetricsServiceFactory::GetForProfile(profile));
   IdentityManagerFactory::GetForProfile(profile)
       ->GetPrimaryAccountMutator()
       ->SetPrimaryAccount(account.account_id, signin::ConsentLevel::kSignin,
                           access_point);
 #else
   NOTREACHED();
-#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 }
 
-void EnableSyncFromSingleAccountPromo(
+void EnableHistorySyncFromSingleAccountPromo(
     Profile* profile,
     const CoreAccountInfo& account,
     signin_metrics::AccessPoint access_point) {
-  EnableSyncFromMultiAccountPromo(profile, account, access_point,
-                                  /*is_default_promo_account=*/true);
+  EnableHistorySyncFromMultiAccountPromo(profile, account, access_point,
+                                         /*is_default_promo_account=*/true);
 }
 
-void EnableSyncFromMultiAccountPromo(Profile* profile,
-                                     const CoreAccountInfo& account,
-                                     signin_metrics::AccessPoint access_point,
-                                     bool is_default_promo_account) {
-#if BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
-  DCHECK_NE(signin_metrics::AccessPoint::ACCESS_POINT_UNKNOWN, access_point);
-  DCHECK(!profile->IsOffTheRecord());
+void EnableHistorySyncFromMultiAccountPromo(
+    Profile* profile,
+    const CoreAccountInfo& account,
+    signin_metrics::AccessPoint access_point,
+    bool is_default_promo_account) {
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  CHECK(!profile->IsOffTheRecord(), base::NotFatalUntil::M162);
 
   signin::IdentityManager* identity_manager =
       IdentityManagerFactory::GetForProfile(profile);
@@ -352,137 +320,103 @@ void EnableSyncFromMultiAccountPromo(Profile* profile,
   }
 
   if (account.IsEmpty()) {
-    signin_metrics::PromoAction new_account_promo_action =
-        identity_manager->GetAccountsWithRefreshTokens().empty()
-            ? signin_metrics::PromoAction::
-                  PROMO_ACTION_NEW_ACCOUNT_NO_EXISTING_ACCOUNT
-            : signin_metrics::PromoAction::
-                  PROMO_ACTION_NEW_ACCOUNT_EXISTING_ACCOUNT;
-    GetSigninUiDelegate()->ShowSigninUI(profile, /*enable_sync=*/true,
-                                        access_point, new_account_promo_action);
+    GetSigninUiDelegate()->ShowSigninUI(
+        profile, /*enable_history_sync=*/true, access_point,
+        GetPromoActionForNewAccount(*identity_manager),
+        /*extension_name=*/"");
     return;
   }
 
-  DCHECK(!account.account_id.empty());
+  CHECK(!account.account_id.empty(), base::NotFatalUntil::M162);
+  // TODO(crbug.com/577861241): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
   DCHECK(!account.email.empty());
-  DCHECK(AccountConsistencyModeManager::IsDiceEnabledForProfile(profile) ||
-         AccountConsistencyModeManager::IsMirrorEnabledForProfile(profile));
+  CHECK(AccountConsistencyModeManager::IsDiceEnabledForProfile(profile) ||
+            AccountConsistencyModeManager::IsMirrorEnabledForProfile(profile),
+        base::NotFatalUntil::M162);
 
   signin_metrics::PromoAction existing_account_promo_action =
       is_default_promo_account
           ? signin_metrics::PromoAction::PROMO_ACTION_WITH_DEFAULT
           : signin_metrics::PromoAction::PROMO_ACTION_NOT_DEFAULT;
 
-  bool needs_reauth_before_enable_sync =
+  bool needs_reauth_before_enable_history_sync =
       !identity_manager->HasAccountWithRefreshToken(account.account_id) ||
       identity_manager->HasAccountWithRefreshTokenInPersistentErrorState(
           account.account_id);
-  if (needs_reauth_before_enable_sync) {
+  if (needs_reauth_before_enable_history_sync) {
     GetSigninUiDelegate()->ShowReauthUI(profile, account.email,
-                                        /*enable_sync=*/true, access_point,
+                                        /*enable_history_sync=*/true,
+                                        access_point,
                                         existing_account_promo_action);
     return;
   }
 
-  // In the UNO model, if the account was in the web-only signed in state,
-  // turning on sync will sign the account in the profile and show the sync
-  // confirmation dialog.
-  // Cancelling the sync confirmation should revert to the initial state,
-  // signing out the account from the profile and keeping it on the web only,
-  // unless the source is the Profile menu, for which we would still want the
-  // user to be signed in, having sync as optional.
-  // Aborting the sync confirmation for a secondary account reverts the original
-  // primary account as primary, and keeps the secondary account.
-  bool is_sync_promo = access_point ==
-                       signin_metrics::AccessPoint::
-                           ACCESS_POINT_AVATAR_BUBBLE_SIGN_IN_WITH_SYNC_PROMO;
-  TurnSyncOnHelper::SigninAbortedMode signin_aborted_mode =
-      switches::IsExplicitBrowserSigninUIOnDesktopEnabled() &&
-              account.account_id !=
-                  identity_manager
-                      ->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin)
-                      .account_id &&
-              !is_sync_promo
-          ? TurnSyncOnHelper::SigninAbortedMode::KEEP_ACCOUNT_ON_WEB_ONLY
-          : TurnSyncOnHelper::SigninAbortedMode::KEEP_ACCOUNT;
-  signin_metrics::LogSigninAccessPointStarted(access_point,
-                                              existing_account_promo_action);
   signin_metrics::RecordSigninUserActionForAccessPoint(access_point);
-  GetSigninUiDelegate()->ShowTurnSyncOnUI(
-      profile, access_point, existing_account_promo_action, account.account_id,
-      signin_aborted_mode, is_sync_promo);
+
+  if (!identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin)) {
+    signin_metrics::LogSignInStarted(
+        access_point, *ProfileMetricsServiceFactory::GetForProfile(profile));
+    identity_manager->GetPrimaryAccountMutator()->SetPrimaryAccount(
+        account.account_id, signin::ConsentLevel::kSignin, access_point);
+  }
+
+  GetSigninUiDelegate()->ShowHistorySyncOptinUI(profile, account.account_id,
+                                                access_point);
 #else
   DUMP_WILL_BE_NOTREACHED();
-#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 }
 
 std::vector<AccountInfo> GetOrderedAccountsForDisplay(
     const signin::IdentityManager* identity_manager,
-    bool restrict_to_accounts_eligible_for_sync) {
-  // Fetch account ids for accounts that have a token and are in cookie jar.
-  std::vector<AccountInfo> accounts_with_tokens =
-      identity_manager->GetExtendedAccountInfoForAccountsWithRefreshToken();
-  signin::AccountsInCookieJarInfo accounts_in_jar =
-      identity_manager->GetAccountsInCookieJar();
-  // Compute the default account.
-  CoreAccountId default_account_id =
-      identity_manager->GetPrimaryAccountId(signin::ConsentLevel::kSignin);
+    const signin::AccountPreviewDataService* account_preview_data_service,
+    bool restrict_to_accounts_eligible_for_signin) {
+  const PrefService* prefs = restrict_to_accounts_eligible_for_signin
+                                 ? g_browser_process->local_state()
+                                 : nullptr;
+  std::vector<AccountInfo> accounts =
+      signin::GetOrderedAccountsForDisplay(identity_manager, prefs);
 
-  std::vector<AccountInfo> accounts;
-
-  // First, add the primary account (if available), even if it is not in the
-  // cookie jar.
-  std::vector<AccountInfo>::iterator it = base::ranges::find(
-      accounts_with_tokens, default_account_id, &AccountInfo::account_id);
-
-  if (it != accounts_with_tokens.end()) {
-    accounts.push_back(std::move(*it));
-  }
-
-  // Then, add the other accounts in the order of the accounts in the cookie
-  // jar.
-  for (auto& account_info :
-       accounts_in_jar.GetPotentiallyInvalidSignedInAccounts()) {
-    DCHECK(!account_info.id.empty());
-    if (account_info.id == default_account_id ||
-        (restrict_to_accounts_eligible_for_sync &&
-         !signin::IsUsernameAllowedByPatternFromPrefs(
-             g_browser_process->local_state(), account_info.email))) {
-      continue;
-    }
-
-    // Only insert the account if it has a refresh token, because we need the
-    // account info.
-    it = base::ranges::find(accounts_with_tokens, account_info.id,
-                            &AccountInfo::account_id);
-
-    if (it != accounts_with_tokens.end()) {
-      accounts.push_back(std::move(*it));
+  if (account_preview_data_service &&
+      !identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin)) {
+    std::optional<signin::AccountPreviewDataService::AccountPreviewPreference>
+        preferred_preference =
+            account_preview_data_service->GetPreferredAccountForSignin();
+    if (preferred_preference.has_value()) {
+      auto it = std::ranges::find(accounts, preferred_preference->gaia_id,
+                                  &AccountInfo::GetGaiaId);
+      if (it != accounts.end()) {
+        // Rotate the subrange [begin, it + 1) so the preferred account at `it`
+        // moves to the front while preserving the relative order of all other
+        // accounts.
+        std::rotate(accounts.begin(), it, it + 1);
+      }
     }
   }
+
   return accounts;
 }
 
-#if !BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 AccountInfo GetSingleAccountForPromos(
-    const signin::IdentityManager* identity_manager) {
+    const signin::IdentityManager* identity_manager,
+    const signin::AccountPreviewDataService* account_preview_data_service) {
   std::vector<AccountInfo> accounts = GetOrderedAccountsForDisplay(
-      identity_manager, /*restrict_to_accounts_eligible_for_sync=*/true);
-  if (!accounts.empty())
-    return accounts[0];
-  return AccountInfo();
+      identity_manager, account_preview_data_service,
+      /*restrict_to_accounts_eligible_for_signin=*/true);
+  return accounts.empty() ? AccountInfo() : accounts[0];
 }
 
-#endif  // !BUILDFLAG(IS_CHROMEOS_ASH)
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 content::WebContents* GetSignInTabWithAccessPoint(
     BrowserWindowInterface* browser_window_interface,
     signin_metrics::AccessPoint access_point) {
-  TabStripModel* tab_strip =
-      browser_window_interface->GetFeatures().tab_strip_model();
+  TabStripModel* tab_strip = browser_window_interface->GetTabStripModel();
   int tab_count = tab_strip->count();
   for (int tab_index = 0; tab_index < tab_count; ++tab_index) {
     content::WebContents* web_contents = tab_strip->GetWebContentsAt(tab_index);
@@ -500,88 +434,65 @@ content::WebContents* GetSignInTabWithAccessPoint(
 std::u16string GetShortProfileIdentityToDisplay(
     const ProfileAttributesEntry& profile_attributes_entry,
     Profile* profile) {
-  DCHECK(profile);
+  CHECK(profile, base::NotFatalUntil::M162);
   signin::IdentityManager* identity_manager =
       IdentityManagerFactory::GetForProfile(profile);
   CoreAccountInfo core_info =
       identity_manager->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin);
   // If there's no unconsented primary account, simply return the name of the
   // profile according to profile attributes.
-  if (core_info.IsEmpty())
+  if (core_info.IsEmpty()) {
     return profile_attributes_entry.GetName();
+  }
 
   AccountInfo extended_info =
       identity_manager->FindExtendedAccountInfoByAccountId(
           core_info.account_id);
   // If there's no given name available, return the user email.
-  if (extended_info.given_name.empty())
+  std::optional<std::string_view> given_name = extended_info.GetGivenName();
+  if (!given_name.has_value()) {
     return base::UTF8ToUTF16(core_info.email);
+  }
 
-  return base::UTF8ToUTF16(extended_info.given_name);
+  return base::UTF8ToUTF16(*given_name);
 }
 
-std::string GetAllowedDomain(std::string signin_pattern) {
-  std::vector<std::string> splitted_signin_pattern = base::SplitString(
-      signin_pattern, "@", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
-
-  // There are more than one '@'s in the pattern.
-  if (splitted_signin_pattern.size() != 2)
-    return std::string();
-
-  std::string domain = splitted_signin_pattern[1];
-
-  // Trims tailing '$' if existed.
-  if (!domain.empty() && domain.back() == '$')
-    domain.pop_back();
-
-  // Trims tailing '\E' if existed.
-  if (domain.size() > 1 &&
-      base::EndsWith(domain, "\\E", base::CompareCase::SENSITIVE))
-    domain.erase(domain.size() - 2);
-
-  // Check if there is any special character in the domain. Note that
-  // jsmith@[192.168.2.1] is not supported.
-  if (!re2::RE2::FullMatch(domain, "[a-zA-Z0-9\\-.]+"))
-    return std::string();
-
-  return domain;
-}
-
-bool ShouldShowAnimatedIdentityOnOpeningWindow(
-    const ProfileAttributesStorage& profile_attributes_storage,
-    Profile* profile) {
-  DCHECK(profile);
-  signin::IdentityManager* identity_manager =
-      IdentityManagerFactory::GetForProfile(profile);
-  DCHECK(identity_manager->AreRefreshTokensLoaded());
-
-  base::TimeTicks animation_last_shown =
-      AvatarButtonUserData::GetAnimatedIdentityLastShown(profile);
+bool ShouldShowAnimatedIdentityOnOpeningWindow(Profile& profile) {
+  const base::TimeTicks animation_last_shown =
+      AvatarButtonUserData::GetAnimatedIdentityLastShown(&profile);
   // When a new window is created, only show the animation if it was never shown
   // for this profile, or if it was shown in another window in the last few
   // seconds (because the user may have missed it).
   if (!animation_last_shown.is_null() &&
       base::TimeTicks::Now() - animation_last_shown >
-          kDelayForCrossWindowAnimationReplay) {
+          g_delay_for_cross_window_animation_replay_for_testing.value_or(
+              kDelayForCrossWindowAnimationReplay)) {
     return false;
   }
-
-  // Show the user identity for users with multiple profiles.
-  if (profile_attributes_storage.GetNumberOfProfiles() > 1) {
-    return true;
-  }
-
-  // Show the user identity for users with multiple signed-in accounts.
-  return identity_manager->GetAccountsWithRefreshTokens().size() > 1;
+  return true;
 }
 
-#if BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
+base::AutoReset<std::optional<base::TimeDelta>>
+CreateZeroOverrideDelayForCrossWindowAnimationReplayForTesting() {
+  return base::AutoReset<std::optional<base::TimeDelta>>(
+      &g_delay_for_cross_window_animation_replay_for_testing,
+      base::TimeDelta());
+}
+
+base::AutoReset<std::optional<base::TimeDelta>>
+CreateInfiniteOverrideDelayForCrossWindowAnimationReplayForTesting() {
+  return base::AutoReset<std::optional<base::TimeDelta>>(
+      &g_delay_for_cross_window_animation_replay_for_testing,
+      base::TimeDelta::Max());
+}
+
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
 base::AutoReset<SigninUiDelegate*> SetSigninUiDelegateForTesting(  // IN-TEST
     SigninUiDelegate* delegate) {
   return base::AutoReset<SigninUiDelegate*>(&g_signin_ui_delegate_for_testing,
                                             delegate);
 }
-#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS_LACROS)
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 void RecordAnimatedIdentityTriggered(Profile* profile) {
   AvatarButtonUserData::SetAnimatedIdentityLastShown(profile,
@@ -599,22 +510,112 @@ void RecordProfileMenuViewShown(Profile* profile) {
     base::RecordAction(base::UserMetricsAction("ProfileMenu_Opened_Guest"));
   } else if (profile->IsIncognitoProfile()) {
     base::RecordAction(base::UserMetricsAction("ProfileMenu_Opened_Incognito"));
+  } else if (profile->IsEnterpriseIsolatedModeProfile()) {
+    base::RecordAction(base::UserMetricsAction("ProfileMenu_Opened_Isolated"));
   }
 }
 
-void RecordProfileMenuClick(Profile* profile) {
+void RecordProfileMenuClick(const Profile& profile) {
   base::RecordAction(
       base::UserMetricsAction("ProfileMenu_ActionableItemClicked"));
-  if (profile->IsRegularProfile()) {
+  if (profile.IsRegularProfile()) {
     base::RecordAction(
         base::UserMetricsAction("ProfileMenu_ActionableItemClicked_Regular"));
-  } else if (profile->IsGuestSession()) {
+  } else if (profile.IsGuestSession()) {
     base::RecordAction(
         base::UserMetricsAction("ProfileMenu_ActionableItemClicked_Guest"));
-  } else if (profile->IsIncognitoProfile()) {
+  } else if (profile.IsIncognitoProfile()) {
     base::RecordAction(
         base::UserMetricsAction("ProfileMenu_ActionableItemClicked_Incognito"));
+  } else if (profile.IsEnterpriseIsolatedModeProfile()) {
+    base::RecordAction(
+        base::UserMetricsAction("ProfileMenu_ActionableItemClicked_Isolated"));
   }
+}
+
+void SignInAndEnableHistorySync(BrowserWindowInterface* browser,
+                                Profile* profile,
+                                signin_metrics::AccessPoint access_point) {
+#if !BUILDFLAG(IS_CHROMEOS)
+  syncer::SyncService* sync_service =
+      SyncServiceFactory::GetForProfile(profile);
+  if (!sync_service) {
+    return;
+  }
+
+  // Try to sign in or open a sign in tab if user input is needed. If the user
+  // is already signed in, this is a no-op. If the user is in auth error state,
+  // this opens a reauth tab.
+  signin::IdentityManager* identity_manager =
+      IdentityManagerFactory::GetForProfile(profile);
+  const AccountInfo account_for_promos =
+      GetSingleAccountForPromos(
+          identity_manager,
+          AccountPreviewDataServiceFactory::GetForProfile(profile));
+  if (account_for_promos.IsEmpty()) {
+    // Open a Chrome sign-in tab rather than an "add account" tab, so that the
+    // sign-in is handled as a Chrome sign-in and is not intercepted as a web
+    // sign-in. This does not turn on sync, as sync promos are replaced with
+    // sign-in promos.
+    GetSigninUiDelegate()->ShowSigninUI(
+        profile, /*enable_history_sync=*/true, access_point,
+        GetPromoActionForNewAccount(*identity_manager),
+        /*extension_name=*/"");
+  } else {
+    SignInFromSingleAccountPromo(
+        profile, account_for_promos.GetCoreAccountInfo(), access_point);
+  }
+
+  // It is safe to pass pointers to the profile and sync service here because
+  // the callback is then owned by a tab helper, which is guaranteed to be
+  // destroyed before the profile and sync service.
+  auto enable_history_sync = base::BindOnce(
+      [](Profile* profile, syncer::SyncService* sync_service,
+         signin_metrics::AccessPoint access_point) {
+        signin_util::EnableHistorySync(sync_service);
+        HistorySyncOptinHelper::RecordMetricsForHistorySyncUserChoice(
+            HistorySyncOptinHelper::ScreenChoiceResult::kAccepted, profile,
+            access_point);
+      },
+      base::Unretained(profile), base::Unretained(sync_service), access_point);
+
+  switch (signin_util::GetSignedInState(identity_manager)) {
+    case signin_util::SignedInState::kSignInPending:
+    case signin_util::SignedInState::kSignedIn:
+      // If the sign in was already successful, enable history sync directly. In
+      // case of kSignInPending, the datatype is enabled immediately before the
+      // reauth completes.
+      HistorySyncOptinHelper::RecordMetricsForHistorySyncStarted(access_point);
+      std::move(enable_history_sync).Run();
+      return;
+    // These states require a sign in tab to be displayed. A tab helper attached
+    // to the tab will take care of turning on history sync once signed in.
+    case signin_util::SignedInState::kSignedOut:
+    case signin_util::SignedInState::kSyncPaused:
+      break;
+    case signin_util::SignedInState::kSyncing:
+    case signin_util::SignedInState::kWebOnlySignedIn:
+      return;
+  }
+
+  content::WebContents* sign_in_tab_contents =
+      GetSignInTabWithAccessPoint(browser, access_point);
+
+  // Opening the sign in tab may fail. Do not wait for a sign in event in that
+  // case.
+  if (!sign_in_tab_contents) {
+    return;
+  }
+
+  HistorySyncOptinHelper::RecordMetricsForHistorySyncStarted(access_point);
+  SigninPromoTabHelper::GetForWebContents(*sign_in_tab_contents)
+      ->InitializeCallbackAfterSignIn(std::move(enable_history_sync),
+                                      access_point);
+#else
+  // This is not expected to be called on ChromeOS as the screen that uses this
+  // function is never shown for ChromeOS.
+  NOTREACHED();
+#endif
 }
 
 }  // namespace signin_ui_util

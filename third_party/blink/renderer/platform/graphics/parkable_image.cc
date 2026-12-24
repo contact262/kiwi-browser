@@ -4,8 +4,7 @@
 
 #include "third_party/blink/renderer/platform/graphics/parkable_image.h"
 
-#include "base/debug/stack_trace.h"
-#include "base/feature_list.h"
+#include "base/memory/asan_interface.h"
 #include "base/memory/ref_counted.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
@@ -20,17 +19,13 @@
 #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
 #include "third_party/blink/renderer/platform/scheduler/public/thread.h"
 #include "third_party/blink/renderer/platform/scheduler/public/worker_pool.h"
-#include "third_party/blink/renderer/platform/wtf/cross_thread_copier_base.h"
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 #include "third_party/blink/renderer/platform/wtf/sanitizers.h"
+#include "third_party/blink/renderer/platform/wtf/wtf.h"
 #include "third_party/skia/include/core/SkData.h"
 #include "third_party/skia/include/core/SkRefCnt.h"
 
 namespace blink {
-
-BASE_FEATURE(kDelayParkingImages,
-             "DelayParkingImages",
-             base::FEATURE_ENABLED_BY_DEFAULT);
 
 namespace {
 
@@ -73,7 +68,8 @@ void AsanPoisonBuffer(RWBuffer* rw_buffer) {
   auto ro_buffer = rw_buffer->MakeROBufferSnapshot();
   ROBuffer::Iter iter(ro_buffer);
   do {
-    ASAN_POISON_MEMORY_REGION(iter.data(), iter.size());
+    auto data = *iter;
+    ASAN_POISON_MEMORY_REGION(data.data(), data.size());
   } while (iter.Next());
 #endif
 }
@@ -86,7 +82,8 @@ void AsanUnpoisonBuffer(RWBuffer* rw_buffer) {
   auto ro_buffer = rw_buffer->MakeROBufferSnapshot();
   ROBuffer::Iter iter(ro_buffer);
   do {
-    ASAN_UNPOISON_MEMORY_REGION(iter.data(), iter.size());
+    auto data = *iter;
+    ASAN_UNPOISON_MEMORY_REGION(data.data(), data.size());
   } while (iter.Next());
 #endif
 }
@@ -107,7 +104,7 @@ class ParkableImageSegmentReader : public SegmentReader {
   explicit ParkableImageSegmentReader(scoped_refptr<ParkableImage> image);
   size_t size() const override;
   base::span<const uint8_t> GetSomeData(size_t position) const override;
-  sk_sp<SkData> GetAsSkData() const override;
+  sk_sp<const SkData> GetAsSkData() const override;
   void LockData() override;
   void UnlockData() override;
 
@@ -139,7 +136,7 @@ base::span<const uint8_t> ParkableImageSegmentReader::GetSomeData(
   return RWBufferGetSomeData(iter, position_of_block, position);
 }
 
-sk_sp<SkData> ParkableImageSegmentReader::GetAsSkData() const {
+sk_sp<const SkData> ParkableImageSegmentReader::GetAsSkData() const {
   if (!parkable_image_) {
     return nullptr;
   }
@@ -156,8 +153,9 @@ sk_sp<SkData> ParkableImageSegmentReader::GetAsSkData() const {
     // longer limetime than the SkData.
     parkable_image_->AddRef();
     parkable_image_->LockData();
+    auto data = *iter;
     return SkData::MakeWithProc(
-        iter.data(), available_,
+        data.data(), data.size(),
         [](const void* ptr, void* context) -> void {
           auto* parkable_image = static_cast<ParkableImage*>(context);
           {
@@ -190,13 +188,9 @@ void ParkableImageSegmentReader::UnlockData() {
   parkable_image_->UnlockData();
 }
 
-BASE_FEATURE(kUseParkableImageSegmentReader,
-             "UseParkableImageSegmentReader",
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
 constexpr base::TimeDelta ParkableImageImpl::kParkingDelay;
 
-void ParkableImageImpl::Append(WTF::SharedBuffer* buffer, size_t offset) {
+void ParkableImageImpl::Append(SharedBuffer* buffer, size_t offset) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   base::AutoLock lock(lock_);
   DCHECK(!is_frozen());
@@ -206,7 +200,7 @@ void ParkableImageImpl::Append(WTF::SharedBuffer* buffer, size_t offset) {
   for (auto it = buffer->GetIteratorAt(offset); it != buffer->cend(); ++it) {
     DCHECK_GE(buffer->size(), rw_buffer_->size() + it->size());
     const size_t remaining = buffer->size() - rw_buffer_->size() - it->size();
-    rw_buffer_->Append(it->data(), it->size(), remaining);
+    rw_buffer_->Append(base::as_byte_span(*it), remaining);
   }
   size_ = rw_buffer_->size();
 }
@@ -220,24 +214,10 @@ scoped_refptr<SharedBuffer> ParkableImageImpl::Data() {
   scoped_refptr<SharedBuffer> shared_buffer = SharedBuffer::Create();
   ROBuffer::Iter it(ro_buffer.get());
   do {
-    shared_buffer->Append(it.data(), it.size());
+    shared_buffer->Append(*it);
   } while (it.Next());
 
   return shared_buffer;
-}
-
-scoped_refptr<SegmentReader> ParkableImageImpl::GetROBufferSegmentReader() {
-  base::AutoLock lock(lock_);
-  Unpark();
-  DCHECK(rw_buffer_);
-  // The locking and unlocking here is only needed to make sure ASAN unpoisons
-  // things correctly here.
-  LockData();
-  scoped_refptr<ROBuffer> ro_buffer(rw_buffer_->MakeROBufferSnapshot());
-  scoped_refptr<SegmentReader> segment_reader =
-      SegmentReader::CreateFromROBuffer(std::move(ro_buffer));
-  UnlockData();
-  return segment_reader;
 }
 
 bool ParkableImageImpl::CanParkNow() const {
@@ -316,47 +296,55 @@ void ParkableImageImpl::WriteToDiskInBackground(
     scoped_refptr<ParkableImageImpl> parkable_image,
     scoped_refptr<base::SingleThreadTaskRunner> callback_task_runner) {
   DCHECK(!IsMainThread());
-  base::AutoLock lock(parkable_image->lock_);
-
-  DCHECK(ParkableImageManager::IsParkableImagesToDiskEnabled());
   DCHECK(parkable_image);
-  DCHECK(parkable_image->reserved_chunk_);
-  DCHECK(!parkable_image->on_disk_metadata_);
-
-  AsanUnpoisonBuffer(parkable_image->rw_buffer_.get());
-
-  scoped_refptr<ROBuffer> ro_buffer =
-      parkable_image->rw_buffer_->MakeROBufferSnapshot();
-  ROBuffer::Iter it(ro_buffer.get());
 
   Vector<char> vector;
-  vector.ReserveInitialCapacity(
-      base::checked_cast<wtf_size_t>(parkable_image->size()));
+  std::unique_ptr<ReservedChunk> reserved_chunk;
+  {
+    base::AutoLock lock(parkable_image->lock_);
+    DCHECK(parkable_image->reserved_chunk_);
+    DCHECK(!parkable_image->on_disk_metadata_);
 
-  do {
-    vector.Append(reinterpret_cast<const char*>(it.data()),
-                  base::checked_cast<wtf_size_t>(it.size()));
-  } while (it.Next());
+    AsanUnpoisonBuffer(parkable_image->rw_buffer_.get());
 
-  auto reserved_chunk = std::move(parkable_image->reserved_chunk_);
+    scoped_refptr<ROBuffer> ro_buffer =
+        parkable_image->rw_buffer_->MakeROBufferSnapshot();
+    ROBuffer::Iter it(ro_buffer.get());
+
+    vector.ReserveInitialCapacity(
+        base::checked_cast<wtf_size_t>(parkable_image->size()));
+
+    do {
+      vector.append_range(*it);
+    } while (it.Next());
+
+    reserved_chunk = std::move(parkable_image->reserved_chunk_);
+  }
 
   // Release the lock while writing, so we don't block for too long.
-  parkable_image->lock_.Release();
-
   base::ElapsedTimer timer;
   auto metadata = ParkableImageManager::Instance().data_allocator().Write(
       std::move(reserved_chunk), base::as_byte_span(vector));
   base::TimeDelta elapsed = timer.Elapsed();
 
-  // Acquire the lock again after writing.
-  parkable_image->lock_.Acquire();
-
-  parkable_image->on_disk_metadata_ = std::move(metadata);
+  // Acquire the lock again after writing. Release it before posting the
+  // completion task, since the task may drop the last reference and destroy
+  // |parkable_image| on the main thread before this function returns.
+  bool write_failed = !metadata;
+  {
+    base::AutoLock lock(parkable_image->lock_);
+    parkable_image->on_disk_metadata_ = std::move(metadata);
+    if (write_failed) {
+      parkable_image->background_task_in_progress_ = false;
+    } else {
+      RecordWriteStatistics(parkable_image->on_disk_metadata_->size(), elapsed);
+      ParkableImageManager::Instance().RecordDiskWriteTime(elapsed);
+    }
+  }
 
   // Nothing to do if the write failed except return. Notably, we need to
   // keep around the data for the ParkableImageImpl in this case.
-  if (!parkable_image->on_disk_metadata_) {
-    parkable_image->background_task_in_progress_ = false;
+  if (write_failed) {
     // This ensures that we don't destroy |this| on the background thread at
     // the end of this function, if we happen to have the last reference to
     // |this|.
@@ -368,8 +356,6 @@ void ParkableImageImpl::WriteToDiskInBackground(
                         CrossThreadBindOnce(&NotifyWriteToDiskFinished,
                                             std::move(parkable_image)));
   } else {
-    RecordWriteStatistics(parkable_image->on_disk_metadata_->size(), elapsed);
-    ParkableImageManager::Instance().RecordDiskWriteTime(elapsed);
     PostCrossThreadTask(
         *callback_task_runner, FROM_HERE,
         CrossThreadBindOnce(&ParkableImageImpl::MaybeDiscardData,
@@ -405,21 +391,16 @@ void ParkableImageImpl::DiscardData() {
 }
 
 bool ParkableImageImpl::TransientlyUnableToPark() const {
-  if (base::FeatureList::IsEnabled(kDelayParkingImages)) {
-    // Most images are used only once, for the initial decode at render time.
-    // Since rendering can happen multiple seconds after the image load (e.g.
-    // if paint by a synchronous <script> earlier in the document), we instead
-    // wait up to kParkingDelay before parking an unused image.
-    return !is_frozen() ||
-           (base::TimeTicks::Now() - frozen_time_ <= kParkingDelay && !used_);
-  } else {
-    return !is_frozen();
-  }
+  // Most images are used only once, for the initial decode at render time.
+  // Since rendering can happen multiple seconds after the image load (e.g.
+  // if paint by a synchronous <script> earlier in the document), we instead
+  // wait up to kParkingDelay before parking an unused image.
+  return !is_frozen() ||
+         (base::TimeTicks::Now() - frozen_time_ <= kParkingDelay && !used_);
 }
 
 bool ParkableImageImpl::MaybePark(
     scoped_refptr<base::SingleThreadTaskRunner> task_runner) {
-  DCHECK(ParkableImageManager::IsParkableImagesToDiskEnabled());
   DCHECK(IsMainThread());
 
   base::AutoLock lock(lock_);
@@ -475,8 +456,6 @@ void ParkableImageImpl::Unpark() {
     return;
   }
 
-  DCHECK(ParkableImageManager::IsParkableImagesToDiskEnabled());
-
   TRACE_EVENT1("blink", "ParkableImageImpl::Unpark", "size", size());
 
   DCHECK(on_disk_metadata_);
@@ -489,8 +468,9 @@ void ParkableImageImpl::Unpark() {
                      base::Unretained(on_disk_metadata_.get())),
       size());
 
-  base::TimeDelta elapsed = timer.Elapsed();
-  base::TimeDelta time_since_freeze = base::TimeTicks::Now() - frozen_time_;
+  base::TimeTicks now;
+  base::TimeDelta elapsed = timer.Elapsed(&now);
+  base::TimeDelta time_since_freeze = now - frozen_time_;
 
   RecordReadStatistics(on_disk_metadata_->size(), elapsed, time_since_freeze);
 
@@ -539,12 +519,7 @@ bool ParkableImage::is_on_disk() const {
 scoped_refptr<SegmentReader> ParkableImage::MakeROSnapshot() {
   DCHECK(impl_);
   DCHECK_CALLED_ON_VALID_THREAD(impl_->thread_checker_);
-
-  if (base::FeatureList::IsEnabled(kUseParkableImageSegmentReader)) {
-    return CreateSegmentReader();
-  } else {
-    return impl_->GetROBufferSegmentReader();
-  }
+  return CreateSegmentReader();
 }
 
 void ParkableImage::Freeze() {
@@ -557,7 +532,7 @@ scoped_refptr<SharedBuffer> ParkableImage::Data() {
   return impl_->Data();
 }
 
-void ParkableImage::Append(WTF::SharedBuffer* buffer, size_t offset) {
+void ParkableImage::Append(SharedBuffer* buffer, size_t offset) {
   DCHECK(impl_);
   impl_->Append(buffer, offset);
 }

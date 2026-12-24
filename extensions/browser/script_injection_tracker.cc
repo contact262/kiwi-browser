@@ -4,11 +4,15 @@
 
 #include "extensions/browser/script_injection_tracker.h"
 
+#include <algorithm>
+#include <map>
+#include <set>
+#include <utility>
+
 #include "base/check_is_test.h"
-#include "base/containers/contains.h"
+#include "base/debug/crash_logging.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ref.h"
-#include "base/ranges/algorithm.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/trace_event/typed_macros.h"
 #include "components/guest_view/buildflags/buildflags.h"
@@ -29,9 +33,11 @@
 #include "extensions/common/content_script_injection_url_getter.h"
 #include "extensions/common/extension.h"
 #include "extensions/common/manifest_handlers/content_scripts_handler.h"
+#include "extensions/common/mojom/match_origin_as_fallback.mojom-shared.h"
 #include "extensions/common/permissions/permissions_data.h"
 #include "extensions/common/trace_util.h"
 #include "extensions/common/user_script.h"
+#include "net/base/net_errors.h"
 #include "services/metrics/public/cpp/metrics_utils.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
 
@@ -68,6 +74,12 @@ class RenderProcessHostUserData : public base::SupportsUserData::Data {
         process.GetUserData(kUserDataKey));
   }
 
+  static RenderProcessHostUserData* Get(content::RenderProcessHost& process) {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    return static_cast<RenderProcessHostUserData*>(
+        process.GetUserData(kUserDataKey));
+  }
+
   static RenderProcessHostUserData& GetOrCreate(
       content::RenderProcessHost& process) {
     DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
@@ -91,13 +103,12 @@ class RenderProcessHostUserData : public base::SupportsUserData::Data {
 
   // base::SupportsUserData::Data override:
   ~RenderProcessHostUserData() override {
-    TRACE_EVENT_END("extensions", perfetto::Track::FromPointer(this),
-                    ChromeTrackEvent::kRenderProcessHost, *process_);
+    TRACE_EVENT_END("extensions", perfetto::Track::FromPointer(this));
   }
 
   bool HasScript(ScriptInjectionTracker::ScriptType script_type,
                  const ExtensionId& extension_id) const {
-    return base::Contains(GetScripts(script_type), extension_id);
+    return GetScripts(script_type).contains(extension_id);
   }
 
   void AddScript(ScriptInjectionTracker::ScriptType script_type,
@@ -111,10 +122,55 @@ class RenderProcessHostUserData : public base::SupportsUserData::Data {
     GetScripts(script_type).insert(extension_id);
   }
 
+  void AddPendingScript(content::GlobalRenderFrameHostId frame_id,
+                        mojom::InjectionType injection_type,
+                        ScriptInjectionTracker::ScriptType script_type,
+                        const ExtensionId& extension_id) {
+    std::erase_if(pending_scripts_, [](const auto& entry) {
+      return !content::RenderFrameHost::FromID(entry.first.frame_id);
+    });
+    pending_scripts_[{frame_id, injection_type, extension_id}].insert(
+        script_type);
+  }
+
+  std::set<ScriptInjectionTracker::ScriptType> TakePendingScripts(
+      content::GlobalRenderFrameHostId frame_id,
+      mojom::InjectionType injection_type,
+      const ExtensionId& extension_id) {
+    auto it = pending_scripts_.find({frame_id, injection_type, extension_id});
+    if (it == pending_scripts_.end()) {
+      return {};
+    }
+    std::set<ScriptInjectionTracker::ScriptType> scripts =
+        std::move(it->second);
+    pending_scripts_.erase(it);
+    return scripts;
+  }
+
+  bool HasPendingScripts(content::GlobalRenderFrameHostId frame_id,
+                         const ExtensionId& extension_id) const {
+    return !pending_scripts_.empty() &&
+           (pending_scripts_.contains(
+                {frame_id, mojom::InjectionType::kProgrammaticScript,
+                 extension_id}) ||
+            pending_scripts_.contains({frame_id,
+                                       mojom::InjectionType::kDeclarativeScript,
+                                       extension_id}));
+  }
+
   const ExtensionIdSet& content_scripts() const { return content_scripts_; }
   const ExtensionIdSet& user_scripts() const { return user_scripts_; }
 
  private:
+  struct PendingScriptKey {
+    content::GlobalRenderFrameHostId frame_id;
+    mojom::InjectionType injection_type;
+    ExtensionId extension_id;
+
+    friend auto operator<=>(const PendingScriptKey&,
+                            const PendingScriptKey&) = default;
+  };
+
   explicit RenderProcessHostUserData(content::RenderProcessHost& process)
       : process_(process) {
     TRACE_EVENT_BEGIN("extensions",
@@ -145,6 +201,14 @@ class RenderProcessHostUserData : public base::SupportsUserData::Data {
   // maintained by the ScriptInjectionTracker.
   ExtensionIdSet content_scripts_;
   ExtensionIdSet user_scripts_;
+
+  // Browser-dispatched programmatic and declarative script injections whose
+  // execution in a frame was deferred because host permissions were withheld.
+  // Stored here (keyed by GlobalRenderFrameHostId, with destroyed frames pruned
+  // on insertion) rather than in DocumentUserData to avoid ReadyToCommit /
+  // DidCommit races and preserve injections queued on initial empty documents.
+  std::map<PendingScriptKey, std::set<ScriptInjectionTracker::ScriptType>>
+      pending_scripts_;
 
   // Only used for tracing.
   const raw_ref<content::RenderProcessHost> process_;
@@ -196,7 +260,7 @@ std::vector<const UserScript*> GetLoadedDynamicScripts(
 GURL GetEffectiveDocumentURL(
     content::RenderFrameHost* frame,
     const GURL& document_url,
-    MatchOriginAsFallbackBehavior match_origin_as_fallback) {
+    mojom::MatchOriginAsFallbackBehavior match_origin_as_fallback) {
   // This is a simplification to avoid calling
   // `BrowserFrameContextData::CanAccess` which is unable to replicate all of
   // WebSecurityOrigin::CanAccess checks (e.g. universal access or file
@@ -228,11 +292,14 @@ bool CanExtensionScriptsAffectFrame(content::RenderFrameHost& frame,
 // scripts. This function approximates a subset of checks from
 // UserScriptSet::GetInjectionForScript (which runs in the renderer process).
 // Unlike the renderer version, the code below doesn't consider ability to
-// create an injection host, nor the results of
-// ScriptInjector::CanExecuteOnFrame, nor the path of `url_patterns`.
-// Additionally the `effective_url` calculations are also only an approximation.
-// This is okay, because the top-level doc comment for ScriptInjectionTracker
-// documents that false positives are expected and why they are okay.
+// create an injection host, only approximates the host permission checks of
+// ScriptInjector::CanExecuteOnFrame (e.g. it ignores the PDF and extension
+// page restrictions), and ignores the paths of both `url_patterns` and the
+// extension's host permissions. Additionally the `effective_url` calculations
+// are also only an approximation. This is okay because false positives are
+// expected (see the top-level doc comment for ScriptInjectionTracker), but
+// every check here must be at least as permissive as the renderer's, since a
+// false negative results in a renderer kill.
 bool DoesScriptMatch(const Extension& extension,
                      const UserScript& script,
                      content::RenderFrameHost& frame,
@@ -248,18 +315,29 @@ bool DoesScriptMatch(const Extension& extension,
   auto* web_contents = content::WebContents::FromRenderFrameHost(&frame);
   int tab_id = sessions::SessionTabHelper::IdForTab(web_contents).id();
 
-  // Script can inject if the extension has tab permissions for the url.
-  if (extension.permissions_data()->HasTabPermissionsForSecurityOrigin(
-          tab_id, effective_url)) {
-    return true;
-  }
-
-  // Dynamic scripts can only inject when the extension has host permissions for
-  // the url.
+  // The host permission checks below match at origin granularity because the
+  // renderer evaluates injection against the document URL at each run
+  // location, which may differ in path from `url` (e.g. after
+  // history.pushState()). Matching paths here could cause false negatives.
+  //
+  // Dynamic scripts share the host permission requirements of programmatic
+  // scripts and can only inject when the extension's page access (explicit
+  // hosts or tab permissions, not withheld or blocked by policy/user) is
+  // allowed for the url.
   auto script_source = script.GetSource();
   if ((script_source == UserScript::Source::kDynamicContentScript ||
        script_source == UserScript::Source::kDynamicUserScript) &&
-      !extension.permissions_data()->HasHostPermission(effective_url)) {
+      extension.permissions_data()->GetPageAccessForSecurityOrigin(
+          effective_url, tab_id) != PermissionsData::PageAccess::kAllowed) {
+    return false;
+  }
+
+  // Static content scripts can only inject when the extension's content script
+  // access (scriptable hosts or tab permissions, not withheld or blocked by
+  // policy/user) is allowed for the url.
+  if (script_source == UserScript::Source::kStaticContentScript &&
+      extension.permissions_data()->GetContentScriptAccessForSecurityOrigin(
+          effective_url, tab_id) != PermissionsData::PageAccess::kAllowed) {
     return false;
   }
 
@@ -293,7 +371,7 @@ bool DoScriptsMatch(const Extension& extension,
                     const std::vector<const UserScript*>& scripts,
                     content::RenderFrameHost& frame,
                     const GURL& url) {
-  return base::ranges::any_of(
+  return std::ranges::any_of(
       scripts.begin(), scripts.end(),
       [&extension, &frame, &url](const UserScript* script) {
         return DoesScriptMatch(extension, *script, frame, url);
@@ -302,11 +380,11 @@ bool DoScriptsMatch(const Extension& extension,
 
 // Returns whether an `extension` can inject JavaScript web view scripts into
 // the `frame` / `url`.
-bool DoWebViewScripstMatch(const Extension& extension,
+bool DoWebViewScriptsMatch(const Extension& extension,
                            content::RenderFrameHost& frame) {
 #if BUILDFLAG(ENABLE_GUEST_VIEW)
   content::RenderProcessHost& process = *frame.GetProcess();
-  TRACE_EVENT("extensions", "ScriptInjectionTracker/DoWebViewScripstMatch",
+  TRACE_EVENT("extensions", "ScriptInjectionTracker/DoWebViewScriptsMatch",
               ChromeTrackEvent::kRenderProcessHost, process,
               ChromeTrackEvent::kChromeExtensionId,
               ExtensionIdForTracing(extension.id()));
@@ -317,14 +395,20 @@ bool DoWebViewScripstMatch(const Extension& extension,
     return false;
   }
 
+  if (!guest->owner_rfh()) {
+    // If the owner RenderFrameHost is no longer around, the URL can't match.
+    return false;
+  }
+
   // Return true if `extension` is an owner of `guest` and it registered
   // content scripts using the `webview.addContentScripts` API.
   GURL owner_site_url = guest->GetOwnerSiteURL();
   if (owner_site_url.SchemeIs(kExtensionScheme) &&
-      owner_site_url.host_piece() == extension.id()) {
+      owner_site_url.host() == extension.id()) {
     WebViewContentScriptManager* script_manager =
         WebViewContentScriptManager::Get(frame.GetBrowserContext());
-    int embedder_process_id = guest->owner_rfh()->GetProcess()->GetID();
+    int embedder_process_id =
+        guest->owner_rfh()->GetProcess()->GetDeprecatedID();
     std::set<std::string> script_ids = script_manager->GetContentScriptIDSet(
         embedder_process_id, guest->view_instance_id());
 
@@ -332,7 +416,7 @@ bool DoWebViewScripstMatch(const Extension& extension,
     // for performance (to avoid creating unnecessary URLLoaderFactory via
     // URLLoaderFactoryManager), but not necessarily for security (because
     // there are anyway no OOPIFs inside the webView process -
-    // https://crbug.com/614463).  At the same time, more granular checks are
+    // https://crbug.com/40470541).  At the same time, more granular checks are
     // difficult to achieve, because the UserScript objects are not retained
     // (i.e. only UserScriptIDs are available) by WebViewContentScriptManager.
     if (!script_ids.empty()) {
@@ -418,7 +502,7 @@ std::vector<const Extension*> GetExtensionsInjectingContentScripts(
   std::vector<const Extension*> extensions_injecting_scripts;
   for (const auto& it : extensions) {
     const Extension& extension = *it;
-    if (DoWebViewScripstMatch(extension, frame) ||
+    if (DoWebViewScriptsMatch(extension, frame) ||
         DoStaticContentScriptsMatch(extension, frame, url) ||
         DoDynamicContentScriptsMatch(extension, frame, url)) {
       extensions_injecting_scripts.push_back(&extension);
@@ -430,23 +514,57 @@ std::vector<const Extension*> GetExtensionsInjectingContentScripts(
 
 // Adds all scripts from `extension` that matches the `process` renderers to the
 // process data.
-void AddMatchingScriptsToProcess(const Extension& extension,
+void AddMatchingScriptsToProcess(base::PassKey<ScriptInjectionTracker> pass_key,
+                                 const Extension& extension,
                                  content::RenderProcessHost& process) {
   bool any_frame_matches_content_scripts = false;
   bool any_frame_matches_user_scripts = false;
+  auto* existing_process_data = RenderProcessHostUserData::Get(process);
   process.ForEachRenderFrameHost([&any_frame_matches_content_scripts,
                                   &any_frame_matches_user_scripts,
-                                  &extension](content::RenderFrameHost* frame) {
+                                  existing_process_data, &extension,
+                                  pass_key](content::RenderFrameHost* frame) {
     const GURL& url = frame->GetLastCommittedURL();
+    // Ignore error documents, which don't allow scripts to inject.
+    // We need to check whether the committed URL is empty first to avoid a
+    // CHECK in RenderFrameHostImpl:
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/renderer_host/render_frame_host_impl.cc;l=3630-3637;drc=6c12109a8d828bb032f4307523753f0c9660a425.
+    if (!url.is_empty() && frame->IsErrorDocument()) {
+      return;
+    }
     if (!any_frame_matches_content_scripts) {
       any_frame_matches_content_scripts =
-          DoWebViewScripstMatch(extension, *frame) ||
+          DoWebViewScriptsMatch(extension, *frame) ||
           DoStaticContentScriptsMatch(extension, *frame, url) ||
           DoDynamicContentScriptsMatch(extension, *frame, url);
     }
     if (!any_frame_matches_user_scripts) {
       any_frame_matches_user_scripts =
           DoUserScriptsMatch(extension, *frame, url);
+    }
+    if (!existing_process_data || !existing_process_data->HasPendingScripts(
+                                      frame->GetGlobalId(), extension.id())) {
+      return;
+    }
+
+    auto* web_contents = content::WebContents::FromRenderFrameHost(frame);
+    int tab_id = sessions::SessionTabHelper::IdForTab(web_contents).id();
+    GURL effective_url = GetEffectiveDocumentURL(
+        frame, url, mojom::MatchOriginAsFallbackBehavior::kAlways);
+    if (extension.permissions_data()->GetPageAccessForSecurityOrigin(
+            effective_url, tab_id) != PermissionsData::PageAccess::kAllowed) {
+      return;
+    }
+
+    for (mojom::InjectionType injection_type :
+         {mojom::InjectionType::kProgrammaticScript,
+          mojom::InjectionType::kDeclarativeScript}) {
+      for (ScriptInjectionTracker::ScriptType pending_script_type :
+           existing_process_data->TakePendingScripts(
+               frame->GetGlobalId(), injection_type, extension.id())) {
+        HandleProgrammaticScriptInjection(pass_key, pending_script_type, frame,
+                                          extension);
+      }
     }
   });
 
@@ -629,6 +747,25 @@ bool DidProcessRunScriptFromExtension(
 }  // namespace
 
 // static
+void ScriptInjectionTracker::
+    AddExtensionThatRanContentScriptsInProcessForTesting(
+        const content::RenderProcessHost& process,
+        const ExtensionId& extension_id) {
+  RenderProcessHostUserData::GetOrCreate(
+      const_cast<content::RenderProcessHost&>(process))
+      .AddScript(ScriptType::kContentScript, extension_id);
+}
+
+// static
+void ScriptInjectionTracker::AddExtensionThatRanUserScriptsInProcessForTesting(
+    const content::RenderProcessHost& process,
+    const ExtensionId& extension_id) {
+  RenderProcessHostUserData::GetOrCreate(
+      const_cast<content::RenderProcessHost&>(process))
+      .AddScript(ScriptType::kUserScript, extension_id);
+}
+
+// static
 ExtensionIdSet
 ScriptInjectionTracker::GetExtensionsThatRanContentScriptsInProcess(
     const content::RenderProcessHost& process) {
@@ -663,6 +800,11 @@ void ScriptInjectionTracker::ReadyToCommitNavigation(
     base::PassKey<ExtensionWebContentsObserver> pass_key,
     content::NavigationHandle* navigation) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+
+  // Ignore error pages. They won't allow script injection.
+  if (navigation->GetNetErrorCode() != net::OK) {
+    return;
+  }
 
   content::RenderFrameHost& frame = *navigation->GetRenderFrameHost();
   content::RenderProcessHost& process = *frame.GetProcess();
@@ -717,14 +859,14 @@ void ScriptInjectionTracker::DidFinishNavigation(
 
   // Only consider cross-document navigations that actually commit.  (Documents
   // associated with same-document navigations should have already been
-  // processed by an earlier DidFinishNavigation.  Navigations that don't
-  // commit/load won't inject content scripts.  Content script injections are
+  // processed by an earlier DidFinishNavigation. Navigations that don't
+  // commit/load won't inject content scripts. Content script injections are
   // primarily driven by URL matching and therefore failed navigations may still
   // end up injecting content scripts into the error page. Pre-rendered pages
   // already ran content scripts at the initial navigation and don't need to
-  // run them again on activation.)
+  // run them again on activation. Error pages don't allow script injection.)
   if (!navigation->HasCommitted() || navigation->IsSameDocument() ||
-      navigation->IsPrerenderedPageActivation()) {
+      navigation->IsPrerenderedPageActivation() || navigation->IsErrorPage()) {
     return;
   }
 
@@ -764,7 +906,8 @@ void ScriptInjectionTracker::WillExecuteCode(
     base::PassKey<ScriptExecutor> pass_key,
     ScriptType script_type,
     content::RenderFrameHost* frame,
-    const mojom::HostID& host_id) {
+    const mojom::HostID& host_id,
+    bool is_withheld) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
 
   content::RenderProcessHost& process = *frame->GetProcess();
@@ -779,6 +922,13 @@ void ScriptInjectionTracker::WillExecuteCode(
     return;
   }
 
+  if (is_withheld) {
+    RenderProcessHostUserData::GetOrCreate(process).AddPendingScript(
+        frame->GetGlobalId(), mojom::InjectionType::kProgrammaticScript,
+        script_type, extension->id());
+    return;
+  }
+
   HandleProgrammaticScriptInjection(PassKey(), script_type, frame, *extension);
 }
 
@@ -786,17 +936,60 @@ void ScriptInjectionTracker::WillExecuteCode(
 void ScriptInjectionTracker::WillExecuteCode(
     base::PassKey<RequestContentScript> pass_key,
     content::RenderFrameHost* frame,
-    const Extension& extension) {
+    const Extension& extension,
+    bool is_withheld) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  content::RenderProcessHost& process = *frame->GetProcess();
   TRACE_EVENT("extensions", "ScriptInjectionTracker::WillExecuteCode/2",
-              ChromeTrackEvent::kRenderProcessHost, *frame->GetProcess(),
+              ChromeTrackEvent::kRenderProcessHost, process,
               ChromeTrackEvent::kChromeExtensionId,
               ExtensionIdForTracing(extension.id()));
+
+  if (is_withheld) {
+    RenderProcessHostUserData::GetOrCreate(process).AddPendingScript(
+        frame->GetGlobalId(), mojom::InjectionType::kDeclarativeScript,
+        ScriptType::kContentScript, extension.id());
+    return;
+  }
 
   // Declarative content scripts are only ever of a kContentScript type and
   // never handle user scripts.
   HandleProgrammaticScriptInjection(PassKey(), ScriptType::kContentScript,
                                     frame, extension);
+}
+
+// static
+void ScriptInjectionTracker::WillExecuteCode(
+    base::PassKey<ExtensionActionRunner> pass_key,
+    mojom::InjectionType script_type,
+    content::RenderFrameHost* frame,
+    const Extension& extension) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  content::RenderProcessHost& process = *frame->GetProcess();
+  TRACE_EVENT("extensions", "ScriptInjectionTracker::WillExecuteCode/3",
+              ChromeTrackEvent::kRenderProcessHost, process,
+              ChromeTrackEvent::kChromeExtensionId,
+              ExtensionIdForTracing(extension.id()));
+
+  switch (script_type) {
+    case mojom::InjectionType::kContentScript:
+      AddMatchingScriptsToProcess(PassKey(), extension, process);
+      break;
+    case mojom::InjectionType::kProgrammaticScript:
+    case mojom::InjectionType::kDeclarativeScript: {
+      auto* process_data = RenderProcessHostUserData::Get(process);
+      if (!process_data) {
+        return;
+      }
+      std::set<ScriptType> pending_scripts = process_data->TakePendingScripts(
+          frame->GetGlobalId(), script_type, extension.id());
+      for (ScriptType pending_script_type : pending_scripts) {
+        HandleProgrammaticScriptInjection(PassKey(), pending_script_type, frame,
+                                          extension);
+      }
+      break;
+    }
+  }
 }
 
 // static
@@ -806,7 +999,7 @@ void ScriptInjectionTracker::WillGrantActiveTab(
     content::RenderProcessHost& process) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
 
-  AddMatchingScriptsToProcess(extension, process);
+  AddMatchingScriptsToProcess(PassKey(), extension, process);
 }
 
 // static
@@ -826,7 +1019,7 @@ void ScriptInjectionTracker::DidUpdateScriptsInRenderer(
     return;
   }
 
-  AddMatchingScriptsToProcess(*extension, process);
+  AddMatchingScriptsToProcess(PassKey(), *extension, process);
 }
 
 // static
@@ -836,7 +1029,17 @@ void ScriptInjectionTracker::DidUpdatePermissionsInRenderer(
     content::RenderProcessHost& process) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
 
-  AddMatchingScriptsToProcess(extension, process);
+  AddMatchingScriptsToProcess(PassKey(), extension, process);
+}
+
+// static
+void ScriptInjectionTracker::DidUpdatePermissionsInRenderer(
+    base::PassKey<PermissionsManager> pass_key,
+    const Extension& extension,
+    content::RenderProcessHost& process) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+
+  AddMatchingScriptsToProcess(PassKey(), extension, process);
 }
 
 // static
@@ -986,7 +1189,7 @@ ScopedScriptInjectionTrackerFailureCrashKeys::
   if (extension) {
     do_web_view_scripts_match_crash_key_.emplace(
         GetDoWebViewScriptsMatchCrashKey(),
-        BoolToCrashKeyValue(DoWebViewScripstMatch(*extension, frame)));
+        BoolToCrashKeyValue(DoWebViewScriptsMatch(*extension, frame)));
     do_static_content_scripts_match_crash_key_.emplace(
         GetDoStaticContentScriptsMatchCrashKey(),
         BoolToCrashKeyValue(

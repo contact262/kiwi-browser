@@ -27,11 +27,16 @@
 #include <string>
 #include <utility>
 
+#include "base/containers/flat_set.h"
+#include "base/containers/span.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
+#include "base/logging.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/ref_counted_memory.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/run_loop.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
@@ -39,18 +44,29 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
+#include "base/values.h"
 #include "components/history/core/browser/features.h"
 #include "components/history/core/browser/history_backend.h"
 #include "components/history/core/browser/history_client.h"
 #include "components/history/core/browser/history_database_params.h"
 #include "components/history/core/browser/history_db_task.h"
 #include "components/history/core/browser/history_types.h"
+#include "components/history/core/browser/journeys/journey.h"
+#include "components/history/core/browser/journeys/journey_row.h"
+#include "components/history/core/browser/keyword_search_term.h"
 #include "components/history/core/browser/visit_delegate.h"
 #include "components/history/core/test/database_test_utils.h"
 #include "components/history/core/test/test_history_database.h"
+#include "components/sync/model/data_type_controller_delegate.h"
+#include "components/sync_device_info/device_info_tracker.h"
+#include "components/sync_device_info/local_device_info_provider.h"
+#include "components/version_info/channel.h"
 #include "components/visitedlink/core/visited_link.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/gfx/geometry/size.h"
+#include "url/gurl.h"
+#include "url/url_constants.h"
 
 namespace history {
 
@@ -105,6 +121,46 @@ void TestVisitDelegate::AddVisitedLink(const VisitedLink& link) {
   }
 }
 
+class TestDeviceInfoTracker : public syncer::DeviceInfoTracker {
+ public:
+  bool IsSyncing() const override { return true; }
+  const syncer::DeviceInfo* GetChromeDeviceInfo(
+      const std::string& client_id) const override {
+    return nullptr;
+  }
+  std::vector<const syncer::DeviceInfo*> GetAllDeviceInfo() const override {
+    return {};
+  }
+  std::vector<const syncer::DeviceInfo*> GetAllChromeDeviceInfo()
+      const override {
+    return {};
+  }
+  void AddObserver(Observer* observer) override {}
+  void RemoveObserver(Observer* observer) override {}
+  absl::flat_hash_map<syncer::DeviceInfo::FormFactor, int>
+  CountActiveDevicesByType() const override {
+    return {};
+  }
+  void ForcePulseForTest() override {}
+  bool IsRecentLocalCacheGuid(const std::string& cache_guid) const override {
+    return false;
+  }
+};
+
+class TestLocalDeviceInfoProvider : public syncer::LocalDeviceInfoProvider {
+ public:
+  version_info::Channel GetChannel() const override {
+    return version_info::Channel::UNKNOWN;
+  }
+  const syncer::DeviceInfo* GetLocalDeviceInfo() const override {
+    return nullptr;
+  }
+  base::CallbackListSubscription RegisterOnInitializedCallback(
+      const base::RepeatingClosure& callback) override {
+    return {};
+  }
+};
+
 class HistoryServiceTest : public testing::Test {
  public:
   HistoryServiceTest() = default;
@@ -119,16 +175,13 @@ class HistoryServiceTest : public testing::Test {
     history_dir_ = temp_dir_.GetPath().AppendASCII("HistoryServiceTest");
     ASSERT_TRUE(base::CreateDirectory(history_dir_));
     history_service_ = std::make_unique<history::HistoryService>();
-    if (!history_service_->Init(
-            TestHistoryDatabaseParamsForPath(history_dir_))) {
-      history_service_.reset();
-      ADD_FAILURE();
-    }
+    history_service_->Init(TestHistoryDatabaseParamsForPath(history_dir_));
   }
 
   void TearDown() override {
-    if (history_service_)
+    if (history_service_) {
       CleanupHistoryService();
+    }
 
     // Make sure we don't have any event pending that could disrupt the next
     // test.
@@ -153,14 +206,15 @@ class HistoryServiceTest : public testing::Test {
 
   // Fills the query_url_result_ structures with the information about the given
   // URL and whether the operation succeeded or not.
-  bool QueryURL(const GURL& url) {
+  bool QueryURLAndVisits(const GURL& url) {
     base::RunLoop run_loop;
-    history_service_->QueryURL(
-        url, true,
-        base::BindLambdaForTesting([&](history::QueryURLResult result) {
-          query_url_result_ = std::move(result);
-          run_loop.Quit();
-        }),
+    history_service_->QueryURLAndVisits(
+        url, VisitQuery404sPolicy::kInclude404s,
+        base::BindLambdaForTesting(
+            [&](history::QueryURLAndVisitsResult result) {
+              query_url_result_ = std::move(result);
+              run_loop.Quit();
+            }),
         &tracker_);
     run_loop.Run();  // Will be exited in SaveURLAndQuit.
     return query_url_result_.success;
@@ -211,6 +265,47 @@ class HistoryServiceTest : public testing::Test {
     run_loop.Run();  // Will be exited in callback on query complete.
   }
 
+  void SetFaviconsOutOfDateForPage(const GURL& page_url) {
+    history_service_->SetFaviconsOutOfDateForPage(page_url);
+  }
+
+  void CloneFaviconMappingsForPages(
+      const GURL& page_url_to_read,
+      const favicon_base::IconTypeSet& icon_types,
+      const base::flat_set<GURL>& page_urls_to_write) {
+    history_service_->CloneFaviconMappingsForPages(page_url_to_read, icon_types,
+                                                   page_urls_to_write);
+  }
+
+  void MergeFavicon(const GURL& page_url,
+                    const GURL& icon_url,
+                    favicon_base::IconType icon_type,
+                    scoped_refptr<base::RefCountedMemory> bitmap_data,
+                    const gfx::Size& pixel_size) {
+    history_service_->MergeFavicon(page_url, icon_url, icon_type, bitmap_data,
+                                   pixel_size);
+  }
+
+  void GetFaviconsForURL(const GURL& page_url,
+                         const favicon_base::IconTypeSet& icon_types,
+                         const std::vector<int>& desired_sizes,
+                         bool fallback_to_host,
+                         favicon_base::FaviconResultsCallback callback) {
+    history_service_->GetFaviconsForURL(page_url, icon_types, desired_sizes,
+                                        fallback_to_host, std::move(callback),
+                                        &tracker_);
+  }
+
+  void GetLargestFaviconForURL(
+      const GURL& page_url,
+      base::span<const favicon_base::IconTypeSet> icon_types,
+      int minimum_size_in_pixels,
+      favicon_base::FaviconRawBitmapCallback callback) {
+    history_service_->GetLargestFaviconForURL(page_url, icon_types,
+                                              minimum_size_in_pixels,
+                                              std::move(callback), &tracker_);
+  }
+
   base::ScopedTempDir temp_dir_;
 
   base::test::TaskEnvironment task_environment_;
@@ -234,8 +329,8 @@ class HistoryServiceTest : public testing::Test {
   // For history requests.
   base::CancelableTaskTracker tracker_;
 
-  // For saving URL info after a call to QueryURL
-  history::QueryURLResult query_url_result_;
+  // For saving URL info after a call to QueryURLAndVisits
+  history::QueryURLAndVisitsResult query_url_result_;
 };
 
 // Simple test that removes a bookmark. This test exercises the code paths in
@@ -248,11 +343,52 @@ TEST_F(HistoryServiceTest, RemoveNotification) {
 
   history_service_->AddPage(url, base::Time::Now(), 0, 1, GURL(),
                             RedirectList(), ui::PAGE_TRANSITION_TYPED,
-                            SOURCE_BROWSED, false);
+                            SOURCE_BROWSED, VisitResponseCodeCategory::kNot404,
+                            false);
 
   // This won't actually delete the URL, rather it'll empty out the visits.
   // This triggers blocking on the BookmarkModel.
   history_service_->DeleteURLs({url});
+}
+
+TEST_F(HistoryServiceTest, QueryUrlIds) {
+  ASSERT_TRUE(history_service_.get());
+
+  const GURL url_a("http://www.a.com/");
+  const GURL url_b("http://www.b.com/");
+  const GURL url_unknown("http://www.unknown.com/");
+
+  history_service_->AddPage(url_a, base::Time::Now(), 0, 0, GURL(),
+                            history::RedirectList(), ui::PAGE_TRANSITION_LINK,
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  history_service_->AddPage(url_b, base::Time::Now(), 0, 0, GURL(),
+                            history::RedirectList(), ui::PAGE_TRANSITION_LINK,
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+
+  ASSERT_TRUE(QueryURLAndVisits(url_a));
+  const URLID id_a = query_url_result_.row.id();
+  ASSERT_NE(0, id_a);
+  ASSERT_TRUE(QueryURLAndVisits(url_b));
+  const URLID id_b = query_url_result_.row.id();
+  ASSERT_NE(0, id_b);
+
+  base::test::TestFuture<std::optional<std::vector<URLID>>> future;
+  history_service_->QueryUrlIds({url_a, url_unknown, url_b},
+                                future.GetCallback(), &tracker_);
+  const std::optional<std::vector<URLID>> ids = future.Take();
+  ASSERT_TRUE(ids.has_value());
+  EXPECT_THAT(*ids, testing::ElementsAre(id_a, 0, id_b));
+}
+
+TEST_F(HistoryServiceTest, QueryUrlIdsEmpty) {
+  ASSERT_TRUE(history_service_.get());
+  base::test::TestFuture<std::optional<std::vector<URLID>>> future;
+  history_service_->QueryUrlIds({}, future.GetCallback(), &tracker_);
+  const std::optional<std::vector<URLID>> ids = future.Take();
+  ASSERT_TRUE(ids.has_value());
+  EXPECT_THAT(*ids, testing::IsEmpty());
 }
 
 TEST_F(HistoryServiceTest, AddPage) {
@@ -261,8 +397,9 @@ TEST_F(HistoryServiceTest, AddPage) {
   const GURL test_url("http://www.google.com/");
   history_service_->AddPage(
       test_url, base::Time::Now(), 0, 0, GURL(), history::RedirectList(),
-      ui::PAGE_TRANSITION_MANUAL_SUBFRAME, history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url));
+      ui::PAGE_TRANSITION_MANUAL_SUBFRAME, history::SOURCE_BROWSED,
+      VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(0, query_url_result_.row.typed_count());
   EXPECT_TRUE(
@@ -271,8 +408,9 @@ TEST_F(HistoryServiceTest, AddPage) {
   // Add the page once from the main frame (should unhide it).
   history_service_->AddPage(test_url, base::Time::Now(), 0, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url));
   EXPECT_EQ(2, query_url_result_.row.visit_count());  // Added twice.
   EXPECT_EQ(0, query_url_result_.row.typed_count());  // Never typed.
   EXPECT_FALSE(
@@ -288,11 +426,12 @@ TEST_F(HistoryServiceTest, AddRedirect) {
   // to have a non-NULL page ID scope.
   history_service_->AddPage(first_redirects.back(), base::Time::Now(), 1, 0,
                             GURL(), first_redirects, ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, true);
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, true);
 
   // The first page should be added once with a link visit type (because we set
   // LINK when we added the original URL, and a referrer of nowhere (0).
-  EXPECT_TRUE(QueryURL(first_redirects[0]));
+  EXPECT_TRUE(QueryURLAndVisits(first_redirects[0]));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
   int64_t first_visit = query_url_result_.visits[0].visit_id;
@@ -304,7 +443,7 @@ TEST_F(HistoryServiceTest, AddRedirect) {
 
   // The second page should be a server redirect type with a referrer of the
   // first page.
-  EXPECT_TRUE(QueryURL(first_redirects[1]));
+  EXPECT_TRUE(QueryURLAndVisits(first_redirects[1]));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
   int64_t second_visit = query_url_result_.visits[0].visit_id;
@@ -330,16 +469,16 @@ TEST_F(HistoryServiceTest, AddRedirect) {
       second_redirects,
       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_LINK |
                                 ui::PAGE_TRANSITION_CLIENT_REDIRECT),
-      history::SOURCE_BROWSED, true);
+      history::SOURCE_BROWSED, VisitResponseCodeCategory::kNot404, true);
 
   // The last page (source of the client redirect) should NOT have an
   // additional visit added, because it was a client redirect (normally it
   // would). We should only have 1 left over from the first sequence.
-  EXPECT_TRUE(QueryURL(second_redirects[0]));
+  EXPECT_TRUE(QueryURLAndVisits(second_redirects[0]));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
 
   // The final page should be set as a client redirect from the previous visit.
-  EXPECT_TRUE(QueryURL(second_redirects[1]));
+  EXPECT_TRUE(QueryURLAndVisits(second_redirects[1]));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
   EXPECT_TRUE(ui::PageTransitionTypeIncludingQualifiersIs(
@@ -357,8 +496,9 @@ TEST_F(HistoryServiceTest, MakeIntranetURLsTyped) {
   const GURL test_url("http://intranet_host/path");
   history_service_->AddPage(test_url, base::Time::Now(), 0, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(1, query_url_result_.row.typed_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
@@ -372,8 +512,9 @@ TEST_F(HistoryServiceTest, MakeIntranetURLsTyped) {
   const GURL test_url2("http://intranet_host/different_path");
   history_service_->AddPage(test_url2, base::Time::Now(), 0, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url2));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url2));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(0, query_url_result_.row.typed_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
@@ -384,8 +525,9 @@ TEST_F(HistoryServiceTest, MakeIntranetURLsTyped) {
   const GURL test_url3("http://intranet_host/");
   history_service_->AddPage(test_url3, base::Time::Now(), 0, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url3));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url3));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(0, query_url_result_.row.typed_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
@@ -396,8 +538,9 @@ TEST_F(HistoryServiceTest, MakeIntranetURLsTyped) {
   const GURL test_url4("https://intranet_host/");
   history_service_->AddPage(test_url4, base::Time::Now(), 0, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url4));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url4));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(0, query_url_result_.row.typed_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
@@ -408,8 +551,9 @@ TEST_F(HistoryServiceTest, MakeIntranetURLsTyped) {
   const GURL test_url5("http://intranet_host/another_path");
   history_service_->AddPage(
       test_url5, base::Time::Now(), 0, 0, GURL(), history::RedirectList(),
-      ui::PAGE_TRANSITION_AUTO_BOOKMARK, history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url5));
+      ui::PAGE_TRANSITION_AUTO_BOOKMARK, history::SOURCE_BROWSED,
+      VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url5));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(0, query_url_result_.row.typed_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
@@ -420,8 +564,9 @@ TEST_F(HistoryServiceTest, MakeIntranetURLsTyped) {
   // Original URL.
   history_service_->AddPage(test_url, base::Time::Now(), 0, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url));
   EXPECT_EQ(2, query_url_result_.row.visit_count());
   EXPECT_EQ(1, query_url_result_.row.typed_count());
   ASSERT_EQ(2U, query_url_result_.visits.size());
@@ -434,36 +579,39 @@ TEST_F(HistoryServiceTest, MakeIntranetURLsTyped) {
                                       GURL("http://third1.com/")};
   history_service_->AddPage(redirects1.back(), base::Time::Now(), 0, 0, GURL(),
                             redirects1, ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(redirects1.front()));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(redirects1.front()));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(1, query_url_result_.row.typed_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
   EXPECT_TRUE(ui::PageTransitionCoreTypeIs(
       query_url_result_.visits[0].transition, ui::PAGE_TRANSITION_TYPED));
 
-  // As should one with an intranet URL at the tail.
+  // But a chain with an intranet URL at the tail should NOT be promoted.
   history::RedirectList redirects2 = {GURL("http://first2.com/"),
                                       GURL("http://second2.com/"),
                                       GURL("http://intranet2/path")};
   history_service_->AddPage(redirects2.back(), base::Time::Now(), 0, 0, GURL(),
                             redirects2, ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(redirects2.back()));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(redirects2.back()));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(0, query_url_result_.row.typed_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
   EXPECT_TRUE(ui::PageTransitionCoreTypeIs(
-      query_url_result_.visits[0].transition, ui::PAGE_TRANSITION_TYPED));
+      query_url_result_.visits[0].transition, ui::PAGE_TRANSITION_LINK));
 
-  // But not one with an intranet URL in the middle.
+  // Nor one with an intranet URL in the middle.
   history::RedirectList redirects3 = {GURL("http://first3.com/"),
                                       GURL("http://intranet3/path"),
                                       GURL("http://third3.com/")};
   history_service_->AddPage(redirects3.back(), base::Time::Now(), 0, 0, GURL(),
                             redirects3, ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(redirects3[1]));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(redirects3[1]));
   EXPECT_EQ(1, query_url_result_.row.visit_count());
   EXPECT_EQ(0, query_url_result_.row.typed_count());
   ASSERT_EQ(1U, query_url_result_.visits.size());
@@ -480,8 +628,9 @@ TEST_F(HistoryServiceTest, Typed) {
   const GURL test_url("http://www.google.com/");
   history_service_->AddPage(test_url, base::Time::Now(), context_id, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_TYPED,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url));
 
   // We should have the same typed & visit count.
   EXPECT_EQ(1, query_url_result_.row.visit_count());
@@ -490,19 +639,20 @@ TEST_F(HistoryServiceTest, Typed) {
   // Add the page again not typed.
   history_service_->AddPage(test_url, base::Time::Now(), context_id, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_LINK,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url));
 
   // The second time should not have updated the typed count.
   EXPECT_EQ(2, query_url_result_.row.visit_count());
   EXPECT_EQ(1, query_url_result_.row.typed_count());
 
   // Add the page again as a generated URL.
-  history_service_->AddPage(test_url, base::Time::Now(), context_id, 0, GURL(),
-                            history::RedirectList(),
-                            ui::PAGE_TRANSITION_GENERATED,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url));
+  history_service_->AddPage(
+      test_url, base::Time::Now(), context_id, 0, GURL(),
+      history::RedirectList(), ui::PAGE_TRANSITION_GENERATED,
+      history::SOURCE_BROWSED, VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url));
 
   // This should have worked like a link click.
   EXPECT_EQ(3, query_url_result_.row.visit_count());
@@ -511,8 +661,9 @@ TEST_F(HistoryServiceTest, Typed) {
   // Add the page again as a reload.
   history_service_->AddPage(test_url, base::Time::Now(), context_id, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_RELOAD,
-                            history::SOURCE_BROWSED, false);
-  EXPECT_TRUE(QueryURL(test_url));
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
+  EXPECT_TRUE(QueryURLAndVisits(test_url));
 
   // This should not have incremented any visit counts.
   EXPECT_EQ(3, query_url_result_.row.visit_count());
@@ -532,7 +683,7 @@ TEST_F(HistoryServiceTest, SetTitle) {
   history_service_->SetPageTitle(existing_url, existing_title);
 
   // Make sure the title got set.
-  EXPECT_TRUE(QueryURL(existing_url));
+  EXPECT_TRUE(QueryURLAndVisits(existing_url));
   EXPECT_EQ(existing_title, query_url_result_.row.title());
 
   // set a title on a nonexistent page
@@ -541,7 +692,7 @@ TEST_F(HistoryServiceTest, SetTitle) {
   history_service_->SetPageTitle(nonexistent_url, nonexistent_title);
 
   // Make sure nothing got written.
-  EXPECT_FALSE(QueryURL(nonexistent_url));
+  EXPECT_FALSE(QueryURLAndVisits(nonexistent_url));
   EXPECT_EQ(std::u16string(), query_url_result_.row.title());
 
   // TODO(brettw) this should also test redirects, which get the title of the
@@ -549,25 +700,30 @@ TEST_F(HistoryServiceTest, SetTitle) {
 }
 
 TEST_F(HistoryServiceTest, MostVisitedURLs) {
+  base::HistogramTester histogram_tester;
+
   ASSERT_TRUE(history_service_.get());
 
-  const GURL url0("http://www.google.com/url0/");
-  const GURL url1("http://www.google.com/url1/");
-  const GURL url2("http://www.google.com/url2/");
-  const GURL url3("http://www.google.com/url3/");
-  const GURL url4("http://www.google.com/url4/");
+  const GURL url0("http://www.google0.com/");
+  const GURL url1("http://www.google1.com/");
+  const GURL url2("http://www.google2.com/");
+  const GURL url3("http://www.google3.com/");
+  const GURL url4("http://www.google4.com/");
 
   const ContextID context_id = 1;
 
   // Add two pages.
   history_service_->AddPage(url0, base::Time::Now(), context_id, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_TYPED,
-                            history::SOURCE_BROWSED, false);
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
   history_service_->AddPage(url1, base::Time::Now(), context_id, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_TYPED,
-                            history::SOURCE_BROWSED, false);
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
 
   QueryMostVisitedURLs();
+  histogram_tester.ExpectTotalCount("History.QueryMostVisitedURLsTime", 1);
 
   EXPECT_EQ(2U, most_visited_urls_.size());
   EXPECT_EQ(url0, most_visited_urls_[0].url);
@@ -576,9 +732,11 @@ TEST_F(HistoryServiceTest, MostVisitedURLs) {
   // Add another page.
   history_service_->AddPage(url2, base::Time::Now(), context_id, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_TYPED,
-                            history::SOURCE_BROWSED, false);
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
 
   QueryMostVisitedURLs();
+  histogram_tester.ExpectTotalCount("History.QueryMostVisitedURLsTime", 2);
 
   EXPECT_EQ(3U, most_visited_urls_.size());
   EXPECT_EQ(url0, most_visited_urls_[0].url);
@@ -588,9 +746,11 @@ TEST_F(HistoryServiceTest, MostVisitedURLs) {
   // Revisit url2, making it the top URL.
   history_service_->AddPage(url2, base::Time::Now(), context_id, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_TYPED,
-                            history::SOURCE_BROWSED, false);
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
 
   QueryMostVisitedURLs();
+  histogram_tester.ExpectTotalCount("History.QueryMostVisitedURLsTime", 3);
 
   EXPECT_EQ(3U, most_visited_urls_.size());
   EXPECT_EQ(url2, most_visited_urls_[0].url);
@@ -600,9 +760,11 @@ TEST_F(HistoryServiceTest, MostVisitedURLs) {
   // Revisit url1, making it the top URL.
   history_service_->AddPage(url1, base::Time::Now(), context_id, 0, GURL(),
                             history::RedirectList(), ui::PAGE_TRANSITION_TYPED,
-                            history::SOURCE_BROWSED, false);
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
 
   QueryMostVisitedURLs();
+  histogram_tester.ExpectTotalCount("History.QueryMostVisitedURLsTime", 4);
 
   EXPECT_EQ(3U, most_visited_urls_.size());
   EXPECT_EQ(url1, most_visited_urls_[0].url);
@@ -613,9 +775,11 @@ TEST_F(HistoryServiceTest, MostVisitedURLs) {
   history::RedirectList redirects = {url3, url4};
   history_service_->AddPage(url4, base::Time::Now(), context_id, 0, GURL(),
                             redirects, ui::PAGE_TRANSITION_TYPED,
-                            history::SOURCE_BROWSED, false);
+                            history::SOURCE_BROWSED,
+                            VisitResponseCodeCategory::kNot404, false);
 
   QueryMostVisitedURLs();
+  histogram_tester.ExpectTotalCount("History.QueryMostVisitedURLsTime", 5);
 
   EXPECT_EQ(4U, most_visited_urls_.size());
   EXPECT_EQ(url1, most_visited_urls_[0].url);
@@ -634,8 +798,8 @@ TEST_F(HistoryServiceTest, QueryMostRepeatedQueriesForKeyword) {
        {history::kRepeatableQueriesMinVisitCount.name, "1"},
        {history::kRepeatableQueriesIgnoreDuplicateVisits.name, "true"}});
 
-  const KeywordID first_keyword_id = 1;
-  const KeywordID second_keyword_id = 2;
+  const KeywordID first_keyword_id(1);
+  const KeywordID second_keyword_id(2);
 
   struct PageData {
     const GURL url;
@@ -832,17 +996,29 @@ TEST_F(HistoryServiceTest, HistoryDBTaskCanceled) {
 // Helper to add a page at specified point of time.
 void AddPageAtTime(HistoryService* history,
                    const std::string& url_spec,
-                   base::Time time_in_the_past) {
-  const GURL url(url_spec);
-  history->AddPage(url, time_in_the_past, 0, 0, GURL(), history::RedirectList(),
-                   ui::PAGE_TRANSITION_LINK, history::SOURCE_BROWSED, false);
+                   base::Time time_in_the_past,
+                   bool is_404 = false) {
+  HistoryAddPageArgs add_page_args;
+  add_page_args.url = GURL(url_spec);
+  add_page_args.time = time_in_the_past;
+  add_page_args.transition = ui::PAGE_TRANSITION_LINK;
+  add_page_args.visit_source = history::SOURCE_BROWSED;
+  add_page_args.hidden = is_404;
+  add_page_args.response_code_category =
+      is_404 ? VisitResponseCodeCategory::k404
+             : VisitResponseCodeCategory::kNot404;
+  add_page_args.context_annotations =
+      std::make_optional<VisitContextAnnotations::OnVisitFields>(
+          {.response_code = is_404 ? 404 : 200});
+  history->AddPage(add_page_args);
 }
 
 void AddPageInThePast(HistoryService* history,
                       const std::string& url_spec,
-                      int days_back) {
+                      int days_back,
+                      bool is_404 = false) {
   base::Time time_in_the_past = base::Time::Now() - base::Days(days_back);
-  AddPageAtTime(history, url_spec, time_in_the_past);
+  AddPageAtTime(history, url_spec, time_in_the_past, is_404);
 }
 
 // Helper to add a synced page at a specified day in the past.
@@ -852,7 +1028,8 @@ void AddSyncedPageInThePast(HistoryService* history,
   base::Time time_in_the_past = base::Time::Now() - base::Days(days_back);
   history->AddPage(GURL(url_spec), time_in_the_past, 0, 0, GURL(),
                    history::RedirectList(), ui::PAGE_TRANSITION_LINK,
-                   history::SOURCE_SYNCED, false);
+                   history::SOURCE_SYNCED, VisitResponseCodeCategory::kNot404,
+                   false);
 }
 
 // Helper to add a page with specified days back in the past.
@@ -861,33 +1038,19 @@ base::Time GetTimeInThePast(base::Time base_time,
                             int hours_since_midnight,
                             int minutes = 0,
                             int seconds = 0) {
-  base::Time past_midnight = MidnightNDaysLater(base_time, -days_back);
+  base::Time past_midnight = base_time.LocalMidnightWithOffset(-days_back);
 
   return past_midnight + base::Hours(hours_since_midnight) +
          base::Minutes(minutes) + base::Seconds(seconds);
 }
 
-// Helper to contain a callback and run loop logic.
-int GetMonthlyHostCountHelper(HistoryService* history,
-                              base::CancelableTaskTracker* tracker) {
-  base::RunLoop run_loop;
-  int count = 0;
-  history->CountUniqueHostsVisitedLastMonth(
-      base::BindLambdaForTesting([&](HistoryCountResult result) {
-        count = result.count;
-        run_loop.Quit();
-      }),
-      tracker);
-  run_loop.Run();
-  return count;
-}
-
-std::pair<DomainDiversityResults, DomainDiversityResults>
-GetDomainDiversityHelper(HistoryService* history,
-                         base::Time begin_time,
-                         base::Time end_time,
-                         DomainMetricBitmaskType metric_type_bitmask,
-                         base::CancelableTaskTracker* tracker) {
+DomainDiversityResults GetDomainDiversityHelper(
+    HistoryService* history,
+    base::Time begin_time,
+    base::Time end_time,
+    DomainMetricBitmaskType metric_type_bitmask,
+    VisitQuery404sPolicy policy_for_404_visits,
+    base::CancelableTaskTracker* tracker) {
   base::RunLoop run_loop;
   base::TimeDelta dst_rounding_offset = base::Hours(4);
 
@@ -899,11 +1062,10 @@ GetDomainDiversityHelper(HistoryService* history,
                          .InDaysFloored();
   }
 
-  std::pair<DomainDiversityResults, DomainDiversityResults> results;
+  DomainDiversityResults results;
   history->GetDomainDiversity(
-      end_time, number_of_days, metric_type_bitmask,
-      base::BindLambdaForTesting([&](std::pair<DomainDiversityResults,
-                                               DomainDiversityResults> result) {
+      end_time, number_of_days, metric_type_bitmask, policy_for_404_visits,
+      base::BindLambdaForTesting([&](DomainDiversityResults result) {
         results = result;
         run_loop.Quit();
       }),
@@ -933,28 +1095,6 @@ void TestDomainMetricSet(const DomainMetricSet& metric_set,
   TestDomainMetric(metric_set.seven_day_metric, expected_seven_day_metric);
   TestDomainMetric(metric_set.twenty_eight_day_metric,
                    expected_twenty_eight_day_metric);
-}
-
-// Counts hosts visited in the last month.
-TEST_F(HistoryServiceTest, CountMonthlyVisitedHosts) {
-  HistoryService* history = history_service_.get();
-  ASSERT_TRUE(history);
-
-  AddPageInThePast(history, "http://www.google.com/", 0);
-  EXPECT_EQ(1, GetMonthlyHostCountHelper(history, &tracker_));
-
-  AddPageInThePast(history, "http://www.google.com/foo", 1);
-  AddPageInThePast(history, "https://www.google.com/foo", 5);
-  AddPageInThePast(history, "https://www.gmail.com/foo", 10);
-  // Expect 2 because only host part of URL counts.
-  EXPECT_EQ(2, GetMonthlyHostCountHelper(history, &tracker_));
-
-  AddPageInThePast(history, "https://www.gmail.com/foo", 31);
-  // Count should not change since URL added is older than a month.
-  EXPECT_EQ(2, GetMonthlyHostCountHelper(history, &tracker_));
-
-  AddPageInThePast(history, "https://www.yahoo.com/foo", 29);
-  EXPECT_EQ(3, GetMonthlyHostCountHelper(history, &tracker_));
 }
 
 TEST_F(HistoryServiceTest, GetDomainDiversityShortBasetimeRange) {
@@ -994,33 +1134,26 @@ TEST_F(HistoryServiceTest, GetDomainDiversityShortBasetimeRange) {
   AddPageAtTime(history, "http://ak/", GetTimeInThePast(query_time, 1, 14));
 
   // Should return empty result if `begin_time` == `end_time`.
-  auto [local_res, all_res] = GetDomainDiversityHelper(
+  auto results = GetDomainDiversityHelper(
       history, query_time, query_time,
       history::kEnableLast1DayMetric | history::kEnableLast7DayMetric |
           history::kEnableLast28DayMetric,
-      &tracker_);
-  EXPECT_EQ(0u, local_res.size());
-  EXPECT_EQ(0u, all_res.size());
+      VisitQuery404sPolicy::kInclude404s, &tracker_);
+  EXPECT_EQ(0u, results.size());
 
   // Metrics will be computed for each of the 4 continuous midnights.
-  std::tie(local_res, all_res) = GetDomainDiversityHelper(
+  results = GetDomainDiversityHelper(
       history, GetTimeInThePast(query_time, 4, 0), query_time,
       history::kEnableLast1DayMetric | history::kEnableLast7DayMetric |
           history::kEnableLast28DayMetric,
-      &tracker_);
+      VisitQuery404sPolicy::kInclude404s, &tracker_);
 
-  ASSERT_EQ(4u, local_res.size());
-  ASSERT_EQ(4u, all_res.size());
+  ASSERT_EQ(4u, results.size());
 
-  TestDomainMetricSet(local_res[0], 1, 2, 2);
-  TestDomainMetricSet(local_res[1], 2, 2, 2);
-  TestDomainMetricSet(local_res[2], 0, 0, 0);
-  TestDomainMetricSet(local_res[3], 0, 0, 0);
-
-  TestDomainMetricSet(all_res[0], 1, 2, 2);
-  TestDomainMetricSet(all_res[1], 2, 2, 2);
-  TestDomainMetricSet(all_res[2], 0, 0, 0);
-  TestDomainMetricSet(all_res[3], 0, 0, 0);
+  TestDomainMetricSet(results[0], 1, 2, 2);
+  TestDomainMetricSet(results[1], 2, 2, 2);
+  TestDomainMetricSet(results[2], 0, 0, 0);
+  TestDomainMetricSet(results[3], 0, 0, 0);
 }
 
 TEST_F(HistoryServiceTest, GetDomainDiversityLongBasetimeRange) {
@@ -1051,30 +1184,21 @@ TEST_F(HistoryServiceTest, GetDomainDiversityLongBasetimeRange) {
   AddPageAtTime(history, "https://www.google.com/",
                 GetTimeInThePast(query_time, 1, 13));
 
-  auto [local_res, all_res] = GetDomainDiversityHelper(
+  auto results = GetDomainDiversityHelper(
       history, GetTimeInThePast(query_time, 10, 12), query_time,
       history::kEnableLast1DayMetric | history::kEnableLast7DayMetric |
           history::kEnableLast28DayMetric,
-      &tracker_);
+      VisitQuery404sPolicy::kInclude404s, &tracker_);
   // Only up to seven days will be considered.
-  ASSERT_EQ(7u, local_res.size());
-  ASSERT_EQ(7u, all_res.size());
+  ASSERT_EQ(7u, results.size());
 
-  TestDomainMetricSet(local_res[0], 2, 3, 5);
-  TestDomainMetricSet(local_res[1], 1, 2, 4);
-  TestDomainMetricSet(local_res[2], 0, 1, 3);
-  TestDomainMetricSet(local_res[3], 0, 2, 4);
-  TestDomainMetricSet(local_res[4], 0, 2, 4);
-  TestDomainMetricSet(local_res[5], 0, 2, 4);
-  TestDomainMetricSet(local_res[6], 1, 2, 4);
-
-  TestDomainMetricSet(all_res[0], 2, 3, 5);
-  TestDomainMetricSet(all_res[1], 1, 2, 4);
-  TestDomainMetricSet(all_res[2], 0, 1, 3);
-  TestDomainMetricSet(all_res[3], 0, 2, 4);
-  TestDomainMetricSet(all_res[4], 0, 2, 4);
-  TestDomainMetricSet(all_res[5], 0, 2, 4);
-  TestDomainMetricSet(all_res[6], 1, 2, 4);
+  TestDomainMetricSet(results[0], 2, 3, 5);
+  TestDomainMetricSet(results[1], 1, 2, 4);
+  TestDomainMetricSet(results[2], 0, 1, 3);
+  TestDomainMetricSet(results[3], 0, 2, 4);
+  TestDomainMetricSet(results[4], 0, 2, 4);
+  TestDomainMetricSet(results[5], 0, 2, 4);
+  TestDomainMetricSet(results[6], 1, 2, 4);
 }
 
 TEST_F(HistoryServiceTest, GetDomainDiversityBitmaskTest) {
@@ -1091,50 +1215,87 @@ TEST_F(HistoryServiceTest, GetDomainDiversityBitmaskTest) {
   AddPageAtTime(history, "http://www.chromium.com/",
                 GetTimeInThePast(query_time, 1, 4));
 
-  auto [local_res, all_res] = GetDomainDiversityHelper(
+  auto results = GetDomainDiversityHelper(
       history, GetTimeInThePast(query_time, 7, 12), query_time,
       history::kEnableLast1DayMetric | history::kEnableLast7DayMetric,
-      &tracker_);
-  ASSERT_EQ(7u, local_res.size());
-  ASSERT_EQ(7u, all_res.size());
+      VisitQuery404sPolicy::kInclude404s, &tracker_);
+  ASSERT_EQ(7u, results.size());
 
-  TestDomainMetricSet(local_res[0], 1, 2, -1);
-  TestDomainMetricSet(local_res[1], 0, 1, -1);
-  TestDomainMetricSet(local_res[2], 0, 1, -1);
-  TestDomainMetricSet(local_res[3], 0, 1, -1);
-  TestDomainMetricSet(local_res[4], 0, 1, -1);
-  TestDomainMetricSet(local_res[5], 0, 1, -1);
-  TestDomainMetricSet(local_res[6], 1, 1, -1);
+  TestDomainMetricSet(results[0], 1, 2, -1);
+  TestDomainMetricSet(results[1], 0, 1, -1);
+  TestDomainMetricSet(results[2], 0, 1, -1);
+  TestDomainMetricSet(results[3], 0, 1, -1);
+  TestDomainMetricSet(results[4], 0, 1, -1);
+  TestDomainMetricSet(results[5], 0, 1, -1);
+  TestDomainMetricSet(results[6], 1, 1, -1);
 
-  TestDomainMetricSet(all_res[0], 1, 2, -1);
-  TestDomainMetricSet(all_res[1], 0, 1, -1);
-  TestDomainMetricSet(all_res[2], 0, 1, -1);
-  TestDomainMetricSet(all_res[3], 0, 1, -1);
-  TestDomainMetricSet(all_res[4], 0, 1, -1);
-  TestDomainMetricSet(all_res[5], 0, 1, -1);
-  TestDomainMetricSet(all_res[6], 1, 1, -1);
-
-  std::tie(local_res, all_res) = GetDomainDiversityHelper(
+  results = GetDomainDiversityHelper(
       history, GetTimeInThePast(query_time, 6, 12), query_time,
       history::kEnableLast28DayMetric | history::kEnableLast7DayMetric,
-      &tracker_);
+      VisitQuery404sPolicy::kInclude404s, &tracker_);
 
-  ASSERT_EQ(6u, local_res.size());
-  ASSERT_EQ(6u, all_res.size());
+  ASSERT_EQ(6u, results.size());
 
-  TestDomainMetricSet(local_res[0], -1, 2, 3);
-  TestDomainMetricSet(local_res[1], -1, 1, 2);
-  TestDomainMetricSet(local_res[2], -1, 1, 2);
-  TestDomainMetricSet(local_res[3], -1, 1, 2);
-  TestDomainMetricSet(local_res[4], -1, 1, 2);
-  TestDomainMetricSet(local_res[5], -1, 1, 2);
+  TestDomainMetricSet(results[0], -1, 2, 3);
+  TestDomainMetricSet(results[1], -1, 1, 2);
+  TestDomainMetricSet(results[2], -1, 1, 2);
+  TestDomainMetricSet(results[3], -1, 1, 2);
+  TestDomainMetricSet(results[4], -1, 1, 2);
+  TestDomainMetricSet(results[5], -1, 1, 2);
+}
 
-  TestDomainMetricSet(all_res[0], -1, 2, 3);
-  TestDomainMetricSet(all_res[1], -1, 1, 2);
-  TestDomainMetricSet(all_res[2], -1, 1, 2);
-  TestDomainMetricSet(all_res[3], -1, 1, 2);
-  TestDomainMetricSet(all_res[4], -1, 1, 2);
-  TestDomainMetricSet(all_res[5], -1, 1, 2);
+TEST_F(HistoryServiceTest, GetDomainDiversity404sTest) {
+  HistoryService* history = history_service_.get();
+  ASSERT_TRUE(history);
+
+  base::Time query_time = base::Time::Now();
+
+  // Add a few visits, including a 404.
+  AddPageAtTime(history, "http://www.google.com/",
+                GetTimeInThePast(query_time, /*days_back=*/28,
+                                 /*hours_since_midnight=*/6));
+  AddPageAtTime(history, "http://www.youtube.com/",
+                GetTimeInThePast(query_time, 7, 6));
+  AddPageAtTime(history, "http://www.chromium.com/",
+                GetTimeInThePast(query_time, 1, 4), /*is_404=*/true);
+  // Add an old non-404 visit for the same URL as the 404 visit, to unhide the
+  // URL without adding a non-404 visit to our metric window.
+  AddPageAtTime(history, "http://www.chromium.com/",
+                GetTimeInThePast(query_time, 60, 1));
+
+  // Query including 404 visits.
+  auto results = GetDomainDiversityHelper(
+      history, GetTimeInThePast(query_time, 7, 12), query_time,
+      history::kEnableLast1DayMetric | history::kEnableLast7DayMetric |
+          history::kEnableLast28DayMetric,
+      VisitQuery404sPolicy::kInclude404s, &tracker_);
+  ASSERT_EQ(7u, results.size());
+
+  // The 404 visit should be counted.
+  TestDomainMetricSet(results[0], 1, 2, 3);
+  TestDomainMetricSet(results[1], 0, 1, 2);
+  TestDomainMetricSet(results[2], 0, 1, 2);
+  TestDomainMetricSet(results[3], 0, 1, 2);
+  TestDomainMetricSet(results[4], 0, 1, 2);
+  TestDomainMetricSet(results[5], 0, 1, 2);
+  TestDomainMetricSet(results[6], 1, 1, 2);
+
+  // Query excluding 404 visits.
+  results = GetDomainDiversityHelper(
+      history, GetTimeInThePast(query_time, 7, 12), query_time,
+      history::kEnableLast1DayMetric | history::kEnableLast7DayMetric |
+          history::kEnableLast28DayMetric,
+      VisitQuery404sPolicy::kExclude404s, &tracker_);
+  ASSERT_EQ(7u, results.size());
+
+  // The 404 visit should not be counted, but the others should be.
+  TestDomainMetricSet(results[0], 0, 1, 2);
+  TestDomainMetricSet(results[1], 0, 1, 2);
+  TestDomainMetricSet(results[2], 0, 1, 2);
+  TestDomainMetricSet(results[3], 0, 1, 2);
+  TestDomainMetricSet(results[4], 0, 1, 2);
+  TestDomainMetricSet(results[5], 0, 1, 2);
+  TestDomainMetricSet(results[6], 1, 1, 2);
 }
 
 // Gets unique local and synced domains visited and the last visited domain
@@ -1145,10 +1306,13 @@ TEST_F(HistoryServiceTest, GetUniqueDomainsVisited) {
   ASSERT_TRUE(history);
 
   // Add local visits to history database at specific days back.
-  AddPageInThePast(history, "http://www.test1.com/", 1);
+  AddPageInThePast(history, "http://www.test1.com/", 1, /*is_404=*/true);
   AddPageInThePast(history, "http://www.test2.com/test", 2);
   AddPageInThePast(history, "http://www.test2.com/", 3);
   AddPageInThePast(history, "http://www.test3.com/", 4);
+  // Add an old non-404 visit for the same URL as the 404 visit, to unhide the
+  // URL without adding a non-404 visit to our metric window.
+  AddPageInThePast(history, "http://www.test1.com/", 88);
 
   // Add synced visits to history database at specific days back.
   AddSyncedPageInThePast(history, "http://www.test3.com/", 3);
@@ -1160,8 +1324,24 @@ TEST_F(HistoryServiceTest, GetUniqueDomainsVisited) {
 
     history->GetUniqueDomainsVisited(
         /*begin_time=*/base_time - base::Days(10),
-        /*end_time=*/base_time - base::Days(5), future.GetCallback(),
-        &tracker_);
+        /*end_time=*/base_time - base::Days(5),
+        VisitQuery404sPolicy::kInclude404s, future.GetCallback(), &tracker_);
+
+    DomainsVisitedResult result = future.Take();
+
+    EXPECT_EQ(0u, result.locally_visited_domains.size());
+    EXPECT_EQ(0u, result.all_visited_domains.size());
+  }
+
+  {
+    // DomainsVisitedResult should be empty when no domains in range had non-404
+    // visits and `policy_for_404_visits` is set to exclude 404s.
+    base::test::TestFuture<DomainsVisitedResult> future;
+
+    history->GetUniqueDomainsVisited(
+        /*begin_time=*/base_time - base::Days(1),
+        /*end_time=*/base_time, VisitQuery404sPolicy::kExclude404s,
+        future.GetCallback(), &tracker_);
 
     DomainsVisitedResult result = future.Take();
 
@@ -1171,20 +1351,39 @@ TEST_F(HistoryServiceTest, GetUniqueDomainsVisited) {
 
   {
     // DomainsVisitedResult should include unique domains in range in
-    // reverse-chronological order.
+    // reverse-chronological order. Should include domains that only had 404
+    // visits when `policy_for_404_visits` is set to include 404s.
     base::test::TestFuture<DomainsVisitedResult> future;
 
     history->GetUniqueDomainsVisited(
         /*begin_time=*/base_time - base::Days(2), /*end_time=*/base_time,
-        future.GetCallback(), &tracker_);
+        VisitQuery404sPolicy::kInclude404s, future.GetCallback(), &tracker_);
 
-    std::vector<std::string> expectedLocalResult({"test1.com", "test2.com"});
-    std::vector<std::string> expectedSyncedResult({"test1.com", "test2.com"});
+    std::vector<std::string> expected_local_result({"test1.com", "test2.com"});
+    std::vector<std::string> expected_synced_result({"test1.com", "test2.com"});
 
     DomainsVisitedResult result = future.Take();
 
-    EXPECT_EQ(expectedLocalResult, result.locally_visited_domains);
-    EXPECT_EQ(expectedSyncedResult, result.all_visited_domains);
+    EXPECT_EQ(expected_local_result, result.locally_visited_domains);
+    EXPECT_EQ(expected_synced_result, result.all_visited_domains);
+  }
+
+  {
+    // DomainsVisitedResult should exclude domains that only had 404 visits in
+    // the specified range when `policy_for_404_visits` is set to exclude 404s.
+    base::test::TestFuture<DomainsVisitedResult> future;
+
+    history->GetUniqueDomainsVisited(
+        /*begin_time=*/base_time - base::Days(2), /*end_time=*/base_time,
+        VisitQuery404sPolicy::kExclude404s, future.GetCallback(), &tracker_);
+
+    std::vector<std::string> expected_local_result({"test2.com"});
+    std::vector<std::string> expected_synced_result({"test2.com"});
+
+    DomainsVisitedResult result = future.Take();
+
+    EXPECT_EQ(expected_local_result, result.locally_visited_domains);
+    EXPECT_EQ(expected_synced_result, result.all_visited_domains);
   }
 
   {
@@ -1193,17 +1392,17 @@ TEST_F(HistoryServiceTest, GetUniqueDomainsVisited) {
 
     history->GetUniqueDomainsVisited(
         /*begin_time=*/base_time - base::Days(4), /*end_time=*/base_time,
-        future.GetCallback(), &tracker_);
+        VisitQuery404sPolicy::kInclude404s, future.GetCallback(), &tracker_);
 
-    std::vector<std::string> expectedLocalResult(
+    std::vector<std::string> expected_local_result(
         {"test1.com", "test2.com", "test3.com"});
-    std::vector<std::string> expectedSyncedResult(
+    std::vector<std::string> expected_synced_result(
         {"test1.com", "test2.com", "test3.com"});
 
     DomainsVisitedResult result = future.Take();
 
-    EXPECT_EQ(expectedLocalResult, result.locally_visited_domains);
-    EXPECT_EQ(expectedSyncedResult, result.all_visited_domains);
+    EXPECT_EQ(expected_local_result, result.locally_visited_domains);
+    EXPECT_EQ(expected_synced_result, result.all_visited_domains);
   }
 
   {
@@ -1212,17 +1411,17 @@ TEST_F(HistoryServiceTest, GetUniqueDomainsVisited) {
 
     history->GetUniqueDomainsVisited(
         /*begin_time=*/base_time - base::Days(5), /*end_time=*/base_time,
-        future.GetCallback(), &tracker_);
+        VisitQuery404sPolicy::kInclude404s, future.GetCallback(), &tracker_);
 
-    std::vector<std::string> expectedLocalResult(
+    std::vector<std::string> expected_local_result(
         {"test1.com", "test2.com", "test3.com"});
-    std::vector<std::string> expectedSyncedResult(
+    std::vector<std::string> expected_synced_result(
         {"test1.com", "test2.com", "test3.com", "test4.com"});
 
     DomainsVisitedResult result = future.Take();
 
-    EXPECT_EQ(expectedLocalResult, result.locally_visited_domains);
-    EXPECT_EQ(expectedSyncedResult, result.all_visited_domains);
+    EXPECT_EQ(expected_local_result, result.locally_visited_domains);
+    EXPECT_EQ(expected_synced_result, result.all_visited_domains);
   }
 }
 
@@ -1276,7 +1475,8 @@ TEST_F(HistoryServiceTest, GetDomainDiversityLocalVsSynced) {
                    GetTimeInThePast(query_time, /*days_back=*/1,
                                     /*hours_since_midnight=*/12),
                    0, 0, GURL(), history::RedirectList(),
-                   ui::PAGE_TRANSITION_LINK, history::SOURCE_BROWSED, false);
+                   ui::PAGE_TRANSITION_LINK, history::SOURCE_BROWSED,
+                   VisitResponseCodeCategory::kNot404, false);
 
   // Add a synced visit, as it would be created by HISTORY sync. The API to do
   // this isn't exposed in HistoryService (only HistoryBackend).
@@ -1299,17 +1499,14 @@ TEST_F(HistoryServiceTest, GetDomainDiversityLocalVsSynced) {
     run_loop.Run();
   }
 
-  auto [local_res, all_res] = GetDomainDiversityHelper(
-      history, GetTimeInThePast(query_time, 1, 0), query_time,
-      history::kEnableLast1DayMetric, &tracker_);
+  auto results =
+      GetDomainDiversityHelper(history, GetTimeInThePast(query_time, 1, 0),
+                               query_time, history::kEnableLast1DayMetric,
+                               VisitQuery404sPolicy::kInclude404s, &tracker_);
 
-  ASSERT_EQ(1u, local_res.size());
-  ASSERT_EQ(1u, all_res.size());
-
-  // The "local" result should only count the local visit.
-  TestDomainMetricSet(local_res[0], 1, -1, -1);
-  // The "all" result should also include the synced visit.
-  TestDomainMetricSet(all_res[0], 2, -1, -1);
+  // The synced visit should be ignored; only the local visit should be counted.
+  ASSERT_EQ(1u, results.size());
+  TestDomainMetricSet(results[0], 1, -1, -1);
 }
 
 TEST_F(HistoryServiceTest, GetMostRecentVisitsForGurl) {
@@ -1326,12 +1523,33 @@ TEST_F(HistoryServiceTest, GetMostRecentVisitsForGurl) {
   AddPageInThePast(history, "http://www.google.com/", 2);
   // Should not return older visits.
   AddPageInThePast(history, "http://www.google.com/", 6);
+  // Should include or ignore 404s based on `policy_for_404_visits`.
+  AddPageInThePast(history, "http://www.google.com/", 2, /*is_404=*/true);
 
-  base::test::TestFuture<QueryURLResult> future;
+  base::test::TestFuture<QueryURLAndVisitsResult> future;
   history->GetMostRecentVisitsForGurl(GURL("http://www.google.com/"), 3,
+                                      VisitQuery404sPolicy::kInclude404s,
                                       future.GetCallback(), &tracker_);
-  const auto result = future.Take();
+  auto result = future.Take();
   EXPECT_EQ(result.row.id(), 1);
+  // We specified that 404s should be included, so the 404 visit should be
+  // returned.
+  EXPECT_THAT(result.visits,
+              testing::ElementsAre(
+                  testing::AllOf(testing::Field(&VisitRow::url_id, 1),
+                                 testing::Field(&VisitRow::visit_id, 3)),
+                  testing::AllOf(testing::Field(&VisitRow::url_id, 1),
+                                 testing::Field(&VisitRow::visit_id, 7)),
+                  testing::AllOf(testing::Field(&VisitRow::url_id, 1),
+                                 testing::Field(&VisitRow::visit_id, 5))));
+
+  history->GetMostRecentVisitsForGurl(GURL("http://www.google.com/"), 3,
+                                      VisitQuery404sPolicy::kExclude404s,
+                                      future.GetCallback(), &tracker_);
+  result = future.Take();
+  EXPECT_EQ(result.row.id(), 1);
+  // We specified that 404s should be excluded, so the non-404 visit from 3 days
+  // ago should get returned instead instead of the 404 from 2 days ago.
   EXPECT_THAT(result.visits,
               testing::ElementsAre(
                   testing::AllOf(testing::Field(&VisitRow::url_id, 1),
@@ -1340,6 +1558,319 @@ TEST_F(HistoryServiceTest, GetMostRecentVisitsForGurl) {
                                  testing::Field(&VisitRow::visit_id, 5)),
                   testing::AllOf(testing::Field(&VisitRow::url_id, 1),
                                  testing::Field(&VisitRow::visit_id, 4))));
+}
+
+namespace {
+
+class AddJourneysDBTask : public HistoryDBTask {
+ public:
+  explicit AddJourneysDBTask(std::vector<journeys::JourneyRow> journeys)
+      : journeys_(std::move(journeys)) {}
+
+  bool RunOnDBThread(HistoryBackend* backend, HistoryDatabase* db) override {
+    backend->AddOrUpdateJourneyRows(journeys_);
+    return true;
+  }
+
+  void DoneRunOnMainThread() override {}
+
+ private:
+  std::vector<journeys::JourneyRow> journeys_;
+};
+
+}  // namespace
+
+TEST_F(HistoryServiceTest, GetAllJourneys) {
+  HistoryService* history = history_service_.get();
+  ASSERT_TRUE(history);
+
+  // When no journeys exist, GetAllJourneys returns an empty vector.
+  {
+    base::test::TestFuture<std::vector<journeys::Journey>> future;
+    history->GetAllJourneys(future.GetCallback(), &tracker_);
+    EXPECT_THAT(future.Take(), testing::IsEmpty());
+  }
+
+  const GURL visited_url("https://www.example.com/test");
+  const base::Time visit_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(1000));
+  const std::u16string page_title = u"Example Title";
+
+  history->AddPage(visited_url, visit_time, /*context_id=*/0,
+                   /*nav_entry_id=*/0, GURL(), history::RedirectList(),
+                   ui::PAGE_TRANSITION_LINK, history::SOURCE_BROWSED,
+                   VisitResponseCodeCategory::kNot404,
+                   /*did_replace_entry=*/false);
+  history->SetPageTitle(visited_url, page_title);
+
+  const base::Time creation_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(5000));
+  journeys::JourneyRow journey_row(
+      "test_journey", "Example Journey", creation_time,
+      /*emoji=*/std::nullopt, /*overview=*/std::nullopt,
+      /*short_overview=*/std::nullopt,
+      /*history_entries=*/{journeys::JourneyHistoryEntry(visit_time)});
+
+  // A journey with an unresolvable visit timestamp must be excluded.
+  const base::Time unvisited_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(9999));
+  journeys::JourneyRow unresolved_journey_row(
+      "unresolved_journey", "Unresolved Journey", creation_time,
+      /*emoji=*/std::nullopt, /*overview=*/std::nullopt,
+      /*short_overview=*/std::nullopt,
+      /*history_entries=*/{journeys::JourneyHistoryEntry(unvisited_time)});
+
+  history->ScheduleDBTask(
+      FROM_HERE,
+      std::make_unique<AddJourneysDBTask>(std::vector<journeys::JourneyRow>{
+          journey_row, unresolved_journey_row}),
+      &tracker_);
+
+  base::test::TestFuture<std::vector<journeys::Journey>> future;
+  history->GetAllJourneys(future.GetCallback(), &tracker_);
+
+  journeys::Journey expected_journey(
+      "test_journey", "Example Journey", creation_time,
+      /*emoji=*/std::nullopt, /*overview=*/std::nullopt,
+      /*short_overview=*/std::nullopt,
+      /*visits=*/
+      {journeys::JourneyVisit(visited_url, page_title, visit_time,
+                              /*is_foreign=*/false)});
+  EXPECT_THAT(future.Take(), testing::ElementsAre(expected_journey));
+}
+
+TEST_F(HistoryServiceTest, GetJourney) {
+  HistoryService* history = history_service_.get();
+  ASSERT_TRUE(history);
+
+  // When the journey doesn't exist, GetJourney returns nullopt.
+  {
+    base::test::TestFuture<std::optional<journeys::Journey>> future;
+    history->GetJourney("test_journey", future.GetCallback(), &tracker_);
+    EXPECT_EQ(future.Take(), std::nullopt);
+  }
+
+  const GURL visited_url("https://www.example.com/test");
+  const base::Time visit_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(1000));
+  const std::u16string page_title = u"Example Title";
+
+  history->AddPage(visited_url, visit_time, /*context_id=*/0,
+                   /*nav_entry_id=*/0, GURL(), history::RedirectList(),
+                   ui::PAGE_TRANSITION_LINK, history::SOURCE_BROWSED,
+                   VisitResponseCodeCategory::kNot404,
+                   /*did_replace_entry=*/false);
+  history->SetPageTitle(visited_url, page_title);
+
+  const base::Time creation_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(5000));
+  journeys::JourneyRow journey_row(
+      "test_journey", "Example Journey", creation_time,
+      /*emoji=*/std::nullopt, /*overview=*/std::nullopt,
+      /*short_overview=*/std::nullopt,
+      /*history_entries=*/{journeys::JourneyHistoryEntry(visit_time)});
+
+  const base::Time unvisited_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(9999));
+  journeys::JourneyRow unresolved_journey_row(
+      "unresolved_journey", "Unresolved Journey", creation_time,
+      /*emoji=*/std::nullopt, /*overview=*/std::nullopt,
+      /*short_overview=*/std::nullopt,
+      /*history_entries=*/{journeys::JourneyHistoryEntry(unvisited_time)});
+
+  history->ScheduleDBTask(
+      FROM_HERE,
+      std::make_unique<AddJourneysDBTask>(std::vector<journeys::JourneyRow>{
+          journey_row, unresolved_journey_row}),
+      &tracker_);
+
+  {
+    base::test::TestFuture<std::optional<journeys::Journey>> future;
+    history->GetJourney("test_journey", future.GetCallback(), &tracker_);
+    journeys::Journey expected_journey(
+        "test_journey", "Example Journey", creation_time,
+        /*emoji=*/std::nullopt, /*overview=*/std::nullopt,
+        /*short_overview=*/std::nullopt,
+        /*visits=*/
+        {journeys::JourneyVisit(visited_url, page_title, visit_time,
+                                /*is_foreign=*/false)});
+    EXPECT_THAT(future.Take(), testing::Optional(expected_journey));
+  }
+
+  // A journey with an unresolvable visit timestamp is not returned.
+  {
+    base::test::TestFuture<std::optional<journeys::Journey>> future;
+    history->GetJourney("unresolved_journey", future.GetCallback(), &tracker_);
+    EXPECT_EQ(future.Take(), std::nullopt);
+  }
+}
+
+TEST_F(HistoryServiceTest, GetUnresolvableJourneysCountForFishfood) {
+  HistoryService* history = history_service_.get();
+  ASSERT_TRUE(history);
+
+  const GURL visited_url("https://www.example.com/test");
+  const base::Time visit_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(1000));
+  history->AddPage(visited_url, visit_time, /*context_id=*/0,
+                   /*nav_entry_id=*/0, GURL(), history::RedirectList(),
+                   ui::PAGE_TRANSITION_LINK, history::SOURCE_BROWSED,
+                   VisitResponseCodeCategory::kNot404,
+                   /*did_replace_entry=*/false);
+
+  const base::Time creation_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(5000));
+  journeys::JourneyRow resolved_journey_row(
+      "resolved_journey", "Resolved Journey", creation_time,
+      /*emoji=*/std::nullopt, /*overview=*/std::nullopt,
+      /*short_overview=*/std::nullopt,
+      /*history_entries=*/{journeys::JourneyHistoryEntry(visit_time)});
+
+  // A journey whose visit timestamp has no matching local visit.
+  const base::Time unvisited_time =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(9999));
+  journeys::JourneyRow unresolved_journey_row(
+      "unresolved_journey", "Unresolved Journey", creation_time,
+      /*emoji=*/std::nullopt, /*overview=*/std::nullopt,
+      /*short_overview=*/std::nullopt,
+      /*history_entries=*/{journeys::JourneyHistoryEntry(unvisited_time)});
+
+  history->ScheduleDBTask(
+      FROM_HERE,
+      std::make_unique<AddJourneysDBTask>(std::vector<journeys::JourneyRow>{
+          resolved_journey_row, unresolved_journey_row}),
+      &tracker_);
+
+  base::test::TestFuture<size_t> future;
+  history->GetUnresolvableJourneysCountForFishfood(future.GetCallback(),
+                                                   &tracker_);
+  EXPECT_EQ(future.Take(), 1u);
+}
+
+namespace {
+
+class NonAddableChromeUrlHistoryClient : public HistoryClient {
+ public:
+  void OnHistoryServiceCreated(HistoryService* history_service) override {}
+  void Shutdown() override {}
+  CanAddURLCallback GetThreadSafeCanAddURLCallback() const override {
+    return base::BindRepeating([](const GURL& url) {
+      return url.is_valid() && !url.SchemeIs("chrome") &&
+             !url.SchemeIs(url::kAboutScheme);
+    });
+  }
+  void NotifyProfileError(sql::InitStatus init_status,
+                          const std::string& diagnostics) override {}
+  std::unique_ptr<HistoryBackendClient> CreateBackendClient() override {
+    return nullptr;
+  }
+  void UpdateBookmarkLastUsedTime(int64_t bookmark_node_id,
+                                  base::Time time) override {}
+};
+
+}  // namespace
+
+TEST_F(HistoryServiceTest, NonAddableUrlsShortCircuitedInVisitAndFaviconApis) {
+  CleanupHistoryService();
+
+  base::test::ScopedFeatureList feature_list(kDeferHistoryBackendInit);
+
+  history_service_ = std::make_unique<history::HistoryService>(
+      std::make_unique<NonAddableChromeUrlHistoryClient>(), nullptr, nullptr,
+      nullptr);
+  history_service_->Init(TestHistoryDatabaseParamsForPath(history_dir_));
+  ASSERT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+
+  const GURL source_url("https://example.com/source");
+  const GURL addable_dest("https://example.com/dest");
+  const GURL non_addable_dest("chrome://newtab/");
+  const GURL icon_url("https://example.com/favicon.ico");
+  const std::array<GURL, 3> kNonAddableUrls = {GURL(), non_addable_dest,
+                                               GURL("about:blank")};
+
+  for (const GURL& url : kNonAddableUrls) {
+    history_service_->SetPageTitle(url, u"title");
+    history_service_->UpdateWithPageEndTime(0, 0, url, base::Time::Now());
+    history_service_->SetPageLanguageForVisit(0, 0, url, "en");
+    history_service_->SetPasswordStateForVisit(
+        0, 0, url, VisitContentAnnotations::PasswordState::kHasPasswordField);
+    SetFaviconsOutOfDateForPage(url);
+    CloneFaviconMappingsForPages(url, {favicon_base::IconType::kFavicon},
+                                 {addable_dest});
+    CloneFaviconMappingsForPages(source_url, {favicon_base::IconType::kFavicon},
+                                 {url});
+
+    base::test::TestFuture<QueryURLResult> query_url_future;
+    history_service_->QueryURL(url, query_url_future.GetCallback(), &tracker_);
+    base::test::TestFuture<QueryURLAndVisitsResult> query_visits_future;
+    history_service_->QueryURLAndVisits(url, VisitQuery404sPolicy::kInclude404s,
+                                        query_visits_future.GetCallback(),
+                                        &tracker_);
+    base::test::TestFuture<QueryURLAndVisitsResult> recent_visits_future;
+    history_service_->GetMostRecentVisitsForGurl(
+        url, 5, VisitQuery404sPolicy::kInclude404s,
+        recent_visits_future.GetCallback(), &tracker_);
+    base::test::TestFuture<std::vector<favicon_base::FaviconRawBitmapResult>>
+        favicons_future;
+    GetFaviconsForURL(
+        url, {favicon_base::IconType::kFavicon}, {16},
+        /*fallback_to_host=*/true,
+        favicons_future.GetCallback<
+            const std::vector<favicon_base::FaviconRawBitmapResult>&>());
+    base::test::TestFuture<favicon_base::FaviconRawBitmapResult>
+        largest_favicon_future;
+    const std::vector<favicon_base::IconTypeSet> icon_types = {
+        {favicon_base::IconType::kFavicon}};
+    GetLargestFaviconForURL(
+        url, icon_types, 16,
+        largest_favicon_future
+            .GetCallback<const favicon_base::FaviconRawBitmapResult&>());
+
+    // None of the calls for non-addable URLs should schedule backend tasks or
+    // trigger deferred `HistoryBackend` initialization.
+    EXPECT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+
+    EXPECT_FALSE(query_url_future.Get().success);
+    EXPECT_EQ(0, query_url_future.Get().row.id());
+    EXPECT_FALSE(query_visits_future.Get().success);
+    EXPECT_EQ(0, query_visits_future.Get().row.id());
+    EXPECT_TRUE(query_visits_future.Get().visits.empty());
+    EXPECT_FALSE(recent_visits_future.Get().success);
+    EXPECT_EQ(0, recent_visits_future.Get().row.id());
+    EXPECT_TRUE(recent_visits_future.Get().visits.empty());
+    EXPECT_TRUE(favicons_future.Get().empty());
+    EXPECT_FALSE(largest_favicon_future.Get().is_valid());
+  }
+
+  // Verify `CloneFaviconMappingsForPages()` filters out non-addable destination
+  // URLs while preserving addable ones.
+  std::set<GURL> changed_page_urls;
+  base::CallbackListSubscription subscription =
+      history_service_->AddFaviconsChangedCallback(base::BindRepeating(
+          [](std::set<GURL>* out_urls, const std::set<GURL>& page_urls,
+             const GURL& icon_url) {
+            out_urls->insert(page_urls.begin(), page_urls.end());
+          },
+          &changed_page_urls));
+
+  auto bitmap_data =
+      base::MakeRefCounted<base::RefCountedBytes>(std::vector<uint8_t>{1, 2});
+  MergeFavicon(source_url, icon_url, favicon_base::IconType::kFavicon,
+               bitmap_data, gfx::Size(16, 16));
+  CloneFaviconMappingsForPages(source_url, {favicon_base::IconType::kFavicon},
+                               {addable_dest, non_addable_dest});
+  EXPECT_TRUE(history_service_->is_backend_init_scheduled_for_testing());
+
+  base::test::TestFuture<std::vector<favicon_base::FaviconRawBitmapResult>>
+      addable_dest_future;
+  GetFaviconsForURL(
+      addable_dest, {favicon_base::IconType::kFavicon}, {16},
+      /*fallback_to_host=*/false,
+      addable_dest_future.GetCallback<
+          const std::vector<favicon_base::FaviconRawBitmapResult>&>());
+  EXPECT_FALSE(addable_dest_future.Get().empty());
+  EXPECT_THAT(changed_page_urls,
+              testing::UnorderedElementsAre(source_url, addable_dest));
 }
 
 // This class mocks the VisitDelegate in HistoryService to ensure that
@@ -1370,12 +1901,8 @@ class OrderingHistoryServiceTest : public HistoryServiceTest {
 
     // Set up the HistoryService.
     history_service_ = std::make_unique<history::HistoryService>(
-        nullptr, std::move(visit_delegate));
-    if (!history_service_->Init(
-            TestHistoryDatabaseParamsForPath(history_dir_))) {
-      history_service_.reset();
-      ADD_FAILURE();
-    }
+        nullptr, std::move(visit_delegate), nullptr, nullptr);
+    history_service_->Init(TestHistoryDatabaseParamsForPath(history_dir_));
   }
 
   base::RunLoop run_loop_;
@@ -1386,7 +1913,6 @@ TEST_F(OrderingHistoryServiceTest, EnsureCorrectOrder) {
   // Create the components required for our visited link.
   const GURL frame_url("https://local1.url");
   const GURL top_level_url("https://local2.url");
-  const GURL server_redirect_url("http://ads.google.com");
   const GURL client_redirect_url("http://google.com");
   base::Time visit_time = base::Time::Now() - base::Days(1);
   const ContextID context_id1 = 1;
@@ -1406,14 +1932,15 @@ TEST_F(OrderingHistoryServiceTest, EnsureCorrectOrder) {
   VisitRow deleted_visit_row = VisitRow();
   deleted_visit_row.visit_time = visit_time;
   DeletedVisit deleted_visit(deleted_visit_row, deleted_visited_link);
-  std::vector<DeletedVisit> deleted_visits = {deleted_visit};
 
   // Prepare a mock `AddPage` request for the VisitedLink.
   HistoryAddPageArgs request(
       client_redirect_url, base::Time::Now() - base::Seconds(1), context_id1, 0,
-      std::nullopt, frame_url,
-      /*redirects=*/{}, ui::PAGE_TRANSITION_LINK, false, SOURCE_BROWSED, false,
-      true, /*is_ephemeral=*/false, std::nullopt, top_level_url);
+      std::nullopt, GURL(),
+      /*redirects=*/{}, ui::PAGE_TRANSITION_LINK, false, SOURCE_BROWSED,
+      VisitResponseCodeCategory::kNot404, false, true,
+      VisitContextEphemerality::kNotEphemeral, std::nullopt, top_level_url,
+      frame_url);
 
   // Simulate a user clicking on our VistedLink.
   history_service_->AddPage(request);
@@ -1435,6 +1962,103 @@ TEST_F(OrderingHistoryServiceTest, EnsureCorrectOrder) {
   ASSERT_TRUE(weak_visit_delegate_);
   EXPECT_TRUE(weak_visit_delegate_->visit_delegate_was_called());
   EXPECT_EQ(weak_visit_delegate_->get_added_links(), expected_links);
+}
+
+TEST_F(OrderingHistoryServiceTest, EnsureAddPageConstructsSelfLink) {
+  // HistoryAPI calls to chrome.history.addUrl() only provide a URL value.
+  const GURL link_url("http://google.com");
+
+  // Simulate an extension call to chrome.history.addUrl().
+  history_service_->AddPage(link_url, base::Time::Now(),
+                            history::SOURCE_EXTENSION);
+
+  // Check that the visit delegate is not called immediately.
+  ASSERT_TRUE(weak_visit_delegate_);
+  EXPECT_FALSE(weak_visit_delegate_->visit_delegate_was_called());
+
+  // Wait for the visit delegate to resolve.
+  run_loop_.Run();
+
+  // Construct a self-link: <link_url, link_url, link_url>.
+  VisitedLink self_link = {link_url, net::SchemefulSite(link_url),
+                           url::Origin::Create(link_url)};
+  std::vector<VisitedLink> expected_links = {self_link};
+
+  // Ensure that our VisitedLink has been added to the mock hashtable AND that
+  // link is a self-link.
+  ASSERT_TRUE(weak_visit_delegate_);
+  EXPECT_TRUE(weak_visit_delegate_->visit_delegate_was_called());
+  EXPECT_EQ(weak_visit_delegate_->get_added_links(), expected_links);
+}
+
+TEST_F(HistoryServiceTest, DeferredInitWithSyncControllerDelegate) {
+  // Tear down the default HistoryService created by SetUp().
+  CleanupHistoryService();
+
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(kDeferHistoryBackendInit);
+
+  history_service_ = std::make_unique<history::HistoryService>();
+  history_service_->Init(TestHistoryDatabaseParamsForPath(history_dir_));
+
+  // The backend init should not be scheduled yet because init is deferred.
+  EXPECT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+  EXPECT_FALSE(history_service_->backend_loaded());
+
+  // Getting the sync controller delegate should not cause backend init to be
+  // scheduled or run.
+  auto delegate = history_service_->GetHistorySyncControllerDelegate();
+  ASSERT_TRUE(delegate);
+  EXPECT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+  EXPECT_FALSE(history_service_->backend_loaded());
+
+  // Invoking a method on the delegate triggers the DelegateProvider on the
+  // backend sequence, which ensures the backend is initialized.
+  base::test::TestFuture<base::ListValue> future;
+  delegate->GetAllNodesForDebugging(future.GetCallback());
+  EXPECT_TRUE(future.Wait());
+
+  EXPECT_TRUE(history_service_->backend_loaded());
+}
+
+TEST_F(HistoryServiceTest, DeferredInitNotTriggeredByEarlyCallsAndShutdown) {
+  // Tear down the default HistoryService created by SetUp().
+  CleanupHistoryService();
+
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(kDeferHistoryBackendInit);
+
+  TestDeviceInfoTracker device_info_tracker;
+  TestLocalDeviceInfoProvider local_device_info_provider;
+  history_service_ = std::make_unique<history::HistoryService>(
+      nullptr, nullptr, &device_info_tracker, &local_device_info_provider);
+  history_service_->Init(TestHistoryDatabaseParamsForPath(history_dir_));
+
+  // Init() notifies device info and local device cache GUID, which should not
+  // cause backend init to be scheduled.
+  EXPECT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+  EXPECT_FALSE(history_service_->backend_loaded());
+
+  // In-memory early calls should also not trigger backend initialization.
+  history_service_->SetCanAddForeignVisitsToSegmentsOnBackend(true);
+  EXPECT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+
+  history_service_->SetSyncTransportState(
+      syncer::SyncService::TransportState::INITIALIZING);
+  EXPECT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+
+  history_service_->ClearCachedDataForContextID(0);
+  EXPECT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+
+  // Setting the destroy task and shutting down should also not trigger backend
+  // initialization.
+  base::RunLoop run_loop;
+  history_service_->SetOnBackendDestroyTask(run_loop.QuitClosure());
+  EXPECT_FALSE(history_service_->is_backend_init_scheduled_for_testing());
+
+  history_service_->Shutdown();
+  history_service_.reset();
+  run_loop.Run();
 }
 
 }  // namespace history

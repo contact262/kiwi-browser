@@ -8,10 +8,12 @@ import("//third_party/jni_zero/jni_zero.gni")
 android_library("java") {
   srcjar_deps = [ ":jni_headers" ]
   sources = [
+    "java/src/org/chromium/components/external_intents/ExternalIntentFilter.java",
     "java/src/org/chromium/components/external_intents/ExternalIntentsFeatures.java",
     "java/src/org/chromium/components/external_intents/ExternalIntentsSwitches.java",
     "java/src/org/chromium/components/external_intents/ExternalNavigationDelegate.java",
     "java/src/org/chromium/components/external_intents/ExternalNavigationHandler.java",
+    "java/src/org/chromium/components/external_intents/ExternalNavigationHelper.java",
     "java/src/org/chromium/components/external_intents/ExternalNavigationParams.java",
     "java/src/org/chromium/components/external_intents/InterceptNavigationDelegateClient.java",
     "java/src/org/chromium/components/external_intents/InterceptNavigationDelegateImpl.java",
@@ -29,7 +31,6 @@ android_library("java") {
     "//components/url_formatter/android:url_formatter_java",
     "//components/webapk/android/libs/client:java",
     "//content/public/android:content_java",
-    "//services/network/public/mojom:url_loader_base_java",
     "//third_party/androidx:androidx_annotation_annotation_java",
     "//third_party/androidx:androidx_appcompat_appcompat_java",
     "//third_party/blink/public/mojom:web_feature_mojo_bindings_java",
@@ -73,30 +74,26 @@ static_library("android") {
 android_library("unit_device_javatests") {
   testonly = true
 
-  sources = [
-    "javatests/src/org/chromium/components/external_intents/ExternalNavigationHandlerTest.java",
-    "javatests/src/org/chromium/components/external_intents/RedirectHandlerTest.java",
-  ]
+  sources = [ "javatests/src/org/chromium/components/external_intents/ExternalNavigationHandlerTest.java" ]
   deps = [
     ":java",
     "//base:base_java",
     "//base:base_java_test_support",
     "//content/public/android:content_java",
     "//content/public/test/android:content_java_test_support",
+    "//services/network/public/mojom:url_loader_base_java",
     "//third_party/android_sdk:android_test_mock_java",
     "//third_party/androidx:androidx_appcompat_appcompat_java",
     "//third_party/androidx:androidx_browser_browser_java",
     "//third_party/androidx:androidx_core_core_java",
     "//third_party/androidx:androidx_test_monitor_java",
     "//third_party/androidx:androidx_test_runner_java",
-    "//third_party/hamcrest:hamcrest_core_java",
-    "//third_party/hamcrest:hamcrest_library_java",
+    "//third_party/google-truth:google_truth_java",
     "//third_party/junit",
     "//third_party/mockito:mockito_java",
     "//ui/android:ui_java",
     "//ui/android:ui_java_test_support",
     "//url:gurl_java",
-    "//url:gurl_junit_test_support",
   ]
 }
 
@@ -127,7 +124,7 @@ source_set("test_support") {
   deps = [
     ":test_support_java_jni_headers",
     "//base",
-    "//content/public/browser:browser",
+    "//content/public/browser",
   ]
 }
 
@@ -135,4 +132,20 @@ generate_jni("test_support_java_jni_headers") {
   testonly = true
 
   sources = [ "javatests/src/org/chromium/components/external_intents/TestChildFrameNavigationObserver.java" ]
+}
+
+robolectric_library("junit") {
+  sources = [
+    "junit/src/org/chromium/components/external_intents/ExternalIntentFilterTest.java",
+    "junit/src/org/chromium/components/external_intents/RedirectHandlerTest.java",
+  ]
+  deps = [
+    ":java",
+    "//base:base_java",
+    "//base:base_java_test_support",
+    "//base:base_junit_test_support",
+    "//third_party/junit",
+    "//ui/android:ui_java",
+    "//ui/base:ui_base_types_java",
+  ]
 }

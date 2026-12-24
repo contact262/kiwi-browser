@@ -33,6 +33,7 @@
 #include <memory>
 #include <optional>
 
+#include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/time/time.h"
 #include "base/unguessable_token.h"
@@ -41,14 +42,13 @@
 #include "mojo/public/cpp/bindings/shared_remote.h"
 #include "net/storage_access_api/status.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "third_party/blink/public/common/fenced_frame/redacted_fenced_frame_config.h"
 #include "third_party/blink/public/common/frame/view_transition_state.h"
 #include "third_party/blink/public/common/loader/loading_behavior_flag.h"
 #include "third_party/blink/public/common/permissions_policy/document_policy.h"
-#include "third_party/blink/public/common/permissions_policy/permissions_policy.h"
 #include "third_party/blink/public/common/scheduler/task_attribution_id.h"
 #include "third_party/blink/public/common/subresource_load_metrics.h"
-#include "third_party/blink/public/mojom/fenced_frame/fenced_frame.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/triggering_event_info.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/loader/content_security_notifier.mojom-blink.h"
 #include "third_party/blink/public/mojom/loader/mhtml_load_result.mojom-blink-forward.h"
@@ -70,7 +70,7 @@
 #include "third_party/blink/public/web/web_navigation_type.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/dom/weak_identifier_map.h"
-#include "third_party/blink/renderer/core/frame/dactyloscoper.h"
+#include "third_party/blink/renderer/core/execution_context/agent_cluster_key.h"
 #include "third_party/blink/renderer/core/frame/frame_types.h"
 #include "third_party/blink/renderer/core/frame/policy_container.h"
 #include "third_party/blink/renderer/core/frame/use_counter_impl.h"
@@ -82,8 +82,10 @@
 #include "third_party/blink/renderer/core/page/viewport_description.h"
 #include "third_party/blink/renderer/core/permissions_policy/policy_helper.h"
 #include "third_party/blink/renderer/core/speculation_rules/speculation_rule_set.h"
+#include "third_party/blink/renderer/core/timing/performance_timeline_entry_id_generator.h"
 #include "third_party/blink/renderer/platform/bindings/source_location.h"
 #include "third_party/blink/renderer/platform/exported/wrapped_resource_response.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/loader/fetch/client_hints_preferences.h"
 #include "third_party/blink/renderer/platform/loader/fetch/code_cache_host.h"
@@ -113,7 +115,6 @@ class Element;
 class Frame;
 class FrameLoader;
 class HistoryItem;
-class LocalDOMWindow;
 class LocalFrame;
 class LocalFrameClient;
 class MHTMLArchive;
@@ -126,10 +127,6 @@ struct JavaScriptFrameworkDetectionResult;
 namespace mojom {
 enum class CommitResult : int32_t;
 }  // namespace mojom
-
-namespace {
-struct SameSizeAsDocumentLoader;
-}  // namespace
 
 enum class FirePopstate { kYes, kNo };
 
@@ -217,10 +214,8 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
           code_cache_host,
       CrossVariantMojoRemote<mojom::blink::CodeCacheHostInterfaceBase>
           code_cache_host_for_background) override;
-  WebString OriginCalculationDebugInfo() const override {
-    return origin_calculation_debug_info_;
-  }
   bool HasLoadedNonInitialEmptyDocument() const override;
+  bool IsForDiscard() const override;
 
   MHTMLArchive* Archive() const { return archive_.Get(); }
 
@@ -246,17 +241,20 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
       const JavaScriptFrameworkDetectionResult&);
 
   // https://html.spec.whatwg.org/multipage/history.html#url-and-history-update-steps
-  void RunURLAndHistoryUpdateSteps(const KURL&,
-                                   HistoryItem*,
-                                   mojom::blink::SameDocumentNavigationType,
-                                   scoped_refptr<SerializedScriptValue>,
-                                   WebFrameLoadType,
-                                   FirePopstate,
-                                   bool is_browser_initiated = false,
-                                   bool is_synchronously_committed = true,
-                                   std::optional<scheduler::TaskAttributionId>
-                                       soft_navigation_heuristics_task_id =
-                                           std::nullopt);
+  void RunURLAndHistoryUpdateSteps(
+      const KURL&,
+      HistoryItem*,
+      mojom::blink::SameDocumentNavigationType,
+      scoped_refptr<SerializedScriptValue>,
+      WebFrameLoadType,
+      FirePopstate,
+      bool should_skip_screenshot,
+      UserNavigationInvolvement involvement,
+      PerformanceTimelineEntryIdInfo interaction_id =
+          PerformanceTimelineEntryIdInfo::kNone,
+      bool is_browser_initiated = false,
+      bool is_synchronously_committed = true,
+      const SecurityOrigin* initiator_origin = nullptr);
 
   // |is_synchronously_committed| is described in comment for
   // CommitSameDocumentNavigation.
@@ -270,8 +268,12 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
       const SecurityOrigin* initiator_origin,
       bool is_browser_initiated,
       bool is_synchronously_committed,
-      std::optional<scheduler::TaskAttributionId>
-          soft_navigation_heuristics_task_id);
+      bool has_transient_user_activation,
+      UserNavigationInvolvement involvement,
+      bool has_ua_visual_transition,
+      bool should_skip_screenshot,
+      PerformanceTimelineEntryIdInfo interaction_id =
+          PerformanceTimelineEntryIdInfo::kNone);
 
   const ResourceResponse& GetResponse() const { return response_; }
 
@@ -294,11 +296,18 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   void StartLoading();
   void StopLoading();
 
-  // CommitNavigation() does the work of creating a Document and
-  // DocumentParser, as well as creating a new LocalDOMWindow if needed. It also
-  // initializes a bunch of state on the Document (e.g., the state based on
-  // response headers).
+  void InheritXsltUseCountersFrom(DocumentLoader* other);
+
+  // CommitNavigation() does the work of creating a Document, as well as
+  // creating a new LocalDOMWindow if needed. It initializes state on the
+  // Document (e.g., the state based on response headers) and notifies the
+  // client/browser of the commit.
   void CommitNavigation();
+
+  // Creates the DocumentParser and starts loading the committed response body.
+  // Called by FrameLoader after CommitDocumentLoader() finishes and frame
+  // navigations are re-enabled.
+  void StartLoadingResponse();
 
   // Called when the browser process has asked this renderer process to commit a
   // same document navigation in that frame. Returns false if the navigation
@@ -322,8 +331,8 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
       mojom::blink::TriggeringEventInfo,
       bool is_browser_initiated,
       bool has_ua_visual_transition,
-      std::optional<scheduler::TaskAttributionId>
-          soft_navigation_heuristics_task_id);
+      std::optional<scheduler::TaskAttributionId> task_state_id,
+      bool should_skip_screenshot);
 
   void SetDefersLoading(LoaderFreezeMode);
 
@@ -384,6 +393,10 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
     return last_navigation_had_trusted_initiator_;
   }
 
+  bool TextFragmentTokenHadTrustedInitiator() const {
+    return text_fragment_token_had_trusted_initiator_;
+  }
+
   // Called when the URL needs to be updated due to a document.open() call.
   void DidOpenDocumentInputStream(const KURL& url);
 
@@ -416,6 +429,18 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   // to ensure the token can only be used to invoke a single text fragment.
   bool ConsumeTextFragmentToken();
 
+  // Returns the text fragment to scroll to and clears it.
+  String TakeInternalScrollToTextFragment();
+
+  bool HasInternalScrollToTextFragment() const {
+    return !internal_scroll_to_text_fragment_.IsNull();
+  }
+
+  // For testing purposes.
+  void SetInternalScrollToTextFragment(const String& text_fragment) {
+    internal_scroll_to_text_fragment_ = text_fragment;
+  }
+
   // Notifies that the prerendering document this loader is working for is
   // activated.
   void NotifyPrerenderingDocumentActivated(
@@ -425,9 +450,23 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   scoped_refptr<BackgroundCodeCacheHost> CreateBackgroundCodeCacheHost();
   static void DisableCodeCacheForTesting();
 
-  mojo::PendingRemote<mojom::blink::CodeCacheHost> CreateWorkerCodeCacheHost();
+  // This method is used for workers and iframes loaded without navigation.
+  mojo::PendingRemote<mojom::blink::CodeCacheHost> CreateCodeCacheHost();
 
   HashMap<KURL, EarlyHintsPreloadEntry> GetEarlyHintsPreloadedResources();
+
+  // An origin preconnected to via an Early Hints response, for the
+  // SpeculationMeasurement API. `early_hint` is true if the preconnect came
+  // from a 103 Early Hints response, false if from a `Link: rel=preconnect`
+  // header on the final navigation response. The crossorigin attribute is
+  // converted to a CrossOriginAttributeValue when recorded on the fetcher.
+  struct Preconnect {
+    KURL url;
+    network::mojom::CrossOriginAttribute cross_origin =
+        network::mojom::CrossOriginAttribute::kUnspecified;
+    bool early_hint = false;
+  };
+  const Vector<Preconnect>& GetPreconnects() const { return preconnects_; }
 
   const std::optional<Vector<KURL>>& AdAuctionComponents() const {
     return ad_auction_components_;
@@ -482,12 +521,20 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   void UpdateSubresourceLoadMetrics(
       const SubresourceLoadMetrics& subresource_load_metrics);
 
-  const AtomicString& GetCookieDeprecationLabel() const {
-    return cookie_deprecation_label_;
-  }
-
   // Gets the content settings for the current {frame, navigation commit} tuple.
   const mojom::RendererContentSettingsPtr& GetContentSettings();
+
+  void ReportTotalTakenTimeToUpdateSubresourceLoadMetrics();
+
+  mojom::blink::ScriptInjectionPolicy GetScriptInjectionPolicy() const {
+    return script_injection_policy_;
+  }
+  void SetScriptInjectionPolicyForTesting(
+      mojom::blink::ScriptInjectionPolicy script_injection_policy) {
+    script_injection_policy_ = script_injection_policy;
+  }
+
+  bool IsInCommitDataForTesting() const { return in_commit_data_; }
 
  protected:
   // Based on its MIME type, if the main document's response corresponds to an
@@ -517,7 +564,6 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   Member<MHTMLArchive> archive_;
 
  private:
-  friend struct SameSizeAsDocumentLoader;
   class BodyData;
   class EncodedBodyData;
 
@@ -552,9 +598,11 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
       bool is_browser_initiated,
       bool is_synchronously_committed,
       mojom::blink::TriggeringEventInfo,
-      std::optional<scheduler::TaskAttributionId>
-          soft_navigation_heuristics_task_id,
-      bool has_ua_visual_transition);
+      UserNavigationInvolvement involvement,
+      bool has_ua_visual_transition,
+      bool should_skip_screenshot,
+      PerformanceTimelineEntryIdInfo interaction_id =
+          PerformanceTimelineEntryIdInfo::kNone);
 
   // Use these method only where it's guaranteed that |m_frame| hasn't been
   // cleared.
@@ -570,12 +618,11 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   DocumentPolicy::ParsedDocumentPolicy CreateDocumentPolicy();
 
   void StartLoadingInternal();
-  void StartLoadingResponse();
   void FinishedLoading(base::TimeTicks finish_time);
 
   // Process a redirect to update the redirect chain, current URL, referrer,
   // etc.
-  void HandleRedirect(WebNavigationParams::RedirectInfo& redirect);
+  void HandleRedirect(const WebNavigationParams::RedirectInfo& redirect);
   void HandleResponse();
 
   void InitializeEmptyResponse();
@@ -600,7 +647,7 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   ProcessBackgroundDataCallback TakeProcessBackgroundDataCallback() override;
 
   void ApplyClientHintsConfig(
-      const WebVector<network::mojom::WebClientHintsType>&
+      const std::vector<network::mojom::WebClientHintsType>&
           enabled_client_hints);
 
   // If the page was loaded from a signed exchange which has "allowed-alt-sxg"
@@ -646,8 +693,10 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   // conversion.
   std::unique_ptr<PolicyContainer> policy_container_;
 
-  // The permissions policy to be applied to the window at initialization time.
-  const std::optional<ParsedPermissionsPolicy> initial_permissions_policy_;
+  // The permissions policy to be applied to the window at initialization time,
+  // after merging it with headers.
+  const std::optional<Vector<IsolatedAppPermissionPolicyEntry>>
+      isolated_app_policy_;
 
   // These fields are copied from WebNavigationParams, see there for definition.
   DocumentToken token_;
@@ -666,6 +715,7 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   const std::optional<blink::mojom::FetchCacheMode> force_fetch_cache_mode_;
   const FramePolicy frame_policy_;
   std::optional<uint64_t> visited_link_salt_;
+  InitiatorStateToken initiator_state_token_;
 
   Member<LocalFrame> frame_;
 
@@ -696,11 +746,6 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
       content_security_notifier_;
 
   const scoped_refptr<SecurityOrigin> origin_to_commit_;
-
-  // Information about how `origin_to_commit_` was calculated, to help debug if
-  // it differs from the origin calculated on the browser side.
-  // TODO(https://crbug.com/1220238): Remove this.
-  AtomicString origin_calculation_debug_info_;
 
   blink::BlinkStorageKey storage_key_;
 
@@ -753,6 +798,20 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   // current document or was browser-initiated.
   bool last_navigation_had_trusted_initiator_ = false;
 
+  // Secure-context-root bit (see
+  // `ContentBrowserClient::IsSecureContextRoot()`), applied to the
+  // window's SecurityContext.
+  bool is_secure_context_root_ = false;
+
+  // Whether the document may bind RestrictedDeviceBoundSessionManager, from
+  // the commit params. Applied to the LocalDOMWindow for every new document.
+  bool can_use_device_bound_session_js_api_ = false;
+
+  // Policy controlling script injection tracking and protections for this
+  // document.
+  mojom::blink::ScriptInjectionPolicy script_injection_policy_ =
+      mojom::blink::ScriptInjectionPolicy::kNone;
+
   // Whether this load request comes with a sticky user activation. For
   // prerendered pages, this is initially false but could be updated on
   // prerender page activation.
@@ -769,6 +828,14 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   // to invoke. This token may be instead consumed to pass this permission
   // through a redirect.
   bool has_text_fragment_token_ = false;
+
+  // If true, the navigation that produced the text fragment token was initiated
+  // from the same-origin as the document or was browser-initiated.
+  bool text_fragment_token_had_trusted_initiator_ = false;
+
+  // If set, the document should attempt to scroll this text fragment into view
+  // upon load, without highlighting it.
+  String internal_scroll_to_text_fragment_;
 
   // See WebNavigationParams for definition.
   const bool was_discarded_ = false;
@@ -795,7 +862,8 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   // report feature usage to UMA histograms per page load.
   UseCounterImpl use_counter_;
 
-  const base::TickClock* clock_;
+  raw_ptr<const base::TickClock, UnprotectedInRelease | DanglingUntriaged>
+      clock_;
 
   const Vector<mojom::blink::OriginTrialFeature>
       initiator_origin_trial_features_;
@@ -805,8 +873,8 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   // Whether the document can be scrolled on load
   bool navigation_scroll_allowed_ = true;
 
-  bool origin_agent_cluster_ = false;
-  bool origin_agent_cluster_left_as_default_ = true;
+  // The AgentClusterKey to use to select an Agent for the document.
+  AgentClusterKey agent_cluster_key_;
 
   // Whether this load request is from a cross-site navigation that swaps
   // BrowsingContextGroup.
@@ -816,8 +884,8 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   // the previously committed document did, and the navigation was same-site.
   bool should_have_sticky_user_activation_ = false;
 
-  WebVector<WebHistoryItem> navigation_api_back_entries_;
-  WebVector<WebHistoryItem> navigation_api_forward_entries_;
+  HeapVector<Member<HistoryItem>> navigation_api_back_entries_;
+  HeapVector<Member<HistoryItem>> navigation_api_forward_entries_;
   Member<HistoryItem> navigation_api_previous_entry_;
 
   // This is the interface that handles generated code cache
@@ -827,6 +895,7 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
       pending_code_cache_host_for_background_;
 
   HashMap<KURL, EarlyHintsPreloadEntry> early_hints_preloaded_resources_;
+  Vector<Preconnect> preconnects_;
 
   // If this is a navigation to fenced frame from an interest group auction,
   // contains URNs to the ad components returned by the winning bid. Null,
@@ -834,9 +903,6 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   std::optional<Vector<KURL>> ad_auction_components_;
 
   std::unique_ptr<ExtraData> extra_data_;
-
-  // Reduced accept language for top-level frame.
-  const AtomicString reduced_accept_language_;
 
   const network::mojom::NavigationDeliveryType navigation_delivery_type_;
 
@@ -856,17 +922,12 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
 
   // Indicates which browsing context group this frame belongs to. It is only
   // set for a main frame committing in another browsing context group.
-  const std::optional<BrowsingContextGroupInfo> browsing_context_group_info_;
+  const std::optional<base::UnguessableToken> browsing_context_group_token_;
 
   // Runtime feature state override is applied to the document. They are applied
   // before JavaScript context creation (i.e. CreateParserPostCommit).
   const base::flat_map<mojom::blink::RuntimeFeature, bool>
       modified_runtime_features_;
-
-  // The cookie deprecation label for cookie deprecation facilitated testing.
-  // Will be used in
-  // //third_party/blink/renderer/modules/cookie_deprecation_label.
-  const AtomicString cookie_deprecation_label_;
 
   // Renderer-enforced content settings are stored on a per-document basis.
   mojom::RendererContentSettingsPtr content_settings_;
@@ -882,6 +943,34 @@ class CORE_EXPORT DocumentLoader : public GarbageCollected<DocumentLoader>,
   std::optional<
       HashMap<mojom::blink::PermissionName, mojom::blink::PermissionStatus>>
       initial_permission_statuses_;
+
+  // When this is set to true, the navigation must create a new document
+  // sequence number to avoid appearing as a same-document navigation, even if
+  // the URL seems like a match. This matters for cross-origin navigations
+  // (apart from error pages with the same precursor origin).
+  bool force_new_document_sequence_number_ = false;
+
+  // Stores the total time taken by `UpdateSubresourceLoadMetrics()` for the
+  // measurement purpose.
+  base::TimeDelta total_taken_time_to_update_subresource_load_metrics_;
+
+  // Special case for same-document navigations initiated by a cross-origin
+  // frame: When a same-document navigation occurs in an iframe, we call
+  // FrameOwner::DispatchLoad() to fire a load event on the iframe that is
+  // embedding this frame. The parent frame containing that iframe might be
+  // cross-origin, and therefore shouldn't know whether the navigation was
+  // same-document or cross-document. We therefore schedule the DispatchLoad
+  // on a timer, which allows us to coalesce repeated same-document navigations
+  // into a single DispatchLoad, emulating the behavior of repeated
+  // cross-document navigations that will cancel each other if one doesn't have
+  // time to finish before the next one begins.
+  TaskHandle cross_origin_parent_load_event_task_;
+
+  // Token used to derive a consistent opaque origin for the initial empty
+  // document of a newly created sandboxed frame or window. Non-null only
+  // when committing the initial empty document with the `kOrigin` sandbox
+  // flag set, null for all cross-document navigations.
+  std::unique_ptr<base::UnguessableToken> sandbox_origin_token_;
 };
 
 DECLARE_WEAK_IDENTIFIER_MAP(DocumentLoader);

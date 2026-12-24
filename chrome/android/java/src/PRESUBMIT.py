@@ -17,19 +17,20 @@ This presubmit checks for the following:
 import re
 
 NEW_NOTIFICATION_BUILDER_RE = re.compile(
-    r'\bnew\sNotification(Compat)?\.Builder\b')
+  r'\bnew\sNotification(Compat)?\.Builder\b'
+)
 
 IMPORT_APP_COMPAT_ALERTDIALOG_RE = re.compile(
-    r'\bimport\sandroid\.support\.v7\.app\.AlertDialog;')
+  r'\bimport\sandroid\.support\.v7\.app\.AlertDialog;'
+)
 
 NEW_COMPATIBLE_ALERTDIALOG_BUILDER_RE = re.compile(
-    r'\bnew\s+(UiUtils\s*\.)?CompatibleAlertDialogBuilder\b')
-
-NEW_ALERTDIALOG_BUILDER_RE = re.compile(
-    r'\bnew\sAlertDialog\.Builder\b')
+  r'\bnew\s+(UiUtils\s*\.)?CompatibleAlertDialogBuilder\b'
+)
 
 SPLIT_COMPAT_UTILS_IMPL_NAME_RE = re.compile(
-    r'\bBundleUtils\.getIdentifierName\(\s*[^\s"]')
+  r'\bBundleUtils\.getIdentifierName\(\s*[^\s"]'
+)
 
 COMMENT_RE = re.compile(r'^\s*(//|/\*|\*)')
 
@@ -48,7 +49,6 @@ def _CommonChecks(input_api, output_api):
   """Checks common to both upload and commit."""
   result = []
   result.extend(_CheckNotificationConstructors(input_api, output_api))
-  result.extend(_CheckAlertDialogBuilder(input_api, output_api))
   result.extend(_CheckCompatibleAlertDialogBuilder(input_api, output_api))
   result.extend(_CheckBundleUtilsIdentifierName(input_api, output_api))
   # Add more checks here
@@ -57,10 +57,8 @@ def _CommonChecks(input_api, output_api):
 
 def _CheckNotificationConstructors(input_api, output_api):
   files_to_skip = (
-      'chrome/android/java/src/org/chromium/chrome/browser/notifications/'
-      'ChromeNotificationWrapperBuilder.java',
-      'chrome/android/java/src/org/chromium/chrome/browser/notifications/'
-      'ChromeNotificationWrapperCompatBuilder.java'
+    'chrome/android/java/src/org/chromium/chrome/browser/notifications/'
+    'ChromeNotificationWrapperBuilder.java',
   )
   error_msg = '''
   Android Notification Construction Check failed:
@@ -71,100 +69,26 @@ def _CheckNotificationConstructors(input_api, output_api):
   NotificationWrapperBuilderFactory.createNotificationWrapperBuilder instead,
   specifying a channel for use on Android O.
 
-  See https://crbug.com/678670 for more information.
+  See https://crbug.com/40500223 for more information.
   '''
-  return _CheckReIgnoreComment(input_api, output_api, error_msg, files_to_skip,
-                               NEW_NOTIFICATION_BUILDER_RE)
-
-
-def _CheckAlertDialogBuilder(input_api, output_api):
-  # In general, preference and FRE related UIs are not relevant to VR mode.
-  files_to_skip = (
-      BROWSER_ROOT + 'autofill/prefeditor/EditorDialog.java',
-      BROWSER_ROOT + 'browserservices/ClearDataDialogActivity.java',
-      BROWSER_ROOT + 'browsing_data/ConfirmImportantSitesDialogFragment.java',
-      BROWSER_ROOT + 'browsing_data/OtherFormsOfHistoryDialogFragment.java',
-      BROWSER_ROOT + 'dom_distiller/DistilledPagePrefsView.java',
-      BROWSER_ROOT + 'dom_distiller/DomDistillerUiUtils.java',
-      BROWSER_ROOT + 'download/OMADownloadHandler.java',
-      BROWSER_ROOT + 'init/LaunchFailedActivity.java',
-      BROWSER_ROOT + 'password_manager/AccountChooserDialog.java',
-      BROWSER_ROOT + 'password_manager/AutoSigninFirstRunDialog.java',
-      # TODO(crbug.com/40945893): Tentatively suppressed.
-      (BROWSER_ROOT +
-       'password_manager/settings/ExportErrorDialogFragment.java'),
-      (BROWSER_ROOT +
-       'password_manager/settings/ExportWarningDialogFragment.java'),
-      (BROWSER_ROOT +
-       'password_manager/settings/ProgressBarDialogFragment.java'),
-      # end of https://crbug.com/1505284
-      BROWSER_ROOT + r'settings[\\\/].*',
-      BROWSER_ROOT + 'site_settings/AddExceptionPreference.java',
-      BROWSER_ROOT + 'site_settings/ChosenObjectSettings.java',
-      BROWSER_ROOT + 'site_settings/ManageSpaceActivity.java',
-      BROWSER_ROOT + 'site_settings/ManageSpaceActivity.java',
-      BROWSER_ROOT + 'site_settings/SingleCategorySettings.java',
-      BROWSER_ROOT + 'site_settings/SingleWebsiteSettings.java',
-      BROWSER_ROOT + 'sync/settings/ManageSyncSettings.java',
-      BROWSER_ROOT + 'sync/settings/SyncAndServicesSettings.java',
-      BROWSER_ROOT + 'sync/ui/PassphraseCreationDialogFragment.java',
-      BROWSER_ROOT + 'sync/ui/PassphraseDialogFragment.java',
-      BROWSER_ROOT + 'sync/ui/PassphraseTypeDialogFragment.java',
-      BROWSER_ROOT + 'webapps/WebApkOfflineDialog.java',
+  return _CheckReIgnoreComment(
+    input_api, output_api, error_msg, files_to_skip, NEW_NOTIFICATION_BUILDER_RE
   )
-  error_msg = '''
-  AlertDialog.Builder Check failed:
-  Your new code added one or more calls to the AlertDialog.Builder, listed
-  below.
-
-  We recommend you use ModalDialogProperties to show a dialog whenever possible
-  to support VR mode. You could only keep the AlertDialog if you are certain
-  that your new AlertDialog is not used in VR mode (e.g. pereference, FRE)
-
-  If you are in doubt, contact
-  //src/chrome/android/java/src/org/chromium/chrome/browser/vr/VR_JAVA_OWNERS
-  '''
-  error_files = []
-  result = _CheckReIgnoreComment(input_api, output_api, error_msg,
-                                 files_to_skip, NEW_ALERTDIALOG_BUILDER_RE,
-                                 error_files)
-
-  wrong_builder_errors = []
-  wrong_builder_error_msg = '''
-  Android Use of AppCompat AlertDialog.Builder Check failed:
-  Your new code added one or more calls to the AppCompat AlertDialog.Builder,
-  file listed below.
-
-  If you are keeping the new AppCompat AlertDialog.Builder, please use
-  CompatibleAlertDialogBuilder instead to work around support library issues.
-
-  See https://crbug.com/966101 for more information.
-  '''
-  for f in error_files:
-    contents = input_api.ReadFile(f)
-    if IMPORT_APP_COMPAT_ALERTDIALOG_RE.search(contents):
-      wrong_builder_errors.append('  %s' % (f.LocalPath()))
-  if wrong_builder_errors:
-    result.extend([output_api.PresubmitError(
-        wrong_builder_error_msg, wrong_builder_errors)])
-  return result
 
 
 def _CheckCompatibleAlertDialogBuilder(input_api, output_api):
   files_to_skip = (
-      BROWSER_ROOT + 'autofill/keyboard_accessory/'
-                     'AutofillKeyboardAccessoryBridge.java',
-      BROWSER_ROOT + 'dom_distiller/DistilledPagePrefsView.java',
-      BROWSER_ROOT + 'dom_distiller/DomDistillerUIUtils.java',
-      BROWSER_ROOT + 'download/DownloadController.java',
-      BROWSER_ROOT + 'download/OMADownloadHandler.java',
-      BROWSER_ROOT + 'externalnav/ExternalNavigationDelegateImpl.java',
-      BROWSER_ROOT + 'payments/AndroidPaymentApp.java',
-      BROWSER_ROOT + 'permissions/AndroidPermissionRequester.java',
-      BROWSER_ROOT + 'share/ShareDelegateImpl.java',
-      BROWSER_ROOT + 'util/AccessibilityUtil.java',
-      BROWSER_ROOT + 'webapps/AddToHomescreenDialog.java',
-      BROWSER_ROOT + 'webapps/WebappOfflineDialog.java',
+    BROWSER_ROOT + 'autofill/keyboard_accessory/'
+    'AutofillKeyboardAccessoryBridge.java',
+    BROWSER_ROOT + 'download/DownloadController.java',
+    BROWSER_ROOT + 'externalnav/ExternalNavigationDelegateImpl.java',
+    BROWSER_ROOT + 'payments/AndroidPaymentApp.java',
+    BROWSER_ROOT + 'permissions/AndroidPermissionRequester.java',
+    BROWSER_ROOT + 'reader_mode/DistilledPagePrefsView.java',
+    BROWSER_ROOT + 'share/ShareDelegateImpl.java',
+    BROWSER_ROOT + 'util/AccessibilityUtil.java',
+    BROWSER_ROOT + 'webapps/AddToHomescreenDialog.java',
+    BROWSER_ROOT + 'webapps/WebappOfflineDialog.java',
   )
   error_msg = '''
   Android Use of CompatibleAlertDialogBuilder Check failed:
@@ -178,8 +102,13 @@ def _CheckCompatibleAlertDialogBuilder(input_api, output_api):
   If you are in doubt, contact
   //src/chrome/android/java/src/org/chromium/chrome/browser/vr/VR_JAVA_OWNERS
   '''
-  return _CheckReIgnoreComment(input_api, output_api, error_msg, files_to_skip,
-                               NEW_COMPATIBLE_ALERTDIALOG_BUILDER_RE)
+  return _CheckReIgnoreComment(
+    input_api,
+    output_api,
+    error_msg,
+    files_to_skip,
+    NEW_COMPATIBLE_ALERTDIALOG_BUILDER_RE,
+  )
 
 
 def _CheckBundleUtilsIdentifierName(input_api, output_api):
@@ -188,29 +117,37 @@ def _CheckBundleUtilsIdentifierName(input_api, output_api):
   BundleUtils.getIdentifierName() must be called with a String literal,
   otherwise R8 may not correctly obfuscate the class name passed in.
   '''
-  return _CheckReIgnoreComment(input_api, output_api, error_msg, [],
-                               SPLIT_COMPAT_UTILS_IMPL_NAME_RE)
+  return _CheckReIgnoreComment(
+    input_api, output_api, error_msg, [], SPLIT_COMPAT_UTILS_IMPL_NAME_RE
+  )
 
 
-def _CheckReIgnoreComment(input_api, output_api, error_msg, files_to_skip,
-                          regular_expression, error_files=None):
+def _CheckReIgnoreComment(
+  input_api,
+  output_api,
+  error_msg,
+  files_to_skip,
+  regular_expression,
+  error_files=None,
+):
 
   def CheckLine(current_file, line_number, line, problems, error_files):
     """Returns a boolean whether the line contains an error."""
-    if (regular_expression.search(line) and not COMMENT_RE.search(line)):
+    if regular_expression.search(line) and not COMMENT_RE.search(line):
       if error_files is not None:
         error_files.append(current_file)
       problems.append(
-          '  %s:%d\n    \t%s' %
-          (current_file.LocalPath(), line_number, line.strip()))
+        '  %s:%d\n    \t%s'
+        % (current_file.LocalPath(), line_number, line.strip())
+      )
       return True
     return False
 
   problems = []
-  sources = lambda x: input_api.FilterSourceFile(
-      x, files_to_check=(r'.*\.java$',), files_to_skip=files_to_skip)
-  for f in input_api.AffectedFiles(include_deletes=False,
-                                   file_filter=sources):
+  sources = lambda x: input_api.FilterSourceFile(  # noqa: E731
+    x, files_to_check=(r'.*\.java$',), files_to_skip=files_to_skip
+  )
+  for f in input_api.AffectedFiles(include_deletes=False, file_filter=sources):
     previous_line = ''
     for line_number, line in enumerate(f.NewContents(), start=1):
       if not CheckLine(f, line_number, line, problems, error_files):

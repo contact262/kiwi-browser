@@ -14,11 +14,15 @@ import androidx.annotation.RequiresApi;
 import androidx.annotation.VisibleForTesting;
 
 import org.jni_zero.CalledByNative;
+import org.jni_zero.JniType;
+
+import org.chromium.build.annotations.NullMarked;
 
 import java.util.ArrayList;
 import java.util.Locale;
 
 /** This class provides the locale related methods. */
+@NullMarked
 public class LocaleUtils {
     /** Guards this class from being instantiated. */
     private LocaleUtils() {}
@@ -53,8 +57,8 @@ public class LocaleUtils {
     }
 
     /**
-     * @return a locale with updated language codes for Chromium, with translated modern language
-     *         codes used by Chromium.
+     * Returns a locale with updated language codes for Chromium, with translated modern language
+     * codes used by Chromium.
      */
     @VisibleForTesting
     public static Locale getUpdatedLocaleForChromium(Locale locale) {
@@ -86,8 +90,8 @@ public class LocaleUtils {
     }
 
     /**
-     * @return a locale with updated language codes for Android, from translated modern language
-     *         codes used by Chromium.
+     * Returns a locale with updated language codes for Android, from translated modern language
+     * codes used by Chromium.
      */
     @VisibleForTesting
     public static Locale getUpdatedLocaleForAndroid(Locale locale) {
@@ -169,37 +173,33 @@ public class LocaleUtils {
     }
 
     /**
-     * @return a language tag string that represents the default locale.
-     *         The language tag is well-formed IETF BCP 47 language tag with language and country
-     *         code.
+     * Returns a language tag string that represents the default locale. The language tag is
+     * well-formed IETF BCP 47 language tag with language and country code.
      */
     @CalledByNative
-    public static String getDefaultLocaleString() {
+    public static @JniType("std::string") String getDefaultLocaleString() {
         return toLanguageTag(Locale.getDefault());
     }
 
     /**
-     * @return a comma separated language tags string that represents a default locale or locales.
-     *         Each language tag is well-formed IETF BCP 47 language tag with language and country
-     *         code.
+     * Returns a comma separated language tags string that represents a default locale or locales.
+     * Each language tag is well-formed IETF BCP 47 language tag with language and country code.
      */
     @CalledByNative
-    public static String getDefaultLocaleListString() {
+    public static @JniType("std::string") String getDefaultLocaleListString() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             return toLanguageTags(LocaleList.getDefault());
         }
         return getDefaultLocaleString();
     }
 
-    /**
-     * @return The default country code set during install.
-     */
+    /** Returns the default country code set during install. */
     @CalledByNative
-    public static String getDefaultCountryCode() {
+    public static @JniType("std::string") String getDefaultCountryCode() {
         CommandLine commandLine = CommandLine.getInstance();
-        return commandLine.hasSwitch(BaseSwitches.DEFAULT_COUNTRY_CODE_AT_INSTALL)
-                ? commandLine.getSwitchValue(BaseSwitches.DEFAULT_COUNTRY_CODE_AT_INSTALL)
-                : Locale.getDefault().getCountry();
+        String commandLineSwitch =
+                commandLine.getSwitchValue(BaseSwitches.DEFAULT_COUNTRY_CODE_AT_INSTALL);
+        return commandLineSwitch != null ? commandLineSwitch : Locale.getDefault().getCountry();
     }
 
     /**

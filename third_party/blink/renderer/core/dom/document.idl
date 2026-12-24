@@ -35,8 +35,7 @@ typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
     [CallWith=Document] constructor();
     [SameObject] readonly attribute DOMImplementation implementation;
     [ImplementedAs=urlForBinding] readonly attribute USVString URL;
-    // FIXME: documentURI should not be nullable.
-    [ImplementedAs=urlForBinding] readonly attribute USVString? documentURI;
+    [ImplementedAs=urlForBinding] readonly attribute USVString documentURI;
     readonly attribute DOMString compatMode;
 
     readonly attribute DOMString characterSet;
@@ -58,7 +57,8 @@ typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
     [NewObject] Comment createComment(DOMString data);
     [NewObject, RaisesException] ProcessingInstruction createProcessingInstruction(DOMString target, DOMString data);
 
-    [NewObject, CEReactions, RaisesException] Node importNode(Node node, optional boolean deep = false);
+    [NewObject, CEReactions, RaisesException] Node importNode(Node node, optional (boolean or ImportNodeOptions) options = false);
+
     [RaisesException, CEReactions] Node adoptNode(Node node);
 
     [NewObject, RaisesException, MeasureAs=DocumentCreateAttribute] Attr createAttribute(DOMString localName);
@@ -81,11 +81,12 @@ typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
     // https://html.spec.whatwg.org/C/#the-document-object
 
     // https://github.com/whatwg/html/pull/9538
-    [CallWith=ExecutionContext,RaisesException,MeasureAs=ParseHTMLUnsafe] static Document parseHTMLUnsafe(HTMLString html);
+    [CallWith=ExecutionContext,RaisesException,MeasureAs=ParseHTMLUnsafe] static Document parseHTMLUnsafe((DOMString or TrustedHTML) html);
    // https://wicg.github.io/sanitizer-api/#sanitizer-api
     // TODO(356601280): Merge the two setHTMLUnsafe variants into one, once the
     //   different RuntimeEnabled flags are both perma-enabled.
-    [RuntimeEnabled=SanitizerAPI,RaisesException,CallWith=ExecutionContext,MeasureAs=ParseHTMLUnsafe,CEReactions] static Document parseHTMLUnsafe(HTMLString html, SetHTMLOptions options);
+    [RuntimeEnabled=SanitizerAPI,RaisesException,CallWith=ExecutionContext,MeasureAs=ParseHTMLUnsafe,CEReactions] static Document parseHTMLUnsafe((DOMString or TrustedHTML) html, ParseHTMLUnsafeOptions options);
+    [RuntimeEnabled=TrustedTypesCreateParserOptions,RaisesException,CallWith=ExecutionContext,MeasureAs=ParseHTMLUnsafe,CEReactions] static Document parseHTMLUnsafe((DOMString or TrustedHTML) html, TrustedHTMLParserOptions options);
     [RuntimeEnabled=SanitizerAPI,RaisesException,CallWith=ExecutionContext,MeasureAs=ParseHTMLSafe,CEReactions] static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
 
     // resource metadata management
@@ -93,7 +94,7 @@ typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
     [PutForwards=href, LegacyUnforgeable] readonly attribute Location? location;
     [RaisesException=Setter] attribute USVString domain;
     readonly attribute USVString referrer;
-    [RaisesException, RuntimeCallStatsCounter=DocumentCookie] attribute DOMString cookie;
+    [CallWith=ScriptState, LogActivity=GetterOnly, RaisesException, RuntimeCallStatsCounter=DocumentCookie] attribute DOMString cookie;
     readonly attribute DOMString lastModified;
     readonly attribute DocumentReadyState readyState;
 
@@ -118,12 +119,9 @@ typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
     [CallWith=Isolate, CEReactions, RaisesException, MeasureAs=DocumentOpenTwoArgs] Document open(optional DOMString type = "text/html", optional DOMString replace = "");
     [CallWith=Isolate, RaisesException, MeasureAs=DocumentOpenThreeArgs] Window open(USVString url, DOMString name, DOMString features);
     [CEReactions, RaisesException] void close();
-    [CallWith=Isolate, CEReactions, RaisesException] void write(DOMString... text);
-    [CallWith=Isolate, CEReactions, RaisesException] void writeln(DOMString... text);
-
-    // TrustedTypes variants of the above.
-    [CallWith=Isolate, CEReactions, RaisesException] void write(TrustedHTML text);
-    [CallWith=Isolate, CEReactions, RaisesException] void writeln(TrustedHTML text);
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
+    [CallWith=Isolate, CEReactions, RaisesException] void write((TrustedHTML or DOMString)... text);
+    [CallWith=Isolate, CEReactions, RaisesException] void writeln((TrustedHTML or DOMString)... text);
 
     // user interaction
     readonly attribute Window? defaultView;
@@ -182,21 +180,19 @@ typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
     // https://wicg.github.io/nav-speculation/prerendering.html#dom-document-prerendering
     [Measure] readonly attribute boolean prerendering;
 
-    // Non-exposed API, used to evaluate and test soft navigation heuristics
-    [RuntimeEnabled=SoftNavigationHeuristics] readonly attribute unsigned long softNavigations;
-
     // Non-standard APIs
     [MeasureAs=DocumentCaretRangeFromPoint] Range caretRangeFromPoint(optional long x = 0, optional long y = 0);
 
     // https://www.w3.org/TR/cssom-view/#dom-document-caretpositionfrompoint
-    [NewObject, MeasureAs=CaretPositionFromPoint, RuntimeEnabled=CaretPositionFromPoint] CaretPosition? caretPositionFromPoint(float x, float y, optional CaretPositionFromPointOptions options = {});
+    [NewObject, MeasureAs=CaretPositionFromPoint] CaretPosition? caretPositionFromPoint(float x, float y, optional CaretPositionFromPointOptions options = {});
 
     // Text fragment directive API
     // https://wicg.github.io/scroll-to-text-fragment/#feature-detectability
     [SameObject, Measure, RuntimeEnabled=TextFragmentIdentifiers] readonly attribute FragmentDirective fragmentDirective;
 
     // https://w3c.github.io/webappsec-feature-policy/#the-policy-object
-    readonly attribute FeaturePolicy featurePolicy;
+    readonly attribute PermissionsPolicy featurePolicy;
+    [RuntimeEnabled=PermissionsPolicyAPI, ImplementedAs=featurePolicy] readonly attribute PermissionsPolicy permissionsPolicy;
 
     // Deprecated prefixed page visibility API.
     // TODO(davidben): This is a property so attaching a deprecation warning results in false positives when outputting
@@ -211,15 +207,15 @@ typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
 
     // ARIA Notify API
     // https://github.com/WICG/aom/blob/gh-pages/notification-api.md
-    [RuntimeEnabled=AriaNotify] void ariaNotify(DOMString announcement, optional AriaNotificationOptions options = {});
-
-    // The (experimental) DOM Parts API.
-    [RuntimeEnabled=DOMPartsAPI] DocumentPartRoot getPartRoot();
+    [RuntimeEnabled=AriaNotify,MeasureAs=AriaNotify] void ariaNotify(DOMString announcement, optional AriaNotificationOptions options = {});
 
     // Event handler attributes
+    [RuntimeEnabled=AutofillEvent] attribute EventHandler onautofill;
     attribute EventHandler onbeforecopy;
     attribute EventHandler onbeforecut;
     attribute EventHandler onbeforepaste;
+    // https://github.com/whatwg/html/pull/13050
+    [RuntimeEnabled=FocusResetEvent] attribute EventHandler onfocusreset;
     attribute EventHandler onfreeze;
     [Measure] attribute EventHandler onprerenderingchange;
     attribute EventHandler onresume;

@@ -8,13 +8,11 @@
 #include <string>
 #include <vector>
 
-#include "components/download/public/common/quarantine_connection.h"
 #include "services/service_manager/public/cpp/binder_registry.h"
 #include "storage/browser/file_system/file_system_context.h"
 
 namespace base {
 class CommandLine;
-class FilePath;
 }
 
 namespace blink {
@@ -25,7 +23,7 @@ class AssociatedInterfaceRegistry;
 }
 
 namespace content {
-class BrowserContext;
+class BrowserChildProcessHost;
 class BrowserURLHandler;
 class RenderFrameHost;
 class RenderProcessHost;
@@ -34,16 +32,17 @@ class SiteInstance;
 class WebContents;
 }
 
-namespace storage {
-class FileSystemBackend;
-}
+namespace mojo {
+template <typename>
+class BinderMapWithContext;
+}  // namespace mojo
 
 // Implements a platform or feature specific part of ChromeContentBrowserClient.
 // All the public methods corresponds to the methods of the same name in
 // content::ContentBrowserClient.
 class ChromeContentBrowserClientParts {
  public:
-  virtual ~ChromeContentBrowserClientParts() {}
+  virtual ~ChromeContentBrowserClientParts() = default;
 
   virtual void RenderProcessWillLaunch(content::RenderProcessHost* host) {}
   virtual void SiteInstanceGotProcessAndSite(
@@ -53,13 +52,15 @@ class ChromeContentBrowserClientParts {
   // that their modifications are mututally exclusive.
   // This is called at startup, and when the user changes their webkit
   // preferences.
-  virtual void OverrideWebkitPrefs(content::WebContents* web_contents,
-                                   blink::web_pref::WebPreferences* web_prefs) {
-  }
+  virtual void OverrideWebPreferences(
+      content::WebContents* web_contents,
+      content::SiteInstance& main_frame_site,
+      blink::web_pref::WebPreferences* web_prefs) {}
   // This is called after each navigation. Return |true| if any changes were
   // made. A response value of |true| will result in IPC to the renderer.
   virtual bool OverrideWebPreferencesAfterNavigation(
       content::WebContents* web_contents,
+      content::SiteInstance& main_frame_site,
       blink::web_pref::WebPreferences* web_prefs);
 
   virtual void BrowserURLHandlerCreated(content::BrowserURLHandler* handler) {}
@@ -67,12 +68,6 @@ class ChromeContentBrowserClientParts {
       std::vector<std::string>* additional_allowed_schemes) {}
   virtual void GetURLRequestAutoMountHandlers(
       std::vector<storage::URLRequestAutoMountHandler>* handlers) {}
-  virtual void GetAdditionalFileSystemBackends(
-      content::BrowserContext* browser_context,
-      const base::FilePath& storage_partition_path,
-      download::QuarantineConnectionCallback quarantine_connection_callback,
-      std::vector<std::unique_ptr<storage::FileSystemBackend>>*
-          additional_backends) {}
 
   // Append extra switches to |command_line| for |process|.
   virtual void AppendExtraRendererCommandLineSwitches(
@@ -87,6 +82,13 @@ class ChromeContentBrowserClientParts {
       service_manager::BinderRegistry* registry,
       blink::AssociatedInterfaceRegistry* associated_registry,
       content::RenderProcessHost* render_process_host) {}
+
+  // Allows to register browser interfaces exposed through the
+  // BrowserChildProcessHost. Note that interface factory callbacks added to
+  // `map` will by default be run immediately on the IO thread, unless a task
+  // runner is provided.
+  virtual void ExposeInterfacesToChild(
+      mojo::BinderMapWithContext<content::BrowserChildProcessHost*>* map) {}
 
   // Allows to register browser interfaces exposed to a ServiceWorker.
   virtual void ExposeInterfacesToRendererForServiceWorker(

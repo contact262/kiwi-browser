@@ -5,21 +5,21 @@
 package org.chromium.chrome.browser.omnibox.suggestions;
 
 import android.content.Context;
-import android.os.Handler;
 import android.widget.FrameLayout;
 
 import androidx.annotation.VisibleForTesting;
 import androidx.recyclerview.widget.RecyclerView.RecycledViewPool;
 import androidx.recyclerview.widget.RecyclerView.ViewHolder;
 
+import org.chromium.base.ThreadUtils;
+import org.chromium.base.TimeUtils.CurrentThreadTimeMillisTimer;
+import org.chromium.base.TimeUtils.UptimeMillisTimer;
 import org.chromium.base.TraceEvent;
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.omnibox.OmniboxMetrics;
-import org.chromium.components.omnibox.OmniboxFeatures;
+import org.chromium.components.omnibox.OmniboxCapabilities;
 import org.chromium.components.omnibox.suggestions.OmniboxSuggestionUiType;
-
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Optional;
 
 /**
  * RecyclerView pool that:
@@ -29,47 +29,15 @@ import java.util.Optional;
  *   <li>Records the performance of the view recycling mechanism.
  * </ul>
  */
+@NullMarked
 public class PreWarmingRecycledViewPool extends RecycledViewPool {
-    private static final long STEP_MILLIS = 50;
+    @VisibleForTesting static final int PRE_WARMED_EDIT_URL_SUGGESTION_VIEW_COUNT = 1;
+    @VisibleForTesting static final int PRE_WARMED_TILE_NAVSUGGEST_VIEW_COUNT = 1;
+    @VisibleForTesting static final int PRE_WARMED_CLIPBOARD_SUGGESTION_VIEW_COUNT = 1;
+    @VisibleForTesting static final int PRE_WARMED_DEFAULT_VIEW_COUNT = 15;
+    @VisibleForTesting static final int PRE_WARMED_ENTITY_SUGGESTION_VIEW_COUNT = 3;
 
-    private static class ViewTypeAndCount {
-        public final int viewType;
-        public final int count;
-
-        public ViewTypeAndCount(int viewType, int count) {
-            this.viewType = viewType;
-            assert count > 0;
-            this.count = count;
-        }
-    }
-
-    private final ViewTypeAndCount[] mViewsToCreate =
-            new ViewTypeAndCount[] {
-                new ViewTypeAndCount(OmniboxSuggestionUiType.EDIT_URL_SUGGESTION, 1),
-                new ViewTypeAndCount(OmniboxSuggestionUiType.TILE_NAVSUGGEST, 1),
-                new ViewTypeAndCount(OmniboxSuggestionUiType.HEADER, 1),
-                new ViewTypeAndCount(OmniboxSuggestionUiType.CLIPBOARD_SUGGESTION, 1),
-                new ViewTypeAndCount(OmniboxSuggestionUiType.DEFAULT, 15),
-                new ViewTypeAndCount(OmniboxSuggestionUiType.ENTITY_SUGGESTION, 3)
-            };
-
-    private OmniboxSuggestionsDropdownAdapter mAdapter;
-    private final Optional<Handler> mHandler;
-    private final FrameLayout mPlaceholderParent;
-    private boolean mStopCreatingViews;
-    private final List<ViewHolder> mPrewarmedViews = new ArrayList<>(22);
-
-    PreWarmingRecycledViewPool(OmniboxSuggestionsDropdownAdapter adapter, Context context) {
-        mAdapter = adapter;
-        mHandler =
-                OmniboxFeatures.sAsyncViewInflation.isEnabled()
-                        // If AsyncViewInflation is enabled, we use AsyncViewStub to handle
-                        // asynchrony and we
-                        // don't need to do it ourselves.
-                        ? Optional.empty()
-                        // Otherwise, we handle asynchrony.
-                        : Optional.of(new Handler());
-        mPlaceholderParent = new FrameLayout(context);
+    PreWarmingRecycledViewPool(OmniboxViewHolderFactory factory, Context context) {
         // The list below should include suggestions defined in OmniboxSuggestionUiType
         // and specify the maximum anticipated volume of suggestions of each type.
         // For readability reasons, keep the order of this list same as the order of
@@ -81,73 +49,78 @@ public class PreWarmingRecycledViewPool extends RecycledViewPool {
 
         setMaxRecycledViews(OmniboxSuggestionUiType.TAIL_SUGGESTION, 15);
         setMaxRecycledViews(OmniboxSuggestionUiType.CLIPBOARD_SUGGESTION, 1);
-        setMaxRecycledViews(OmniboxSuggestionUiType.HEADER, 4);
         setMaxRecycledViews(OmniboxSuggestionUiType.TILE_NAVSUGGEST, 1);
-        setMaxRecycledViews(OmniboxSuggestionUiType.GROUP_SEPARATOR, 1);
-        setMaxRecycledViews(OmniboxSuggestionUiType.QUERY_TILES, 1);
+
+        preWarmViews(factory, context);
     }
 
-    public void destroy() {
-        stopCreatingViews();
-        mAdapter = null;
-    }
+    /**
+     * Immediately creates all pre-warmed views and places them into the pool.
+     *
+     * @param factory The factory used to create the ViewHolders.
+     * @param context The context used to create the placeholder parent view.
+     */
+    private void preWarmViews(OmniboxViewHolderFactory factory, Context context) {
+        try (TraceEvent t = TraceEvent.scoped("PreWarmingRecycledViewPool.preWarmViews")) {
+            if (!OmniboxCapabilities.shouldPreWarmRecyclerViewPool()) return;
+            OmniboxMetrics.recordPreWarmingThreadMatchesExpectedThread(
+                    !ThreadUtils.runningOnUiThread());
 
-    public void onNativeInitialized() {
-        if (OmniboxFeatures.shouldPreWarmRecyclerViewPool()) {
-            startCreatingViews();
+            UptimeMillisTimer wallTimer = new UptimeMillisTimer();
+            CurrentThreadTimeMillisTimer threadTimer = new CurrentThreadTimeMillisTimer();
+
+            FrameLayout parent = new FrameLayout(context);
+            preWarmViewType(
+                    factory,
+                    parent,
+                    OmniboxSuggestionUiType.EDIT_URL_SUGGESTION,
+                    PRE_WARMED_EDIT_URL_SUGGESTION_VIEW_COUNT);
+            preWarmViewType(
+                    factory,
+                    parent,
+                    OmniboxSuggestionUiType.TILE_NAVSUGGEST,
+                    PRE_WARMED_TILE_NAVSUGGEST_VIEW_COUNT);
+            preWarmViewType(
+                    factory,
+                    parent,
+                    OmniboxSuggestionUiType.CLIPBOARD_SUGGESTION,
+                    PRE_WARMED_CLIPBOARD_SUGGESTION_VIEW_COUNT);
+            preWarmViewType(
+                    factory,
+                    parent,
+                    OmniboxSuggestionUiType.DEFAULT,
+                    PRE_WARMED_DEFAULT_VIEW_COUNT);
+            preWarmViewType(
+                    factory,
+                    parent,
+                    OmniboxSuggestionUiType.ENTITY_SUGGESTION,
+                    PRE_WARMED_ENTITY_SUGGESTION_VIEW_COUNT);
+
+            OmniboxMetrics.recordPreWarmingViewsThreadTime(threadTimer.getElapsedMillis());
+            OmniboxMetrics.recordPreWarmingViewsWallTime(wallTimer.getElapsedMillis());
         }
     }
 
     /**
-     * Starts creating views. This will immediately post a separate delayed task for every view we
-     * intend to create with a delay equal to STEP_MILLIS * order_of_view_creation.
+     * Creates ViewHolders of the given type and places them into the pool.
+     *
+     * @param factory The factory used to create the ViewHolders.
+     * @param parent The placeholder parent passed to the factory.
+     * @param viewType The type of the ViewHolders to create.
+     * @param count The number of ViewHolders to create.
      */
-    public void startCreatingViews() {
-        if (mStopCreatingViews) return;
-        for (var viewTypeAndCount : mViewsToCreate) {
-            for (int index = 0; index < viewTypeAndCount.count; ++index) {
-                Runnable createViewRunnable = () -> createViewHolder(viewTypeAndCount.viewType);
-                final long delay = STEP_MILLIS * (index + 1);
-                mHandler.ifPresentOrElse(
-                        h -> h.postDelayed(createViewRunnable, delay), createViewRunnable);
-            }
+    private void preWarmViewType(
+            OmniboxViewHolderFactory factory,
+            FrameLayout parent,
+            @OmniboxSuggestionUiType int viewType,
+            int count) {
+        for (int index = 0; index < count; ++index) {
+            putRecycledView(factory.createViewHolderForPool(parent, viewType));
         }
-
-        // Synchronously apply all views.
-        if (mHandler.isEmpty()) {
-            putViewsIntoPool();
-        }
-    }
-
-    /**
-     * Stops the task posted by {@link #startCreatingViews()} from creating any more views and
-     * removes it from the handler. Places any pre-created views into the pool.
-     */
-    @VisibleForTesting
-    void stopCreatingViews() {
-        if (mStopCreatingViews) return;
-        mStopCreatingViews = true;
-        mHandler.ifPresent(h -> h.removeCallbacks(null));
-        putViewsIntoPool();
-    }
-
-    private void createViewHolder(@OmniboxSuggestionUiType int viewType) {
-        if (mAdapter == null || mStopCreatingViews) return;
-        try (TraceEvent t = TraceEvent.scoped("PreWarmingRecycledViewPool.createNextViewHolder")) {
-            mPrewarmedViews.add(mAdapter.createViewHolder(mPlaceholderParent, viewType));
-        }
-    }
-
-    private void putViewsIntoPool() {
-        for (var viewHolder : mPrewarmedViews) {
-            putRecycledView(viewHolder);
-        }
-        mPrewarmedViews.clear();
     }
 
     @Override
-    public ViewHolder getRecycledView(int viewType) {
-        stopCreatingViews();
+    public @Nullable ViewHolder getRecycledView(int viewType) {
         ViewHolder result = super.getRecycledView(viewType);
         if (result == null) {
             OmniboxMetrics.recordSuggestionsViewCreatedType(viewType);

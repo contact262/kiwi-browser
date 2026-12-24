@@ -7,7 +7,7 @@
 
 #include <vector>
 
-#include "base/memory/ref_counted.h"
+#include "base/memory/scoped_refptr.h"
 #include "chrome/browser/profiles/refcounted_profile_keyed_service_factory.h"
 
 class Profile;
@@ -38,6 +38,9 @@ class TopSitesFactory : public RefcountedProfileKeyedServiceFactory {
   static scoped_refptr<history::TopSites> BuildTopSites(
       content::BrowserContext* context,
       const std::vector<history::PrepopulatedPage>& prepopulated_page_list);
+
+  // Returns the default factory, useful in tests where it's null by default.
+  static TestingFactory GetDefaultFactory();
 
   TopSitesFactory(const TopSitesFactory&) = delete;
   TopSitesFactory& operator=(const TopSitesFactory&) = delete;

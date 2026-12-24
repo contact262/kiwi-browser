@@ -32,11 +32,13 @@ namespace blink {
 
 class CSSStyleDeclaration;
 class ExecutionContext;
+class PropertyRegistry;
+class StringBuilder;
 class StyleRuleCSSStyleDeclaration;
 class StyleRule;
 
 // CSSOM wrapper for StyleRule.
-class CORE_EXPORT CSSStyleRule final : public CSSRule {
+class CORE_EXPORT CSSStyleRule : public CSSRule {
   DEFINE_WRAPPERTYPEINFO();
 
  public:
@@ -61,6 +63,14 @@ class CORE_EXPORT CSSStyleRule final : public CSSRule {
                       ExceptionState&);
   void deleteRule(unsigned index, ExceptionState&);
 
+  // Like insertRule/deleteRule, but does not cause any invalidation.
+  // Used by Inspector to temporarily insert non-existent rules for
+  // the purposes of rule matching (see InspectorGhostRules).
+  void QuietlyInsertRule(const ExecutionContext* execution_context,
+                         const String& rule,
+                         unsigned index);
+  void QuietlyDeleteRule(unsigned index);
+
   // For CSSRuleList.
   unsigned length() const;
   CSSRule* Item(unsigned index, bool trigger_use_counters = true) const;
@@ -74,7 +84,15 @@ class CORE_EXPORT CSSStyleRule final : public CSSRule {
   // FIXME: Not CSSOM. Remove.
   StyleRule* GetStyleRule() const { return style_rule_.Get(); }
 
+  // For investigating https://crbug.com/389011795.
+  wtf_size_t WrapperCountForDebugging() const {
+    return child_rule_cssom_wrappers_.size();
+  }
+
   void Trace(Visitor*) const override;
+
+ protected:
+  void AppendBlockText(StringBuilder&, const PropertyRegistry*) const;
 
  private:
   CSSRule::Type GetType() const override { return kStyleRule; }
@@ -83,9 +101,9 @@ class CORE_EXPORT CSSStyleRule final : public CSSRule {
   mutable Member<StyleRuleCSSStyleDeclaration> properties_cssom_wrapper_;
   Member<StylePropertyMap> style_map_;
 
-  // Used to faster localize the rule in the parent style sheet.
-  // May be wrong if indexes have moved around or the rule has been
-  // deleted from the style sheet.
+  // Used to faster localize the rule in the parent rule or parent
+  // style sheet. May be wrong if indexes have moved around or the rule
+  // has been deleted from its parent.
   wtf_size_t position_hint_;
 
   mutable HeapVector<Member<CSSRule>> child_rule_cssom_wrappers_;

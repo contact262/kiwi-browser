@@ -33,7 +33,7 @@ void CSSSelectorWatchTest::ClearAddedRemoved(CSSSelectorWatch& watch) {
 }
 
 TEST_F(CSSSelectorWatchTest, RecalcOnDocumentChange) {
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <div>
       <span id='x' class='a'></span>
       <span id='y' class='b'><span></span></span>
@@ -57,9 +57,9 @@ TEST_F(CSSSelectorWatchTest, RecalcOnDocumentChange) {
 
   UpdateAllLifecyclePhasesForTest();
 
-  Element* x = GetDocument().getElementById(AtomicString("x"));
-  Element* y = GetDocument().getElementById(AtomicString("y"));
-  Element* z = GetDocument().getElementById(AtomicString("z"));
+  Element* x = GetElementById("x");
+  Element* y = GetElementById("y");
+  Element* z = GetElementById("z");
   ASSERT_TRUE(x);
   ASSERT_TRUE(y);
   ASSERT_TRUE(z);
@@ -91,7 +91,7 @@ class CSSSelectorWatchCQTest : public CSSSelectorWatchTest {
 TEST_F(CSSSelectorWatchCQTest, ContainerQueryDisplayNone) {
   CSSSelectorWatch& watch = CSSSelectorWatch::From(GetDocument());
 
-  GetDocument().body()->setInnerHTML(R"HTML(
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
     <style>
       .c #container {
         container-name: c1;

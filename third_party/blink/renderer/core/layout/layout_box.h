@@ -20,11 +20,6 @@
  *
  */
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_LAYOUT_BOX_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_LAYOUT_BOX_H_
 
@@ -32,18 +27,18 @@
 
 #include "base/check_op.h"
 #include "base/dcheck_is_on.h"
-#include "base/gtest_prod_util.h"
+#include "base/memory/stack_allocated.h"
 #include "base/notreached.h"
 #include "third_party/blink/public/mojom/scroll/scroll_into_view_params.mojom-blink-forward.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/layout/geometry/physical_rect.h"
 #include "third_party/blink/renderer/core/layout/layout_box_model_object.h"
 #include "third_party/blink/renderer/core/layout/layout_object.h"
+#include "third_party/blink/renderer/core/layout/layout_result_list.h"
 #include "third_party/blink/renderer/core/layout/min_max_sizes.h"
 #include "third_party/blink/renderer/core/layout/min_max_sizes_cache.h"
 #include "third_party/blink/renderer/core/layout/overflow_model.h"
 #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
-#include "third_party/blink/renderer/core/scroll/scrollbar_theme.h"
 #include "third_party/blink/renderer/core/style/style_overflow_clip_margin.h"
 #include "third_party/blink/renderer/platform/graphics/overlay_scrollbar_clip_behavior.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
@@ -52,12 +47,9 @@ namespace blink {
 
 class AnchorPositionScrollData;
 class BlockBreakToken;
-class ColumnSpannerPath;
 class ConstraintSpace;
 class CustomLayoutChild;
-class EarlyBreak;
 class Element;
-class LayoutMultiColumnSpannerPlaceholder;
 class LayoutResult;
 class MeasureCache;
 class PhysicalBoxFragment;
@@ -65,6 +57,7 @@ class ShapeOutsideInfo;
 class WritingModeConverter;
 enum class LayoutCacheStatus;
 struct FragmentGeometry;
+struct FragmentationLayoutInput;
 struct NonOverflowingScrollRange;
 struct PaintInfo;
 struct PhysicalBoxStrut;
@@ -83,25 +76,13 @@ enum ShouldIncludeScrollbarGutter {
 
 struct LayoutBoxRareData final : public GarbageCollected<LayoutBoxRareData> {
  public:
-  LayoutBoxRareData();
+  LayoutBoxRareData() = default;
   LayoutBoxRareData(const LayoutBoxRareData&) = delete;
   LayoutBoxRareData& operator=(const LayoutBoxRareData&) = delete;
 
   void Trace(Visitor* visitor) const;
 
-  // For spanners, the spanner placeholder that lays us out within the multicol
-  // container.
-  Member<LayoutMultiColumnSpannerPlaceholder> spanner_placeholder_;
-
-  bool has_override_containing_block_content_logical_width_ : 1;
-  bool has_previous_content_box_rect_ : 1;
-
-  LayoutUnit override_containing_block_content_logical_width_;
-
-  // Used by BoxPaintInvalidator. Stores the previous content rect after the
-  // last paint invalidation. It's valid if has_previous_content_box_rect_ is
-  // true.
-  PhysicalRect previous_physical_content_box_rect_;
+  std::optional<LayoutUnit> override_containing_block_content_logical_width_;
 
   // Used by CSSLayoutDefinition::Instance::Layout. Represents the script
   // object for this box that web developers can query style, and perform
@@ -113,8 +94,8 @@ struct LayoutBoxRareData final : public GarbageCollected<LayoutBoxRareData> {
 //
 // LayoutBoxModelObject only introduces some abstractions for LayoutInline and
 // LayoutBox. The logic for the model is in LayoutBox, e.g. the storage for the
-// rectangle and offset forming the CSS box (frame_location_ and frame_size_)
-// and the getters for the different boxes.
+// offset forming the CSS box (frame_location_) and the getters for the
+// different boxes. The box size is derived from its physical fragments.
 //
 // LayoutBox is also the uppermost class to support scrollbars, however the
 // logic is delegated to PaintLayerScrollableArea.
@@ -207,6 +188,10 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   explicit LayoutBox(ContainerNode*);
   void Trace(Visitor*) const override;
 
+  // Just use `LayoutObject::IsInline` instead.
+  bool IsAtomicInline() const = delete;
+  bool IsNonAtomicInline() const = delete;
+
   PaintLayerType LayerTypeRequired() const override;
 
   bool BackgroundIsKnownToBeOpaqueInRect(
@@ -217,39 +202,51 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     return false;
   }
 
-  // Use this with caution! No type checking is done!
-  LayoutBox* FirstChildBox() const;
-  LayoutBox* LastChildBox() const;
+  // Return true if changes to transforms may require layout.
+  //
+  // This is the case for anchors that are affected by transforms, as that may
+  // affect anything that is anchored to it.
+  bool TransformsChangeMayRequireLayout() const;
 
-  LayoutUnit LogicalLeft() const;
-  LayoutUnit LogicalRight() const {
-    NOT_DESTROYED();
-    return LogicalLeft() + LogicalWidth();
-  }
-  LayoutUnit LogicalTop() const;
-  LayoutUnit LogicalBottom() const {
-    NOT_DESTROYED();
-    return LogicalTop() + LogicalHeight();
-  }
+  // Returns the LogicalRect of this box for LocationContainer()'s writing-mode.
+  // The coordinate origin is the border corner of the LocationContainer().
+  // This function doesn't take into account of TextDirection.
+  LogicalRect LogicalRectInContainer() const;
+
+  // Returns the inline-size for this box's writing-mode.  It might be
+  // different from container's writing-mode.
   LayoutUnit LogicalWidth() const {
     NOT_DESTROYED();
-    PhysicalSize size = Size();
-    return StyleRef().IsHorizontalWritingMode() ? size.width : size.height;
+    PhysicalSize size = StitchedSize();
+    return Style().IsHorizontalWritingMode() ? size.width : size.height;
   }
+  // Returns the block-size for this box's writing-mode.  It might be
+  // different from container's writing-mode.
   LayoutUnit LogicalHeight() const {
     NOT_DESTROYED();
-    PhysicalSize size = Size();
-    return StyleRef().IsHorizontalWritingMode() ? size.height : size.width;
+    PhysicalSize size = StitchedSize();
+    return Style().IsHorizontalWritingMode() ? size.height : size.width;
   }
 
-  LayoutUnit LogicalHeightForEmptyLine() const {
-    NOT_DESTROYED();
-    return FirstLineHeight();
-  }
+  LayoutUnit StitchedBlockSize() const;
 
-  virtual PhysicalSize Size() const;
+  // Return the size of all fragments stitched together in the block direction.
+  //
+  // <div style="columns:2; column-fill:auto; height:100px;">
+  //   <div id="box" style="width:80px;">
+  //     <div style="height:70px;"></div>
+  //     <div style="height:70px;"></div>
+  //   </div>
+  // </div>
+  //
+  // #box creates two fragments, one in each column:
+  //   First fragment: PhysicalSize(80, 100)
+  //   Second fragment: PhysicalSize(80, 40)
+  //
+  // This will return PhysicalSize(80, 140).
+  virtual PhysicalSize StitchedSize() const;
 
-  void SetLocation(const LayoutPoint& location) {
+  void SetLocation(PhysicalOffset location) {
     NOT_DESTROYED();
     if (location == frame_location_) {
       return;
@@ -258,99 +255,65 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     LocationChanged();
   }
 
-  // The ancestor box that this object's Location and PhysicalLocation are
-  // relative to.
+  // The ancestor box that this object's PhysicalLocation is relative to.
   virtual LayoutBox* LocationContainer() const;
 
   // Note that those functions have their origin at this box's CSS border box.
-  // As such their location doesn't account for 'top'/'left'. About its
-  // coordinate space, it can be treated as in either physical coordinates
-  // or "physical coordinates in flipped block-flow direction", and
-  // FlipForWritingMode() will do nothing on it.
+  // As such their location doesn't account for 'top'/'left'.
   PhysicalRect PhysicalBorderBoxRect() const {
     NOT_DESTROYED();
-    return PhysicalRect(PhysicalOffset(), Size());
+    return PhysicalRect(PhysicalOffset(), StitchedSize());
   }
 
-  // Client rect and padding box rect are the same concept.
-  // TODO(crbug.com/877518): Some callers of this method may actually want
-  // "physical coordinates in flipped block-flow direction".
-  DISABLE_CFI_PERF PhysicalRect PhysicalPaddingBoxRect() const {
+  enum ContractionEdge {
+    kContractToPaddingEdge,
+    kContractToContentEdge,
+  };
+  class PhysicalFragmentList;
+  static PhysicalRect PhysicalContractedBoxRect(
+      ContractionEdge edge,
+      const ComputedStyle& style,
+      const PhysicalFragmentList& fragments,
+      const PhysicalSize& size);
+
+  // Get the padding box rectangle.
+  PhysicalRect PhysicalPaddingBoxRect() const {
     NOT_DESTROYED();
-    return PhysicalRect(ClientLeft(), ClientTop(), ClientWidth(),
-                        ClientHeight());
+    return PhysicalContractedBoxRect(kContractToPaddingEdge, Style(),
+                                     PhysicalFragments(), StitchedSize());
+  }
+  // Get the content box rectangle.
+  PhysicalRect PhysicalContentBoxRect() const {
+    NOT_DESTROYED();
+    return PhysicalContractedBoxRect(kContractToContentEdge, Style(),
+                                     PhysicalFragments(), StitchedSize());
   }
 
-  // The content area of the box (excludes padding - and intrinsic padding for
-  // table cells, etc... - and scrollbars and border).
-  // TODO(crbug.com/877518): Some callers of this method may actually want
-  // "physical coordinates in flipped block-flow direction".
-  DISABLE_CFI_PERF PhysicalRect PhysicalContentBoxRect() const {
+  LayoutUnit ContentLogicalWidth() const {
     NOT_DESTROYED();
-    return PhysicalRect(ContentLeft(), ContentTop(), ContentWidth(),
-                        ContentHeight());
+    const PhysicalSize size = PhysicalContentBoxRect().size;
+    return IsHorizontalWritingMode() ? size.width : size.height;
   }
-  // TODO(crbug.com/877518): Some callers of this method may actually want
-  // "physical coordinates in flipped block-flow direction".
-  PhysicalOffset PhysicalContentBoxOffset() const {
-    NOT_DESTROYED();
-    return PhysicalOffset(ContentLeft(), ContentTop());
-  }
-  PhysicalSize PhysicalContentBoxSize() const {
-    NOT_DESTROYED();
-    return PhysicalSize(ContentWidth(), ContentHeight());
-  }
+
   // The content box converted to absolute coords (taking transforms into
   // account).
-  gfx::QuadF AbsoluteContentQuad(MapCoordinatesFlags = 0) const;
+  gfx::QuadF AbsoluteContentQuad(MapCoordinatesFlags = {}) const;
 
   // The enclosing rectangle of the background with given opacity requirement.
-  // TODO(crbug.com/877518): Some callers of this method may actually want
-  // "physical coordinates in flipped block-flow direction".
   PhysicalRect PhysicalBackgroundRect(BackgroundRectType) const;
-
-  // This returns the content area of the box (excluding padding and border).
-  // The only difference with contentBoxRect is that ComputedCSSContentBoxRect
-  // does include the intrinsic padding in the content box as this is what some
-  // callers expect (like getComputedStyle).
-  PhysicalRect ComputedCSSContentBoxRect() const {
-    NOT_DESTROYED();
-    return PhysicalRect(
-        BorderLeft() + ComputedCSSPaddingLeft(),
-        BorderTop() + ComputedCSSPaddingTop(),
-        ClientWidth() - ComputedCSSPaddingLeft() - ComputedCSSPaddingRight(),
-        ClientHeight() - ComputedCSSPaddingTop() - ComputedCSSPaddingBottom());
-  }
 
   void AddOutlineRects(OutlineRectCollector&,
                        OutlineInfo*,
                        const PhysicalOffset& additional_offset,
                        OutlineType) const override;
 
-  // Use this with caution! No type checking is done!
-  LayoutBox* PreviousSiblingBox() const;
-  LayoutBox* NextSiblingBox() const;
-  LayoutBox* ParentBox() const;
-
-  // Return the previous sibling column set or spanner placeholder. Only to be
-  // used on multicol container children.
-  LayoutBox* PreviousSiblingMultiColumnBox() const;
-  // Return the next sibling column set or spanner placeholder. Only to be used
-  // on multicol container children.
-  LayoutBox* NextSiblingMultiColumnBox() const;
-
   bool CanResize() const;
 
-  DISABLE_CFI_PERF PhysicalRect NoOverflowRect() const {
-    NOT_DESTROYED();
-    return PhysicalPaddingBoxRect();
-  }
   PhysicalRect ScrollableOverflowRect() const {
     NOT_DESTROYED();
-    DCHECK(!IsLayoutMultiColumnSet());
     return ScrollableOverflowIsSet()
                ? overflow_->scrollable_overflow->ScrollableOverflowRect()
-               : NoOverflowRect();
+               : PhysicalPaddingBoxRect();
   }
 
   PhysicalRect VisualOverflowRect() const final;
@@ -390,63 +353,25 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   // Sets the scrollable-overflow from the current set of layout-results.
   void SetScrollableOverflowFromLayoutResults();
 
-  void AddSelfVisualOverflow(const PhysicalRect& r);
-  void AddContentsVisualOverflow(const PhysicalRect& r);
-  void UpdateHasSubpixelVisualEffectOutsets(const PhysicalBoxStrut&);
+  PhysicalRect ComputeScrollableOverflowFromFragments(
+      const PhysicalFragmentList& fragments) const;
 
-  PhysicalBoxStrut ComputeVisualEffectOverflowOutsets();
+  PhysicalRect ScrollableOverflowFromFragments() const {
+    NOT_DESTROYED();
+    return ComputeScrollableOverflowFromFragments(PhysicalFragments());
+  }
+  PhysicalRect PreviousScrollableOverflowFromFragments() const {
+    NOT_DESTROYED();
+    return ComputeScrollableOverflowFromFragments(PreviousPhysicalFragments());
+  }
+
+  void RecalcVisualOverflow() override;
 
   void ClearVisualOverflow();
 
-  bool CanUseFragmentsForVisualOverflow() const;
   void CopyVisualOverflowFromFragments();
 
   virtual void UpdateAfterLayout();
-
-  DISABLE_CFI_PERF LayoutUnit ContentLeft() const {
-    NOT_DESTROYED();
-    return ClientLeft() + PaddingLeft();
-  }
-  DISABLE_CFI_PERF LayoutUnit ContentTop() const {
-    NOT_DESTROYED();
-    return ClientTop() + PaddingTop();
-  }
-  DISABLE_CFI_PERF LayoutUnit ContentWidth() const {
-    NOT_DESTROYED();
-    // We're dealing with LayoutUnit and saturated arithmetic here, so we need
-    // to guard against negative results. The value returned from clientWidth()
-    // may in itself be a victim of saturated arithmetic; e.g. if both border
-    // sides were sufficiently wide (close to LayoutUnit::max()).  Here we
-    // subtract two padding values from that result, which is another source of
-    // saturated arithmetic.
-    return (ClientWidth() - PaddingLeft() - PaddingRight())
-        .ClampNegativeToZero();
-  }
-  DISABLE_CFI_PERF LayoutUnit ContentHeight() const {
-    NOT_DESTROYED();
-    // We're dealing with LayoutUnit and saturated arithmetic here, so we need
-    // to guard against negative results. The value returned from clientHeight()
-    // may in itself be a victim of saturated arithmetic; e.g. if both border
-    // sides were sufficiently wide (close to LayoutUnit::max()).  Here we
-    // subtract two padding values from that result, which is another source of
-    // saturated arithmetic.
-    return (ClientHeight() - PaddingTop() - PaddingBottom())
-        .ClampNegativeToZero();
-  }
-  PhysicalSize ContentSize() const {
-    NOT_DESTROYED();
-    return PhysicalSize(ContentWidth(), ContentHeight());
-  }
-  LayoutUnit ContentLogicalWidth() const {
-    NOT_DESTROYED();
-    return StyleRef().IsHorizontalWritingMode() ? ContentWidth()
-                                                : ContentHeight();
-  }
-  LayoutUnit ContentLogicalHeight() const {
-    NOT_DESTROYED();
-    return StyleRef().IsHorizontalWritingMode() ? ContentHeight()
-                                                : ContentWidth();
-  }
 
   // CSS intrinsic sizing getters.
   // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
@@ -456,59 +381,10 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   // Returns element-native intrinsic size. Returns kIndefiniteSize if no such
   // size.
   LayoutUnit DefaultIntrinsicContentInlineSize() const;
-  LayoutUnit DefaultIntrinsicContentBlockSize() const;
-
-  // IE extensions. Used to calculate offsetWidth/Height. Overridden by inlines
-  // (LayoutFlow) to return the remaining width on a given line (and the height
-  // of a single line).
-  LayoutUnit OffsetWidth() const final {
-    NOT_DESTROYED();
-    return Size().width;
-  }
-  LayoutUnit OffsetHeight() const final {
-    NOT_DESTROYED();
-    return Size().height;
-  }
+  LayoutUnit DefaultIntrinsicContentBlockSize(
+      bool children_have_geometry) const;
 
   bool UsesOverlayScrollbars() const;
-
-  // Physical client rect (a.k.a. PhysicalPaddingBoxRect(), defined by
-  // ClientLeft, ClientTop, ClientWidth and ClientHeight) represents the
-  // interior of an object excluding borders and scrollbars.
-  // Clamps the left scrollbar size so it is not wider than the content box.
-  DISABLE_CFI_PERF LayoutUnit ClientLeft() const {
-    NOT_DESTROYED();
-    if (CanSkipComputeScrollbars())
-      return BorderLeft();
-    else
-      return BorderLeft() + ComputeScrollbarsInternal(kClampToContentBox).left;
-  }
-  DISABLE_CFI_PERF LayoutUnit ClientTop() const {
-    NOT_DESTROYED();
-    if (CanSkipComputeScrollbars())
-      return BorderTop();
-    else
-      return BorderTop() + ComputeScrollbarsInternal(kClampToContentBox).top;
-  }
-
-  // Size without borders and scrollbars.
-  LayoutUnit ClientWidth() const;
-  LayoutUnit ClientHeight() const;
-  // Similar to ClientWidth() and ClientHeight(), but based on the specified
-  // border-box size.
-  LayoutUnit ClientWidthFrom(LayoutUnit width) const;
-  LayoutUnit ClientHeightFrom(LayoutUnit height) const;
-  DISABLE_CFI_PERF LayoutUnit ClientLogicalWidth() const {
-    NOT_DESTROYED();
-    return IsHorizontalWritingMode() ? ClientWidth() : ClientHeight();
-  }
-  DISABLE_CFI_PERF LayoutUnit ClientLogicalHeight() const {
-    NOT_DESTROYED();
-    return IsHorizontalWritingMode() ? ClientHeight() : ClientWidth();
-  }
-
-  LayoutUnit ClientWidthWithTableSpecialBehavior() const;
-  LayoutUnit ClientHeightWithTableSpecialBehavior() const;
 
   // scrollWidth/scrollHeight will be the same as clientWidth/clientHeight
   // unless the object has overflow:hidden/scroll/auto specified and also has
@@ -522,28 +398,20 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   virtual LayoutUnit ScrollWidth() const;
   virtual LayoutUnit ScrollHeight() const;
 
-  PhysicalBoxStrut MarginBoxOutsets() const;
-  LayoutUnit MarginTop() const override {
-    NOT_DESTROYED();
-    return MarginBoxOutsets().top;
-  }
-  LayoutUnit MarginBottom() const override {
-    NOT_DESTROYED();
-    return MarginBoxOutsets().bottom;
-  }
-  LayoutUnit MarginLeft() const override {
-    NOT_DESTROYED();
-    return MarginBoxOutsets().left;
-  }
-  LayoutUnit MarginRight() const override {
-    NOT_DESTROYED();
-    return MarginBoxOutsets().right;
-  }
+  PhysicalBoxStrut MarginOutsets() const override;
+
+  // Get the scroll marker group associated with this box, if any.
+  LayoutBlock* GetScrollMarkerGroup();
+
+  // Get the scroller that owns this scroll marker group.
+  LayoutBlock* ScrollerFromScrollMarkerGroup() const;
 
   void QuadsInAncestorInternal(Vector<gfx::QuadF>&,
                                const LayoutBoxModelObject* ancestor,
-                               MapCoordinatesFlags) const override;
-  gfx::RectF LocalBoundingBoxRectForAccessibility() const override;
+                               MapCoordinatesFlags,
+                               BoxQuadType) const override;
+  gfx::RectF LocalBoundingBoxRectForAccessibility(
+      IncludeDescendants include_descendants) const override;
 
   void LayoutSubtreeRoot();
 
@@ -557,22 +425,14 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   bool HitTestAllPhases(HitTestResult&,
                         const HitTestLocation&,
                         const PhysicalOffset& accumulated_offset) final;
-  bool NodeAtPoint(HitTestResult&,
-                   const HitTestLocation&,
-                   const PhysicalOffset& accumulated_offset,
-                   HitTestPhase) override;
-  bool HasHitTestableOverflow() const;
+
   // Fast check if |NodeAtPoint| may find a hit.
   bool MayIntersect(const HitTestResult& result,
                     const HitTestLocation& hit_test_location,
                     const PhysicalOffset& accumulated_offset) const;
+  bool HasHitTestableOverflow() const;
 
-  LayoutUnit OverrideContainingBlockContentLogicalWidth() const;
-  bool HasOverrideContainingBlockContentLogicalWidth() const;
   void SetOverrideContainingBlockContentLogicalWidth(LayoutUnit);
-  void ClearOverrideContainingBlockContentSize();
-
-  enum PageBoundaryRule { kAssociateWithFormerPage, kAssociateWithLatterPage };
 
   bool HasInlineFragments() const final;
   wtf_size_t FirstInlineFragmentItemIndex() const final;
@@ -647,13 +507,10 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   // TODO(ikilpatrick): Move this function into BlockNode.
   const LayoutResult* CachedLayoutResult(
       const ConstraintSpace&,
-      const BlockBreakToken*,
-      const EarlyBreak*,
-      const ColumnSpannerPath*,
+      const FragmentationLayoutInput&,
       std::optional<FragmentGeometry>* initial_fragment_geometry,
       LayoutCacheStatus* out_cache_status);
 
-  using LayoutResultList = HeapVector<Member<const LayoutResult>, 1>;
   class PhysicalFragmentList {
     STACK_ALLOCATED();
 
@@ -661,8 +518,9 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     explicit PhysicalFragmentList(const LayoutResultList& layout_results)
         : layout_results_(layout_results) {}
 
-    wtf_size_t Size() const { return layout_results_.size(); }
-    bool IsEmpty() const { return layout_results_.empty(); }
+    wtf_size_t size() const { return layout_results_.size(); }
+    bool empty() const { return layout_results_.empty(); }
+    const PhysicalBoxFragment& operator[](wtf_size_t i) const;
 
     bool MayHaveFragmentItems() const;
     bool HasFragmentItems() const {
@@ -670,10 +528,10 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     }
     bool SlowHasFragmentItems() const;
 
-    wtf_size_t IndexOf(const PhysicalBoxFragment& fragment) const;
-    bool Contains(const PhysicalBoxFragment& fragment) const;
-
+    // Note: We can't use std::views.  It's banned in Chromium.
     class CORE_EXPORT Iterator {
+      STACK_ALLOCATED();
+
      public:
       using iterator_category = std::forward_iterator_tag;
       using value_type = PhysicalBoxFragment;
@@ -699,9 +557,6 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
 
       bool operator==(const Iterator& other) const {
         return iterator_ == other.iterator_;
-      }
-      bool operator!=(const Iterator& other) const {
-        return !operator==(other);
       }
 
      private:
@@ -735,33 +590,69 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     return layout_results_.size();
   }
 
+  // Make public for LayoutBox.
+  using LayoutBoxModelObject::HavePhysicalFragmentsChanged;
+
   bool IsFragmentLessBox() const final {
     NOT_DESTROYED();
     return !PhysicalFragmentCount();
   }
 
-  void SetSpannerPlaceholder(LayoutMultiColumnSpannerPlaceholder&);
-  void ClearSpannerPlaceholder();
-  LayoutMultiColumnSpannerPlaceholder* SpannerPlaceholder() const final {
+  bool IsValidColumnSpannerInTree() const final {
     NOT_DESTROYED();
-    return rare_data_ ? rare_data_->spanner_placeholder_.Get() : nullptr;
+    return IsValidColumnSpannerInTree(Style());
   }
+
+  // Provide a ComputedStyle argument, so that this function may be used
+  // reliably during style changes.
+  bool IsValidColumnSpannerInTree(const ComputedStyle&) const;
+
+  // Return true if this box in itself is a valid column spanner, without
+  // checking the ancestry whether it will actually become one. In order to
+  // return true, `column-span` needs to be `all` and there are also certain
+  // additional requirements to the box itself.
+  bool IsSelfValidColumnSpanner(const ComputedStyle&) const;
+  bool IsSelfValidColumnSpanner() const {
+    NOT_DESTROYED();
+    return IsSelfValidColumnSpanner(Style());
+  }
+
+  // Return true if the ancestry between this box and the nearest multicol
+  // container allows column spanners. Among other things, this box needs to be
+  // in the block formatting context established by the columns, and there may
+  // not be any transforms on the path. Note that this function doesn't care if
+  // this box itself is `column-span:all` or not. It just checks if the ancestry
+  // would allow for spanners at this location.
+  bool DoesAncestryAllowColumnSpanner(const ComputedStyle&) const;
+  bool DoesAncestryAllowColumnSpanner() const {
+    NOT_DESTROYED();
+    return DoesAncestryAllowColumnSpanner(Style());
+  }
+
+  // Return true if this box prevents descendants from becoming column spanners.
+  // This only performs checks on the box itself, and does not care whether or
+  // not the box is inside an ancestry that allows spanners.
+  bool ShouldPreventColumnSpannerDescendants() const;
+
+  // Mark (any) column spanner candidate descendants for layout. Descendants
+  // with `column-span:all` may have become valid spanners, because this box no
+  // longer prevents them from becoming a spanner (e.g. if a box used to
+  // establish a transform, but not anymore (transforms disqualify descendants
+  // from becoming spanners). Similarly, descendants with `column-span:all` that
+  // were previously valid spanners, may now have become invalid, because this
+  // box now e.g. sets a transform.
+  void MarkColumnSpannerCandidatesForLayoutIfNeeded();
+
+  void RemovePositionedObjects(LayoutObject* stay_within);
 
   bool MapToVisualRectInAncestorSpaceInternal(
       const LayoutBoxModelObject* ancestor,
       TransformState&,
-      VisualRectFlags = kDefaultVisualRectFlags) const override;
+      VisualRectFlags) const override;
 
   LayoutUnit ContainingBlockLogicalHeightForRelPositioned() const;
 
   LayoutUnit ContainingBlockLogicalWidthForContent() const override;
-
-  // Block flows subclass availableWidth/Height to handle multi column layout
-  // (shrinking the width/height available to children when laying out.)
-  LayoutUnit AvailableLogicalWidth() const {
-    NOT_DESTROYED();
-    return ContentLogicalWidth();
-  }
 
   // Return both scrollbars and scrollbar gutters (defined by scrollbar-gutter).
   inline PhysicalBoxStrut ComputeScrollbars() const {
@@ -777,12 +668,14 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
       return BoxStrut();
     } else {
       return ComputeScrollbarsInternal().ConvertToLogical(
-          StyleRef().GetWritingDirection());
+          Style().GetWritingDirection());
     }
   }
 
   bool IsUserScrollable() const;
-  virtual void Autoscroll(const PhysicalOffset&);
+  // Scrolls this box to reveal the specified position during autoscroll
+  // (e.g., during drag selection). Returns true if any scrolling occurred.
+  virtual bool Autoscroll(const PhysicalOffset&);
   PhysicalOffset CalculateAutoscrollDirection(
       const gfx::PointF& point_in_root_frame) const;
   static LayoutBox* FindAutoscrollable(LayoutObject*,
@@ -791,15 +684,15 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
 
   DISABLE_CFI_PERF bool HasAutoVerticalScrollbar() const {
     NOT_DESTROYED();
-    return HasNonVisibleOverflow() && StyleRef().HasAutoVerticalScroll();
+    return HasNonVisibleOverflow() && Style().HasAutoVerticalScroll();
   }
   DISABLE_CFI_PERF bool HasAutoHorizontalScrollbar() const {
     NOT_DESTROYED();
-    return HasNonVisibleOverflow() && StyleRef().HasAutoHorizontalScroll();
+    return HasNonVisibleOverflow() && Style().HasAutoHorizontalScroll();
   }
   DISABLE_CFI_PERF bool ScrollsOverflow() const {
     NOT_DESTROYED();
-    return HasNonVisibleOverflow() && StyleRef().ScrollsOverflow();
+    return HasNonVisibleOverflow() && Style().ScrollsOverflow();
   }
   // We place block-direction scrollbar on the left only if the writing-mode
   // is horizontal, so ShouldPlaceVerticalScrollbarOnLeft() is the same as
@@ -812,24 +705,26 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   }
   virtual bool ShouldPlaceBlockDirectionScrollbarOnLogicalLeft() const {
     NOT_DESTROYED();
-    return StyleRef().ShouldPlaceBlockDirectionScrollbarOnLogicalLeft();
+    return Style().ShouldPlaceBlockDirectionScrollbarOnLogicalLeft();
   }
 
   bool HasScrollableOverflowX() const {
     NOT_DESTROYED();
-    return ScrollsOverflowX() && ScrollWidth() != ClientWidth();
+    return ScrollsOverflowX() &&
+           ScrollWidth() != PhysicalPaddingBoxRect().Width();
   }
   bool HasScrollableOverflowY() const {
     NOT_DESTROYED();
-    return ScrollsOverflowY() && ScrollHeight() != ClientHeight();
+    return ScrollsOverflowY() &&
+           ScrollHeight() != PhysicalPaddingBoxRect().Height();
   }
   bool ScrollsOverflowX() const {
     NOT_DESTROYED();
-    return HasNonVisibleOverflow() && StyleRef().ScrollsOverflowX();
+    return HasNonVisibleOverflow() && Style().ScrollsOverflowX();
   }
   bool ScrollsOverflowY() const {
     NOT_DESTROYED();
-    return HasNonVisibleOverflow() && StyleRef().ScrollsOverflowY();
+    return HasNonVisibleOverflow() && Style().ScrollsOverflowY();
   }
 
   // Return true if this box is monolithic, i.e. unbreakable in a fragmentation
@@ -838,20 +733,28 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
 
   bool HasUnsplittableScrollingOverflow() const;
 
-  PhysicalRect LocalCaretRect(int caret_offset) const override;
+  PhysicalRect LocalCaretRect(int caret_offset,
+                              CaretShape caret_shape) const override;
 
   // Returns the intersection of all overflow clips which apply.
-  virtual PhysicalRect OverflowClipRect(
-      const PhysicalOffset& location,
-      OverlayScrollbarClipBehavior = kIgnoreOverlayScrollbarSize) const;
-  PhysicalRect ClipRect(const PhysicalOffset& location) const;
+  PhysicalRect OverflowClipRect() const {
+    NOT_DESTROYED();
+    return OverflowClipRect(kIgnoreOverlayScrollbarSize);
+  }
+  virtual PhysicalRect OverflowClipRect(OverlayScrollbarClipBehavior) const;
+  virtual PhysicalRect OverflowClipRectForScrollNode() const;
+  PhysicalRect CSSClipRect() const;
+
+  // The outsets from this box's border-box that the element's content should be
+  // clipped to, including overflow-clip-margin.
+  PhysicalBoxStrut BorderOutsetsForClipping() const;
 
   // Returns the combination of overflow clip, contain: paint clip and CSS clip
   // for this object.
-  PhysicalRect ClippingRect(const PhysicalOffset& location) const;
+  PhysicalRect ClippingRect() const;
 
   void ImageChanged(WrappedImagePtr, CanDeferInvalidation) override;
-  ResourcePriority ComputeResourcePriority() const final;
+  ResourcePriority ComputeResourcePriority() const override;
 
   PositionWithAffinity PositionForPointInFragments(const PhysicalOffset&) const;
 
@@ -859,7 +762,10 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     NOT_DESTROYED();
     return true;
   }
-  bool ShouldBeConsideredAsReplaced() const;
+
+  // Returns true if this object is a form-control element (excluding
+  // <fieldset>) or a fallback image.
+  bool IsSemiReplaced() const;
 
   // Return true if this block establishes a fragmentation context root (e.g. a
   // multicol container).
@@ -871,7 +777,7 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   bool IsWritingModeRoot() const {
     NOT_DESTROYED();
     return !Parent() ||
-           Parent()->StyleRef().GetWritingMode() != StyleRef().GetWritingMode();
+           Parent()->Style().GetWritingMode() != Style().GetWritingMode();
   }
 
   bool IsCustomItem() const;
@@ -887,52 +793,25 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     return Parent() && Parent()->IsLayoutGrid();
   }
 
+  bool IsGridLanesItem() const {
+    NOT_DESTROYED();
+    return Parent() && Parent()->IsLayoutGridLanes();
+  }
+
   bool IsMathItem() const {
     NOT_DESTROYED();
     return Parent() && Parent()->IsMathML();
   }
 
-  LayoutUnit FirstLineHeight() const override;
-
-  PhysicalOffset OffsetPoint(const Element* parent) const;
-  LayoutUnit OffsetLeft(const Element*) const final;
-  LayoutUnit OffsetTop(const Element*) const final;
+  PhysicalOffset OffsetPoint(const Element* parent) const final;
 
   // Create a new WritingModeConverter to handle offsets and rectangles inside
   // this container. This ignores TextDirection.
   WritingModeConverter CreateWritingModeConverter() const;
 
-  [[nodiscard]] LayoutUnit FlipForWritingMode(
-      LayoutUnit position,
-      LayoutUnit width = LayoutUnit()) const {
-    NOT_DESTROYED();
-    // The offset is in the block direction (y for horizontal writing modes, x
-    // for vertical writing modes).
-    if (!HasFlippedBlocksWritingMode()) [[likely]] {
-      return position;
-    }
-    DCHECK(!IsHorizontalWritingMode());
-    return Size().width - (position + width);
-  }
-  // Inherit other flipping methods from LayoutObject.
-  using LayoutObject::FlipForWritingMode;
+  virtual PhysicalOffset PhysicalLocation() const;
 
-  // Passing |flipped_blocks_container| causes flipped-block flipping w.r.t.
-  // that container, or LocationContainer() otherwise.
-  PhysicalOffset PhysicalLocation(
-      const LayoutBox* flipped_blocks_container = nullptr) const {
-    NOT_DESTROYED();
-    return PhysicalLocationInternal(flipped_blocks_container
-                                        ? flipped_blocks_container
-                                        : LocationContainer());
-  }
-
-  bool HasSelfVisualOverflow() const {
-    NOT_DESTROYED();
-    return VisualOverflowIsSet() &&
-           !PhysicalBorderBoxRect().Contains(
-               overflow_->visual_overflow->SelfVisualOverflowRect());
-  }
+  PhysicalRect BoundingBoxRelativeToFirstFragment() const override;
 
   bool HasVisualOverflow() const {
     NOT_DESTROYED();
@@ -946,23 +825,14 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   // Returns true if reading flow should be used on this LayoutBox's content.
   // https://drafts.csswg.org/css-display-4/#reading-flow
   bool IsReadingFlowContainer() const;
-  // Returns the elements corresponding to this LayoutBox's layout children,
+  // Returns the nodes corresponding to this LayoutBox's layout children,
   // sorted in reading flow if IsReadingFlowContainer().
-  const HeapVector<Member<Element>>& ReadingFlowElements() const;
+  const GCedHeapVector<Member<Node>>& ReadingFlowNodes() const;
 
   // See README.md for an explanation of scroll origin.
   gfx::Vector2d OriginAdjustmentForScrollbars() const;
   gfx::Point ScrollOrigin() const;
   PhysicalOffset ScrolledContentOffset() const;
-
-  // Scroll offset as snapped to physical pixels. This value should be used in
-  // any values used after layout and inside "layout code" that cares about
-  // where the content is displayed, rather than what the ideal offset is. For
-  // most other cases ScrolledContentOffset is probably more appropriate. This
-  // is the offset that's actually drawn to the screen.
-  // TODO(crbug.com/962299): Pixel-snapping before PrePaint (when we know the
-  // paint offset) is incorrect.
-  gfx::Vector2d PixelSnappedScrolledContentOffset() const;
 
   // Maps from scrolling contents space to box space and apply overflow
   // clip if needed. Returns true if no clipping applied or the flattened quad
@@ -971,11 +841,10 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   //
   // When applying offsets and not clips, the TransformAccumulation is
   // respected. If there is a clip, the TransformState is flattened first.
-  bool MapContentsRectToBoxSpace(
-      TransformState&,
-      TransformState::TransformAccumulation,
-      const LayoutObject& contents,
-      VisualRectFlags = kDefaultVisualRectFlags) const;
+  bool MapContentsRectToBoxSpace(TransformState&,
+                                 TransformState::TransformAccumulation,
+                                 const LayoutObject& contents,
+                                 VisualRectFlags = {}) const;
 
   // True if the contents scroll relative to this object. |this| must be a
   // containing block for |contents|.
@@ -1007,6 +876,15 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     NOTREACHED();
   }
 
+  // Get the LayoutBox for the actual content. That's usually `this`, but if the
+  // element creates multiple boxes (e.g. fieldsets and their anonymous content
+  // child box), it may return something else. The box returned will be the one
+  // that's created according to display type, scrollable overflow, and so on.
+  virtual LayoutBox* ContentLayoutBox() {
+    NOT_DESTROYED();
+    return this;
+  }
+
   ShapeOutsideInfo* GetShapeOutsideInfo() const;
 
   // CustomLayoutChild only exists if this LayoutBox is a IsCustomItem (aka. a
@@ -1015,10 +893,6 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   CustomLayoutChild* GetCustomLayoutChild() const;
   void AddCustomLayoutChildIfNeeded();
   void ClearCustomLayoutChild();
-
-  bool HitTestClippedOutByBorder(
-      const HitTestLocation&,
-      const PhysicalOffset& border_box_location) const;
 
   bool HitTestOverflowControl(HitTestResult&,
                               const HitTestLocation&,
@@ -1030,29 +904,22 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   void EnsureIsReadyForPaintInvalidation() override;
   void ClearPaintFlags() override;
 
-  bool HasControlClip() const;
 
   class MutableForPainting : public LayoutObject::MutableForPainting {
    public:
+    void SavePreviousPhysicalFragments();
     void SavePreviousSize() {
-      GetLayoutBox().previous_size_ = GetLayoutBox().Size();
+      GetLayoutBox().previous_size_ = GetLayoutBox().StitchedSize();
     }
-    void ClearPreviousSize() { GetLayoutBox().previous_size_ = PhysicalSize(); }
-    void SavePreviousOverflowData();
-    void ClearPreviousOverflowData() {
+    void SavePreviousVisualOverflowData();
+    void ClearPreviousVisualOverflowData() {
       DCHECK(!GetLayoutBox().HasVisualOverflow());
-      DCHECK(!GetLayoutBox().HasScrollableOverflow());
-      GetLayoutBox().overflow_ = nullptr;
-    }
-    void SavePreviousContentBoxRect() {
-      auto& rare_data = GetLayoutBox().EnsureRareData();
-      rare_data.has_previous_content_box_rect_ = true;
-      rare_data.previous_physical_content_box_rect_ =
-          GetLayoutBox().PhysicalContentBoxRect();
-    }
-    void ClearPreviousContentBoxRect() {
-      if (auto* rare_data = GetLayoutBox().rare_data_.Get())
-        rare_data->has_previous_content_box_rect_ = false;
+      if (Member<BoxOverflowModel>& overflow = GetLayoutBox().overflow_) {
+        overflow->previous_overflow_data.reset();
+        if (!overflow->scrollable_overflow) {
+          overflow = nullptr;
+        }
+      }
     }
 
     // Called from LayoutShiftTracker when we attach this LayoutBox to a node
@@ -1063,7 +930,7 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
         const PhysicalSize& size,
         const PhysicalRect& visual_overflow_rect);
 
-    void UpdateBackgroundPaintLocation();
+    void UpdateBackgroundPaintLocation(bool needs_root_element_group);
 
    protected:
     friend class LayoutBox;
@@ -1079,28 +946,26 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     return MutableForPainting(*this);
   }
 
+  PhysicalFragmentList PreviousPhysicalFragments() const {
+    NOT_DESTROYED();
+    return PhysicalFragmentList(previous_layout_results_);
+  }
+
   PhysicalSize PreviousSize() const {
     NOT_DESTROYED();
     return previous_size_;
   }
   PhysicalRect PreviousPhysicalContentBoxRect() const {
     NOT_DESTROYED();
-    return rare_data_ && rare_data_->has_previous_content_box_rect_
-               ? rare_data_->previous_physical_content_box_rect_
-               : PhysicalRect(PhysicalOffset(), PreviousSize());
+    return PhysicalContractedBoxRect(kContractToContentEdge, Style(),
+                                     PreviousPhysicalFragments(),
+                                     PreviousSize());
   }
   PhysicalRect PreviousVisualOverflowRect() const {
     NOT_DESTROYED();
     return overflow_ && overflow_->previous_overflow_data
                ? overflow_->previous_overflow_data
                      ->previous_visual_overflow_rect
-               : PhysicalRect(PhysicalOffset(), PreviousSize());
-  }
-  PhysicalRect PreviousScrollableOverflowRect() const {
-    NOT_DESTROYED();
-    return overflow_ && overflow_->previous_overflow_data
-               ? overflow_->previous_overflow_data
-                     ->previous_scrollable_overflow_rect
                : PhysicalRect(PhysicalOffset(), PreviousSize());
   }
   PhysicalRect PreviousSelfVisualOverflowRect() const {
@@ -1226,46 +1091,67 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   // https://drafts.csswg.org/css-anchor-position-1/#ref-for-valdef-anchor-implicit
   const LayoutObject* AcceptableImplicitAnchor() const;
 
-  const HeapVector<NonOverflowingScrollRange>* NonOverflowingScrollRanges()
+  // Finds the default anchor element based on StylePositionAnchor type.
+  const LayoutObject* FindDefaultAnchor() const;
+
+  const GCedHeapVector<NonOverflowingScrollRange>* NonOverflowingScrollRanges()
       const;
 
-  const BoxStrut& OutOfFlowInsetsForGetComputedStyle() const;
+  const PhysicalBoxStrut& InsetsForGetComputedStyle() const;
 
   Element* AccessibilityAnchor() const;
-  const HeapHashSet<Member<Element>>* DisplayLocksAffectedByAnchors() const;
+  const GCedHeapHashSet<Member<Element>>* DisplayLocksAffectedByAnchors() const;
   void NotifyContainingDisplayLocksForAnchorPositioning(
-      const HeapHashSet<Member<Element>>*
+      const GCedHeapHashSet<Member<Element>>*
           past_display_locks_affected_by_anchors,
-      const HeapHashSet<Member<Element>>* display_locks_affected_by_anchors)
+      const GCedHeapHashSet<Member<Element>>* display_locks_affected_by_anchors)
       const;
   bool NeedsAnchorPositionScrollAdjustmentInX() const;
   bool NeedsAnchorPositionScrollAdjustmentInY() const;
+
+  // The inset-modified containing block of this out-of-flow box, relative to
+  // the containing block's border-box.
+  // https://www.w3.org/TR/css-position-3/#inset-modified-containing-block
+  std::optional<PhysicalRect> InsetModifiedContainingBlockRect() const;
 
   using LayoutObject::GetBackgroundPaintLocation;
 
  protected:
   ~LayoutBox() override;
 
+  bool IsEligibleForPaintOrLayoutContainment() const override {
+    NOT_DESTROYED();
+    return true;
+  }
+
+  bool IsEligibleForSizeContainment() const override {
+    NOT_DESTROYED();
+    return true;
+  }
+
   virtual OverflowClipAxes ComputeOverflowClipAxes() const;
 
-  void WillBeDestroyed() override;
+  void WillBeDestroyed(const ComputedStyle*) override;
 
   void InsertedIntoTree() override;
   void WillBeRemovedFromTree() override;
 
   void StyleWillChange(StyleDifference,
-                       const ComputedStyle& new_style) override;
-  void StyleDidChange(StyleDifference, const ComputedStyle* old_style) override;
+                       const ComputedStyle* old_style,
+                       const ComputedStyle& new_style,
+                       StyleChangeContext&) override;
+  void StyleDidChange(StyleDifference,
+                      const ComputedStyle* old_style,
+                      const ComputedStyle& new_style,
+                      const StyleChangeContext&) override;
+  virtual bool ShouldBeHandledAsFloating(const ComputedStyle& style) const;
+  bool ShouldBeHandledAsFloating() const {
+    NOT_DESTROYED();
+    return ShouldBeHandledAsFloating(Style());
+  }
   void UpdateFromStyle() override;
 
   void InLayoutNGInlineFormattingContextWillChange(bool) final;
-
-  virtual ItemPosition SelfAlignmentNormalBehavior(
-      const LayoutBox* child = nullptr) const {
-    NOT_DESTROYED();
-    DCHECK(!child);
-    return ItemPosition::kStretch;
-  }
 
   PhysicalRect BackgroundPaintedExtent() const;
   virtual bool ForegroundIsKnownToBeOpaqueInRect(
@@ -1274,31 +1160,12 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   virtual bool ComputeBackgroundIsKnownToBeObscured() const;
   bool ComputeCanCompositeBackgroundAttachmentFixed() const override;
 
-  virtual bool HitTestChildren(HitTestResult&,
-                               const HitTestLocation&,
-                               const PhysicalOffset& accumulated_offset,
-                               HitTestPhase);
-
   void InvalidatePaint(const PaintInvalidatorContext&) const override;
 
   void ExcludeScrollbars(
       PhysicalRect&,
       OverlayScrollbarClipBehavior = kIgnoreOverlayScrollbarSize,
       ShouldIncludeScrollbarGutter = kIncludeScrollbarGutter) const;
-
-  LayoutUnit ContainingBlockLogicalHeightForPositioned(
-      const LayoutBoxModelObject* containing_block) const;
-
-  static bool SkipContainingBlockForPercentHeightCalculation(
-      const LayoutBox* containing_block);
-
-  virtual LayoutPoint LocationInternal() const {
-    NOT_DESTROYED();
-    return frame_location_;
-  }
-  // Allow LayoutMultiColumnSpannerPlaceholder to call LocationInternal() of
-  // other instances.
-  friend class LayoutMultiColumnSpannerPlaceholder;
 
   PhysicalOffset OffsetFromContainerInternal(
       const LayoutObject*,
@@ -1309,9 +1176,13 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   // Returns the CSS 'direction' property value when it is not atomic inline.
   TextDirection ResolvedDirection() const;
 
-  // RecalcScrollableOverflow implementations for LayoutNG.
-  RecalcScrollableOverflowResult RecalcScrollableOverflowNG();
-  RecalcScrollableOverflowResult RecalcChildScrollableOverflowNG();
+  static void RecalcFragmentScrollableOverflow(const PhysicalBoxFragment&,
+                                               RecalcScrollableOverflowResult&);
+  RecalcScrollableOverflowResult RecalcScrollableOverflow();
+  RecalcScrollableOverflowResult RecalcChildScrollableOverflow();
+
+  void SetVisualOverflow(const PhysicalRect& self,
+                         const PhysicalRect& contents);
 
  private:
   inline bool ScrollableOverflowIsSet() const {
@@ -1329,12 +1200,6 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
     return overflow_ && overflow_->visual_overflow;
   }
 
-  // The outsets from this box's border-box that the element's content should be
-  // clipped to, including overflow-clip-margin.
-  PhysicalBoxStrut BorderOutsetsForClipping() const;
-
-  void SetVisualOverflow(const PhysicalRect& self,
-                         const PhysicalRect& contents);
   void CopyVisualOverflowFromFragmentsWithoutInvalidations();
 
   void UpdateShapeOutsideInfoAfterStyleChange(const ComputedStyle&,
@@ -1368,12 +1233,12 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
 
   inline bool CanSkipComputeScrollbars() const {
     NOT_DESTROYED();
-    return (StyleRef().IsOverflowVisibleAlongBothAxes() ||
+    return (Style().IsOverflowVisibleAlongBothAxes() ||
             !HasNonVisibleOverflow() ||
             (GetScrollableArea() &&
              !GetScrollableArea()->HasHorizontalScrollbar() &&
              !GetScrollableArea()->HasVerticalScrollbar())) &&
-           StyleRef().IsScrollbarGutterAuto();
+           Style().IsScrollbarGutterAuto();
   }
 
   PhysicalBoxStrut ComputeScrollbarsInternal(
@@ -1381,36 +1246,9 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
       OverlayScrollbarClipBehavior = kIgnoreOverlayScrollbarSize,
       ShouldIncludeScrollbarGutter = kIncludeScrollbarGutter) const;
 
-  LayoutUnit FlipForWritingModeInternal(
-      LayoutUnit position,
-      LayoutUnit width,
-      const LayoutBox* box_for_flipping) const final {
-    NOT_DESTROYED();
-    DCHECK(!box_for_flipping || box_for_flipping == this);
-    return FlipForWritingMode(position, width);
-  }
-
-  PhysicalOffset PhysicalLocationInternal(
-      const LayoutBox* container_box) const {
-    NOT_DESTROYED();
-    DCHECK_EQ(container_box, LocationContainer());
-    LayoutPoint location = LocationInternal();
-    if (!container_box || !container_box->HasFlippedBlocksWritingMode())
-        [[likely]] {
-      return PhysicalOffset(location);
-    }
-
-    return PhysicalOffset(
-        container_box->Size().width - Size().width - location.X(),
-        location.Y());
-  }
-
   bool BackgroundClipBorderBoxIsEquivalentToPaddingBox() const;
-  BackgroundPaintLocation ComputeBackgroundPaintLocation() const;
-
-  // Compute the border-box size from physical fragments.
-  PhysicalSize ComputeSize() const;
-  void InvalidateCachedGeometry();
+  BackgroundPaintLocation ComputeBackgroundPaintLocation(
+      bool needs_root_element_group) const;
 
   // Clear LayoutObject fields of physical fragments.
   void DisassociatePhysicalFragments();
@@ -1418,20 +1256,16 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
  protected:
   // The CSS border box rect for this box.
   //
-  // The rectangle is in LocationContainer's physical coordinates in flipped
-  // block-flow direction of LocationContainer (see the COORDINATE SYSTEMS
-  // section in LayoutBoxModelObject). The location is the distance from this
-  // object's border edge to the LocationContainer's border edge. Thus it
-  // includes any logical top/left along with this box's margins. It doesn't
-  // include transforms, relative position offsets etc.
-  LayoutPoint frame_location_;
-
-  // TODO(crbug.com/1353190): Remove frame_size_.
-  PhysicalSize frame_size_;
+  // The location is the distance from the border edge of the first fragment of
+  // this object, to the border edge of the first fragment of
+  // LocationContainer(). It doesn't include transforms, relative position
+  // offsets etc.
+  PhysicalOffset frame_location_;
 
  private:
-  // Previous value of frame_size_, updated after paint invalidation.
+  // Previous stitched border-box size, updated after paint invalidation.
   PhysicalSize previous_size_;
+  LayoutResultList previous_layout_results_;
 
  protected:
   MinMaxSizes intrinsic_logical_widths_;
@@ -1440,9 +1274,6 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
   Member<MeasureCache> measure_cache_;
   LayoutResultList layout_results_;
 
-  // LayoutBoxUtils is used for the LayoutNG code querying protected methods on
-  // this class, e.g. determining the static-position of OOF elements.
-  friend class LayoutBoxUtils;
   friend class LayoutBoxTest;
 
  private:
@@ -1453,8 +1284,6 @@ class CORE_EXPORT LayoutBox : public LayoutBoxModelObject {
 
   Member<BoxOverflowModel> overflow_;
   Member<LayoutBoxRareData> rare_data_;
-
-  FRIEND_TEST_ALL_PREFIXES(LayoutMultiColumnSetTest, ScrollAnchroingCrash);
 };
 
 template <>
@@ -1462,40 +1291,8 @@ struct DowncastTraits<LayoutBox> {
   static bool AllowFrom(const LayoutObject& object) { return object.IsBox(); }
 };
 
-inline LayoutBox* LayoutBox::PreviousSiblingBox() const {
-  return To<LayoutBox>(PreviousSibling());
-}
-
-inline LayoutBox* LayoutBox::NextSiblingBox() const {
-  return To<LayoutBox>(NextSibling());
-}
-
-inline LayoutBox* LayoutBox::ParentBox() const {
-  return To<LayoutBox>(Parent());
-}
-
-inline LayoutBox* LayoutBox::FirstChildBox() const {
-  return To<LayoutBox>(SlowFirstChild());
-}
-
-inline LayoutBox* LayoutBox::LastChildBox() const {
-  return To<LayoutBox>(SlowLastChild());
-}
-
-inline LayoutBox* LayoutBox::PreviousSiblingMultiColumnBox() const {
-  DCHECK(IsLayoutMultiColumnSpannerPlaceholder() || IsLayoutMultiColumnSet());
-  LayoutBox* previous_box = PreviousSiblingBox();
-  if (previous_box->IsLayoutFlowThread())
-    return nullptr;
-  return previous_box;
-}
-
-inline LayoutBox* LayoutBox::NextSiblingMultiColumnBox() const {
-  DCHECK(IsLayoutMultiColumnSpannerPlaceholder() || IsLayoutMultiColumnSet());
-  return NextSiblingBox();
-}
-
 inline wtf_size_t LayoutBox::FirstInlineFragmentItemIndex() const {
+  NOT_DESTROYED();
   if (!IsInLayoutNGInlineFormattingContext())
     return 0u;
   return first_fragment_item_index_;

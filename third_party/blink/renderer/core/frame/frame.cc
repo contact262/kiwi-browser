@@ -33,8 +33,8 @@
 #include <memory>
 
 #include "base/metrics/histogram_functions.h"
+#include "base/strings/strcat.h"
 #include "third_party/blink/public/common/features.h"
-#include "third_party/blink/public/mojom/fenced_frame/fenced_frame.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/frame.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/frame_owner_properties.mojom-blink.h"
 #include "third_party/blink/public/web/web_local_frame.h"
@@ -45,7 +45,6 @@
 #include "third_party/blink/renderer/core/dom/document_type.h"
 #include "third_party/blink/renderer/core/dom/events/event.h"
 #include "third_party/blink/renderer/core/dom/increment_load_event_delay_count.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
 #include "third_party/blink/renderer/core/execution_context/window_agent_factory.h"
 #include "third_party/blink/renderer/core/frame/frame_owner.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
@@ -156,7 +155,8 @@ bool Frame::Detach(FrameDetachType type) {
     // In the case of a swap, detach is carefully coordinated with `Swap()`.
     // Intentionally avoid clearing the opener with `SetOpener(nullptr)` here,
     // since `Swap()` needs the original value to clone to the new frame.
-    DCHECK_EQ(FrameDetachType::kSwap, type);
+    DCHECK(type == FrameDetachType::kSwapForLocal ||
+           type == FrameDetachType::kSwapForRemote);
 
     // Clearing the window proxies can call back into `LocalFrameClient`, so
     // this must be done before nulling out `client_` below.
@@ -237,6 +237,26 @@ bool Frame::IsCrossOriginToParentOrOuterDocument() const {
   return !security_origin->CanAccess(parent_security_origin);
 }
 
+bool Frame::HasCrossOriginAncestorFrame() const {
+  DCHECK(GetSecurityContext());
+  if (IsInFencedFrameTree()) {
+    return true;
+  }
+  if (IsMainFrame()) {
+    return false;
+  }
+  const SecurityOrigin* security_origin =
+      GetSecurityContext()->GetSecurityOrigin();
+  for (const Frame* f = this; f; f = f->Tree().Parent()) {
+    const SecurityOrigin* ancestor_security_origin =
+        f->GetSecurityContext()->GetSecurityOrigin();
+    if (!security_origin->CanAccess(ancestor_security_origin)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 HTMLFrameOwnerElement* Frame::DeprecatedLocalOwner() const {
   return DynamicTo<HTMLFrameOwnerElement>(owner_.Get());
 }
@@ -251,20 +271,6 @@ ChromeClient& Frame::GetChromeClient() const {
   if (Page* page = GetPage())
     return page->GetChromeClient();
   return GetEmptyChromeClient();
-}
-
-Frame* Frame::FindUnsafeParentScrollPropagationBoundary() {
-  Frame* current_frame = this;
-  Frame* ancestor_frame = Tree().Parent();
-
-  while (ancestor_frame) {
-    if (!ancestor_frame->GetSecurityContext()->GetSecurityOrigin()->CanAccess(
-            GetSecurityContext()->GetSecurityOrigin()))
-      return current_frame;
-    current_frame = ancestor_frame;
-    ancestor_frame = ancestor_frame->Tree().Parent();
-  }
-  return nullptr;
 }
 
 LayoutEmbeddedContent* Frame::OwnerLayoutObject() const {
@@ -329,8 +335,7 @@ void Frame::NotifyUserActivationInFrameTree(
   // See the "Same-origin Visibility" section in |UserActivationState| class
   // doc.
   auto* local_frame = DynamicTo<LocalFrame>(this);
-  if (local_frame &&
-      RuntimeEnabledFeatures::UserActivationSameOriginVisibilityEnabled()) {
+  if (local_frame) {
     const SecurityOrigin* security_origin =
         local_frame->GetSecurityContext()->GetSecurityOrigin();
 
@@ -376,8 +381,9 @@ bool Frame::ConsumeTransientUserActivationInFrameTree() {
 
   // To record UMA once per consumption, we arbitrarily picked the LocalFrame
   // for root.
-  if (IsA<LocalFrame>(root))
+  if (IsA<LocalFrame>(root)) {
     root.user_activation_state_.RecordPreconsumptionUma();
+  }
 
   for (Frame* node = &root; node; node = node->Tree().TraverseNext())
     node->user_activation_state_.ConsumeIfActive();
@@ -431,32 +437,16 @@ void Frame::RenderFallbackContent() {
 }
 
 bool Frame::IsInFencedFrameTree() const {
-  DCHECK(!IsDetached());
-  if (!features::IsFencedFramesEnabled())
-    return false;
-
-  return GetPage() && GetPage()->IsMainFrameFencedFrameRoot();
+  return false;
 }
 
 bool Frame::IsFencedFrameRoot() const {
-  DCHECK(!IsDetached());
-  if (!features::IsFencedFramesEnabled())
-    return false;
-
-  return IsInFencedFrameTree() && IsMainFrame();
+  return false;
 }
 
 std::optional<blink::FencedFrame::DeprecatedFencedFrameMode>
 Frame::GetDeprecatedFencedFrameMode() const {
-  DCHECK(!IsDetached());
-
-  if (!features::IsFencedFramesEnabled())
-    return std::nullopt;
-
-  if (!IsInFencedFrameTree())
-    return std::nullopt;
-
-  return GetPage()->DeprecatedFencedFrameMode();
+  return std::nullopt;
 }
 
 void Frame::SetOwner(FrameOwner* owner) {
@@ -492,9 +482,8 @@ void Frame::UpdateVisibleToHitTesting() {
   bool self_visible_to_hit_testing = true;
   if (auto* local_owner = DynamicTo<HTMLFrameOwnerElement>(owner_.Get())) {
     self_visible_to_hit_testing =
-        local_owner->GetLayoutObject()
-            ? local_owner->GetLayoutObject()->Style()->VisibleToHitTesting()
-            : true;
+        !local_owner->GetLayoutObject() ||
+        local_owner->GetLayoutObject()->Style().VisibleToHitTesting();
   }
 
   bool visible_to_hit_testing =
@@ -589,6 +578,7 @@ void Frame::ApplyFrameOwnerProperties(
   owner->SetAllowFullscreen(properties->allow_fullscreen);
   owner->SetAllowPaymentRequest(properties->allow_payment_request);
   owner->SetIsDisplayNone(properties->is_display_none);
+  owner->SetResponsiveSizing(properties->responsive_sizing);
   owner->SetColorScheme(properties->color_scheme);
   owner->SetPreferredColorScheme(properties->preferred_color_scheme);
 }
@@ -644,15 +634,18 @@ void Frame::InsertAfter(Frame* new_child, Frame* previous_sibling) {
 base::OnceClosure Frame::ScheduleFormSubmission(
     FrameScheduler* scheduler,
     FormSubmission* form_submission) {
+  // Notify inspector about the imminent navigation synchronously,
+  // instead of in a later task, which might be deferred for a while.
+  // See https://crbug.com/350540984#comment32 for details.
+  form_submission->NotifyInspector();
   form_submit_navigation_task_ = PostCancellableTask(
       *scheduler->GetTaskRunner(TaskType::kDOMManipulation), FROM_HERE,
-      WTF::BindOnce(&FormSubmission::Navigate,
-                    WrapPersistent(form_submission)));
+      BindOnce(&FormSubmission::Navigate, WrapPersistent(form_submission)));
   form_submit_navigation_task_version_++;
 
-  return WTF::BindOnce(&Frame::CancelFormSubmissionWithVersion,
-                       WrapWeakPersistent(this),
-                       form_submit_navigation_task_version_);
+  return BindOnce(&Frame::CancelFormSubmissionWithVersion,
+                  WrapWeakPersistent(this),
+                  form_submit_navigation_task_version_);
 }
 
 void Frame::CancelFormSubmission() {
@@ -669,11 +662,14 @@ bool Frame::IsFormSubmissionPending() {
 }
 
 void Frame::FocusPage(LocalFrame* originating_frame) {
-  // We only allow focus to move to the |frame|'s page when the request comes
-  // from a user gesture. (See https://bugs.webkit.org/show_bug.cgi?id=33389.)
+  // To prevent unexpected focus stealing, only allow the focus to move to the
+  // |originating_frame|'s page if the request is initiated by a user
+  // gesture (has transient user activation) or if the |originating_frame|
+  // is specially permitted to change focus without user interaction.
   if (originating_frame &&
-      LocalFrame::HasTransientUserActivation(originating_frame)) {
-    // Ask the broswer process to focus the page.
+      (LocalFrame::HasTransientUserActivation(originating_frame) ||
+       originating_frame->GetSettings()->GetAllowUnrestrictedWindowFocus())) {
+    // Ask the browser process to focus the page.
     GetPage()->GetChromeClient().FocusPage();
 
     // Tattle on the frame that called |window.focus()|.
@@ -713,6 +709,66 @@ Frame* Frame::Top() {
   return parent;
 }
 
+Frame* Frame::CommonAncestor(const Frame* other) const {
+  if (!other || &Tree().Top() != &other->Tree().Top()) {
+    return nullptr;
+  }
+
+  const Frame* frame_a = this;
+  const Frame* frame_b = other;
+  unsigned depth_a = 0;
+  for (const Frame* frame = frame_a; frame; frame = frame->Parent()) {
+    ++depth_a;
+  }
+  unsigned depth_b = 0;
+  for (const Frame* frame = frame_b; frame; frame = frame->Parent()) {
+    ++depth_b;
+  }
+
+  while (depth_a > depth_b) {
+    frame_a = frame_a->Parent();
+    --depth_a;
+  }
+  while (depth_b > depth_a) {
+    frame_b = frame_b->Parent();
+    --depth_b;
+  }
+  while (frame_a != frame_b) {
+    frame_a = frame_a->Parent();
+    frame_b = frame_b->Parent();
+  }
+  return const_cast<Frame*>(frame_a);
+}
+
+bool Frame::IsFrameTreePathSameOrigin(const Frame* other) const {
+  Frame* common_ancestor = CommonAncestor(other);
+  if (!common_ancestor || !GetSecurityContext()) {
+    return false;
+  }
+
+  const SecurityOrigin* origin = GetSecurityContext()->GetSecurityOrigin();
+  auto has_same_origin = [origin](const Frame* frame) {
+    const SecurityContext* security_context = frame->GetSecurityContext();
+    const SecurityOrigin* frame_origin =
+        security_context ? security_context->GetSecurityOrigin() : nullptr;
+    return origin && frame_origin && origin->IsSameOriginWith(frame_origin);
+  };
+
+  for (const Frame* frame = this; frame != common_ancestor;
+       frame = frame->Parent()) {
+    if (!has_same_origin(frame)) {
+      return false;
+    }
+  }
+  for (const Frame* frame = other; frame != common_ancestor;
+       frame = frame->Parent()) {
+    if (!has_same_origin(frame)) {
+      return false;
+    }
+  }
+  return has_same_origin(common_ancestor);
+}
+
 bool Frame::AllowFocusWithoutUserActivation() {
   if (!features::IsFencedFramesEnabled())
     return true;
@@ -731,16 +787,19 @@ bool Frame::AllowFocusWithoutUserActivation() {
 
 bool Frame::Swap(WebLocalFrame* new_web_frame) {
   return SwapImpl(new_web_frame, mojo::NullAssociatedRemote(),
-                  mojo::NullAssociatedReceiver());
+                  mojo::NullAssociatedReceiver(),
+                  /*devtools_frame_token=*/std::nullopt);
 }
 
-bool Frame::Swap(WebRemoteFrame* new_web_frame,
-                 mojo::PendingAssociatedRemote<mojom::blink::RemoteFrameHost>
-                     remote_frame_host,
-                 mojo::PendingAssociatedReceiver<mojom::blink::RemoteFrame>
-                     remote_frame_receiver) {
+bool Frame::Swap(
+    WebRemoteFrame* new_web_frame,
+    mojo::PendingAssociatedRemote<mojom::blink::RemoteFrameHost>
+        remote_frame_host,
+    mojo::PendingAssociatedReceiver<mojom::blink::RemoteFrame>
+        remote_frame_receiver,
+    const std::optional<base::UnguessableToken>& devtools_frame_token) {
   return SwapImpl(new_web_frame, std::move(remote_frame_host),
-                  std::move(remote_frame_receiver));
+                  std::move(remote_frame_receiver), devtools_frame_token);
 }
 
 bool Frame::SwapImpl(
@@ -748,7 +807,8 @@ bool Frame::SwapImpl(
     mojo::PendingAssociatedRemote<mojom::blink::RemoteFrameHost>
         remote_frame_host,
     mojo::PendingAssociatedReceiver<mojom::blink::RemoteFrame>
-        remote_frame_receiver) {
+        remote_frame_receiver,
+    const std::optional<base::UnguessableToken>& devtools_frame_token) {
   TRACE_EVENT0("navigation", "Frame::SwapImpl");
   std::string_view histogram_suffix =
       (new_web_frame->IsWebLocalFrame() ? "Local" : "Remote");
@@ -763,7 +823,12 @@ bool Frame::SwapImpl(
   // `Detach()` to mutate the frame tree and cause cached values to become
   // invalid.
   FrameOwner* owner = owner_;
-  FrameSwapScope frame_swap_scope(owner);
+  if (auto* owner_element = DynamicTo<HTMLFrameOwnerElement>(owner)) {
+    // The caller is responsible for opening a FrameSwapScope that covers the
+    // whole swap, including SetEmbeddedContentView attachment, so that we don't
+    // broadcast changes to FrameOwnerProperties::is_display_none too eagerly.
+    DCHECK(owner_element->IsSwappingFrames());
+  }
   Page* page = page_;
   AtomicString name = Tree().GetName();
 
@@ -780,10 +845,13 @@ bool Frame::SwapImpl(
                                *parent_local_frame->GetDocument())
                          : nullptr;
 
+  const FrameDetachType swap_type = new_web_frame->IsWebLocalFrame()
+                                        ? FrameDetachType::kSwapForLocal
+                                        : FrameDetachType::kSwapForRemote;
   // Unload the current Document in this frame: this calls unload handlers,
   // detaches child frames, etc. Since this runs script, make sure this frame
   // wasn't detached before continuing with the swap.
-  if (!Detach(FrameDetachType::kSwap)) {
+  if (!Detach(swap_type)) {
     // If the Swap() fails, it should be because the frame has been detached
     // already. Otherwise the caller will not detach the frame when we return
     // false, and the browser and renderer will disagree about the destruction
@@ -811,11 +879,11 @@ bool Frame::SwapImpl(
     DCHECK(remote_frame_host && remote_frame_receiver);
     CHECK(!WebFrame::ToCoreFrame(*new_web_frame));
     To<WebRemoteFrameImpl>(new_web_frame)
-        ->InitializeCoreFrame(*page, owner, WebFrame::FromCoreFrame(parent_),
-                              nullptr, FrameInsertType::kInsertLater, name,
-                              &window_agent_factory(), devtools_frame_token_,
-                              std::move(remote_frame_host),
-                              std::move(remote_frame_receiver));
+        ->InitializeCoreFrame(
+            *page, owner, WebFrame::FromCoreFrame(parent_), nullptr,
+            FrameInsertType::kInsertLater, name, &window_agent_factory(),
+            devtools_frame_token.value_or(devtools_frame_token_),
+            std::move(remote_frame_host), std::move(remote_frame_receiver));
     // At this point, a `RemoteFrame` will have already updated
     // `Page::MainFrame()` or `FrameOwner::ContentFrame()` as appropriate, and
     // its `parent_` pointer is also populated.
@@ -875,10 +943,9 @@ bool Frame::SwapImpl(
     DCHECK_EQ(owner, new_local_frame->Owner());
     if (owner) {
       owner->SetContentFrame(*new_local_frame);
-
-      if (auto* frame_owner_element = DynamicTo<HTMLFrameOwnerElement>(owner)) {
-        frame_owner_element->SetEmbeddedContentView(new_local_frame->View());
-      }
+      // Note: we do not call SetEmbeddedContentView on the owner here, because
+      // the new view is normally not ready yet. Once the document commits,
+      // LocalFrame::CreateView() -> AttachViewToOwner() will do that.
     } else {
       Page* new_page = new_local_frame->GetPage();
       if (page != new_page) {
@@ -919,11 +986,11 @@ bool Frame::SwapImpl(
         CHECK(!DynamicTo<RemoteFrame>(new_page->MainFrame())
                    ->IsRemoteFrameHostRemoteBound());
         // Trigger the detachment of the new page's placeholder main
-        // RemoteFrame. Note that we also use `FrameDetachType::kSwap` here
-        // instead of kRemove to avoid triggering destructive action on the new
-        // Page and the provisional LocalFrame that will be swapped in (e.g.
+        // RemoteFrame. Note that we also use `FrameDetachType::kSwapForLocal`
+        // here instead of kRemove to avoid triggering destructive action on the
+        // new Page and the provisional LocalFrame that will be swapped in (e.g.
         // clearing the opener, or detaching the provisional frame).
-        new_page->MainFrame()->Detach(FrameDetachType::kSwap);
+        new_page->MainFrame()->Detach(FrameDetachType::kSwapForLocal);
       }
 
       // Set the provisioanl LocalFrame to become the new page's main frame.
@@ -935,9 +1002,8 @@ bool Frame::SwapImpl(
 
       // This trace event is needed to detect the main frame of the
       // renderer in telemetry metrics. See crbug.com/692112#c11.
-      TRACE_EVENT_INSTANT1("loading", "markAsMainFrame",
-                           TRACE_EVENT_SCOPE_THREAD, "frame",
-                           ::blink::GetFrameIdForTracing(new_local_frame));
+      TRACE_EVENT_INSTANT("loading", "markAsMainFrame", "frame",
+                          ::blink::GetFrameIdForTracing(new_local_frame));
     }
   }
 
@@ -1014,27 +1080,27 @@ void Frame::DetachFromParent() {
   Parent()->RemoveChild(this);
 }
 
-HeapVector<Member<Resource>> Frame::AllResourcesUnderFrame() {
-  DCHECK(base::FeatureList::IsEnabled(features::kMemoryCacheStrongReference));
-
-  HeapVector<Member<Resource>> resources;
-  if (IsLocalFrame()) {
-    if (auto* this_local_frame = DynamicTo<LocalFrame>(this)) {
-      HeapHashSet<Member<Resource>> local_frame_resources =
-          this_local_frame->GetDocument()
-              ->Fetcher()
-              ->MoveResourceStrongReferences();
-      for (Resource* resource : local_frame_resources) {
-        resources.push_back(resource);
-      }
+void Frame::DeprecatedAdjustOffsetByAncestorFrames(gfx::Point* origin_point) {
+  CHECK(!RuntimeEnabledFeatures::AvoidEmbeddedContentViewLocationEnabled());
+  CHECK(origin_point);
+  Frame* current_frame = this;
+  while (current_frame->Owner()) {
+    if (auto* frame_view = current_frame->View()) {
+      gfx::Point location = frame_view->DeprecatedLocation();
+      origin_point->Offset(-location.x(), -location.y());
     }
+    current_frame = current_frame->Parent();
   }
+}
 
-  for (Frame* child = Tree().FirstChild(); child;
-       child = child->Tree().NextSibling()) {
-    resources.AppendVector(child->AllResourcesUnderFrame());
-  }
-  return resources;
+bool Frame::IsDescendantOf(const Frame* other) const {
+  const Frame* current = this;
+  do {
+    if (current == other) {
+      return true;
+    }
+  } while ((current = current->Parent()));
+  return false;
 }
 
 }  // namespace blink

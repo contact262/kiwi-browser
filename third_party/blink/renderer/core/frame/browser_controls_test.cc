@@ -30,12 +30,16 @@
 #include "third_party/blink/renderer/core/frame/browser_controls.h"
 
 #include "build/build_config.h"
+#include "cc/test/scoped_browser_controls_linear_animation.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/input/web_coalesced_input_event.h"
+#include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/web/web_element.h"
 #include "third_party/blink/public/web/web_settings.h"
 #include "third_party/blink/renderer/core/css/css_variable_data.h"
+#include "third_party/blink/renderer/core/css/document_style_environment_variables.h"
+#include "third_party/blink/renderer/core/css/style_engine.h"
 #include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/dom/qualified_name.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
@@ -74,8 +78,13 @@ const int64_t kShowHideMaxDurationMs = 200;
 // but browser controls state is propagated into blink::BrowserControls through
 // LayerTreeHost::ApplyCompositorChanges. Additional tests relating to cc state
 // can be found under LayerTreeHostImplBrowserControlsTest.
-class BrowserControlsTest : public testing::Test,
-                            public ScopedMockOverlayScrollbars {
+//
+// TODO(crbug.com/489060623): Fix unit tests when running with snap animation
+// and remove ScopedBrowserControlsLinearAnimation.
+class BrowserControlsTest
+    : public testing::Test,
+      private cc::test::ScopedBrowserControlsLinearAnimation,
+      public ScopedMockOverlayScrollbars {
  public:
   BrowserControlsTest() : base_url_("http://www.test.com/") {
     RegisterMockedHttpURLLoad("large-div.html");
@@ -117,8 +126,8 @@ class BrowserControlsTest : public testing::Test,
 
   void RegisterMockedHttpURLLoad(const std::string& file_name) {
     url_test_helpers::RegisterMockedURLLoadFromBase(
-        WebString::FromUTF8(base_url_), test::CoreTestDataPath(),
-        WebString::FromUTF8(file_name));
+        WebString::FromUtf8(base_url_), test::CoreTestDataPath(),
+        WebString::FromUtf8(file_name));
   }
 
   WebGestureEvent GenerateEvent(WebInputEvent::Type type,
@@ -186,8 +195,16 @@ class BrowserControlsTest : public testing::Test,
     CompositeForTest(base::Milliseconds(kShowHideMaxDurationMs));
   }
 
-  void SetSafeAreaInsets(LocalFrame* frame, const gfx::Insets& insets) {
+  void SetMaxSafeAreaInsets(LocalFrame* frame, const gfx::Insets& insets) {
     GetWebView()->GetPage()->SetMaxSafeAreaInsets(frame, insets);
+  }
+
+  String ResolveSafeAreaInsetsTop() {
+    return ResolveSafeAreaInsetsTop(GetFrame());
+  }
+
+  String ResolveSafeAreaInsetsTop(LocalFrame* frame) {
+    return ResolveEnvVar(frame, "safe-area-inset-top");
   }
 
   String ResolveSafeAreaInsetsBottom() {
@@ -195,11 +212,18 @@ class BrowserControlsTest : public testing::Test,
   }
 
   String ResolveSafeAreaInsetsBottom(LocalFrame* frame) {
+    return ResolveEnvVar(frame, "safe-area-inset-bottom");
+  }
+
+  String ResolveEnvVar(const char* var_name) {
+    return ResolveEnvVar(GetFrame(), var_name);
+  }
+
+  String ResolveEnvVar(LocalFrame* frame, const char* var_name) {
     DocumentStyleEnvironmentVariables& vars =
         frame->GetDocument()->GetStyleEngine().EnsureEnvironmentVariables();
 
-    CSSVariableData* data =
-        vars.ResolveVariable(AtomicString("safe-area-inset-bottom"), {});
+    CSSVariableData* data = vars.ResolveVariable(AtomicString(var_name), {});
     EXPECT_NE(nullptr, data);
     return data->Serialize();
   }
@@ -212,9 +236,11 @@ class BrowserControlsTest : public testing::Test,
   base::TimeDelta accumulated_animation_delay_;
 };
 
-class BrowserControlsSimTest : public SimTest {
+class BrowserControlsSimTest
+    : private cc::test::ScopedBrowserControlsLinearAnimation,
+      public SimTest {
  public:
-  BrowserControlsSimTest() {}
+  BrowserControlsSimTest() = default;
 
   void SetUp() override {
     SimTest::SetUp();
@@ -357,48 +383,10 @@ TEST_F(BrowserControlsTest, MAYBE(HideBottomControlsOnScrollDown)) {
             GetFrame()->View()->LayoutViewport()->GetScrollOffset());
 }
 
-TEST_F(BrowserControlsTest,
-       MAYBE(DynamicSafeAreaInsetBottomUntilScrollDownFinished)) {
-  ScopedDynamicSafeAreaInsetsForTest dynamic_safe_area_insets(true);
-  ScopedDynamicSafeAreaInsetsOnScrollForTest on_scroll(false);
-
-  WebViewImpl* web_view = Initialize();
-  web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
-
-  // initialize browser controls to be shown.
-  web_view->GetBrowserControls().SetShownRatio(0.0, 1);
-  web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
-                                      0, 50.f, true);
-  CompositeForTest();
-  // Bottom insets should be 0, as browser control is presented and it's taller
-  // than the bottom of the insets.
-  EXPECT_EQ("0px", ResolveSafeAreaInsetsBottom());
-
-  VerticalScroll(-40.0f);
-
-  // The safe area does not update until the scroll is finished.
-  EXPECT_FLOAT_EQ(0.2f, web_view->GetBrowserControls().BottomShownRatio());
-  EXPECT_EQ("0px", ResolveSafeAreaInsetsBottom());
-
-  // Simulate the scroll is finished, and call the browser control
-  // to resize the page.
-  FinishAnimation();
-  web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
-                                      0, 50.f, false);
-  UpdateAllLifecyclePhases();
-
-  EXPECT_FLOAT_EQ(0.f, web_view->GetBrowserControls().BottomShownRatio());
-  EXPECT_EQ("30px", ResolveSafeAreaInsetsBottom());
-}
-
 TEST_F(BrowserControlsTest, MAYBE(DynamicSafeAreaInsetBottomScrollDown)) {
-  ScopedDynamicSafeAreaInsetsForTest dynamic_safe_area_insets(true);
-  ScopedDynamicSafeAreaInsetsOnScrollForTest on_scroll(true);
-
   WebViewImpl* web_view = Initialize();
   web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
 
   // initialize browser controls to be shown.
   web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
@@ -426,6 +414,63 @@ TEST_F(BrowserControlsTest, MAYBE(DynamicSafeAreaInsetBottomScrollDown)) {
 
   EXPECT_FLOAT_EQ(0.f, web_view->GetBrowserControls().BottomShownRatio());
   EXPECT_EQ("30px", ResolveSafeAreaInsetsBottom());
+}
+
+TEST_F(BrowserControlsTest, MAYBE(DynamicSafeAreaInsetTopScrollDown)) {
+  WebViewImpl* web_view = Initialize();
+  web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_top(30));
+
+  // Initialize top browser controls to be shown.
+  web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
+                                      50.f, 0, true);
+  web_view->GetBrowserControls().SetShownRatio(1.0, 0.0);
+  CompositeForTest();
+  // Top insets should be 0, as browser control is presented and it's taller
+  // than the top of the insets.
+  EXPECT_EQ("0px", ResolveSafeAreaInsetsTop());
+
+  // Scroll down partially to hide top controls.
+  VerticalScroll(-40.0f);
+
+  // shown_ratio (0.2) = 1 - scroll_offset(40) / top_controls_height(50)
+  // inset.top (20) = safe_area_insets.top(30) -
+  //                  top_controls_height(50) * shown_ratio (0.2)
+  EXPECT_FLOAT_EQ(0.2f, web_view->GetBrowserControls().TopShownRatio());
+  EXPECT_EQ("20px", ResolveSafeAreaInsetsTop());
+
+  // Browser controls should become completely hidden.
+  VerticalScroll(-40.0f);
+
+  EXPECT_FLOAT_EQ(0.f, web_view->GetBrowserControls().TopShownRatio());
+  EXPECT_EQ("30px", ResolveSafeAreaInsetsTop());
+}
+
+TEST_F(BrowserControlsTest, SafeAreaInsetAccountsForBrowserZoom) {
+  WebViewImpl* web_view = Initialize();
+  web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
+  web_view->MainFrameViewWidget()->SetZoomLevel(ZoomFactorToZoomLevel(1.6));
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_top(30).set_bottom(30));
+
+  web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
+                                      50.f, 50.f, true);
+  CompositeForTest();
+  EXPECT_EQ("18.75px", ResolveSafeAreaInsetsTop());
+  EXPECT_EQ("18.75px", ResolveSafeAreaInsetsBottom());
+}
+
+TEST_F(BrowserControlsTest, SafeAreaInsetAccountsForDSF) {
+  WebViewImpl* web_view = Initialize();
+  web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
+  web_view->MainFrameViewWidget()->SetDeviceScaleFactorForTesting(2.5);
+  web_view->MainFrameViewWidget()->SetZoomLevel(ZoomFactorToZoomLevel(2.0));
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_top(30).set_bottom(30));
+
+  web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
+                                      50.f, 50.f, true);
+  CompositeForTest();
+  EXPECT_EQ("15px", ResolveSafeAreaInsetsTop());
+  EXPECT_EQ("15px", ResolveSafeAreaInsetsBottom());
 }
 
 // Scrolling up should show browser controls.
@@ -494,50 +539,10 @@ TEST_F(BrowserControlsTest, MAYBE(ShowBottomControlsOnScrollUp)) {
             GetFrame()->View()->LayoutViewport()->GetScrollOffset());
 }
 
-TEST_F(BrowserControlsTest,
-       MAYBE(DynamicSafeAreaInsetBottomUntilScrollUpFinished)) {
-  ScopedDynamicSafeAreaInsetsForTest dynamic_safe_area_insets(true);
-  ScopedDynamicSafeAreaInsetsOnScrollForTest on_scroll(false);
-
-  WebViewImpl* web_view = Initialize();
-  web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
-
-  // initialize browser controls to be shown.
-  web_view->GetBrowserControls().SetShownRatio(0, 0);
-  web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
-                                      0, 50.f, false);
-  CompositeForTest();
-
-  // Bottom insets should be 30, as browser control is fully hidden.
-  EXPECT_EQ("30px", ResolveSafeAreaInsetsBottom());
-
-  VerticalScroll(40.0f);
-
-  // Safe area insets does not update when DynamicSafeAreaInsetsOnScroll
-  // flag is disabled.
-  EXPECT_FLOAT_EQ(0.8f, web_view->GetBrowserControls().BottomShownRatio());
-  EXPECT_EQ("30px", ResolveSafeAreaInsetsBottom());
-
-  // Simulate the scroll is finished, and call the browser control
-  // to resize the page.
-  FinishAnimation();
-  web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
-                                      0, 50.f, true);
-  UpdateAllLifecyclePhases();
-
-  // Browser controls full shown when the entire scroll is finished.
-  EXPECT_FLOAT_EQ(1.0f, web_view->GetBrowserControls().BottomShownRatio());
-  EXPECT_EQ("0px", ResolveSafeAreaInsetsBottom());
-}
-
 TEST_F(BrowserControlsTest, MAYBE(DynamicSafeAreaInsetBottomScrollUp)) {
-  ScopedDynamicSafeAreaInsetsForTest dynamic_safe_area_insets(true);
-  ScopedDynamicSafeAreaInsetsOnScrollForTest on_scroll(true);
-
   WebViewImpl* web_view = Initialize();
   web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
 
   // initialize browser controls to be shown.
   web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
@@ -567,6 +572,37 @@ TEST_F(BrowserControlsTest, MAYBE(DynamicSafeAreaInsetBottomScrollUp)) {
   EXPECT_EQ("0px", ResolveSafeAreaInsetsBottom());
 }
 
+TEST_F(BrowserControlsTest, MAYBE(DynamicSafeAreaInsetTopScrollUp)) {
+  WebViewImpl* web_view = Initialize();
+  web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_top(30));
+
+  // Initialize top browser controls to be hidden.
+  web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
+                                      50.f, 0, true);
+  web_view->GetBrowserControls().SetShownRatio(0, 0);
+  CompositeForTest();
+
+  // Top insets should be 30, as browser control is fully hidden.
+  EXPECT_EQ("30px", ResolveSafeAreaInsetsTop());
+
+  VerticalScroll(20.0f);
+
+  // shown_ratio (0.4) = scroll_offset(20) / top_controls_height(50)
+  // inset.top (10) = safe_area_insets.top(30) -
+  //                  top_controls_height(50) * shown_ratio (0.4)
+  EXPECT_FLOAT_EQ(0.4f, web_view->GetBrowserControls().TopShownRatio());
+  EXPECT_EQ("10px", ResolveSafeAreaInsetsTop());
+
+  VerticalScroll(20.0f);
+
+  // shown_ratio (0.8) = scroll_offset(40) / top_controls_height(50)
+  // inset.top (0) = max(0, safe_area_insets.top(30) -
+  //                 top_controls_height(50) * shown_ratio (0.8))
+  EXPECT_FLOAT_EQ(0.8f, web_view->GetBrowserControls().TopShownRatio());
+  EXPECT_EQ("0px", ResolveSafeAreaInsetsTop());
+}
+
 // Scrolling up after previous scroll downs should cause browser controls to be
 // shown only after all previously scrolled down amount is compensated.
 TEST_F(BrowserControlsTest, MAYBE(ScrollDownThenUp)) {
@@ -576,7 +612,8 @@ TEST_F(BrowserControlsTest, MAYBE(ScrollDownThenUp)) {
                                       50.f, 0, true);
   web_view->GetBrowserControls().SetShownRatio(1, 1);
   GetFrame()->View()->GetScrollableArea()->SetScrollOffset(
-      ScrollOffset(0, 100), mojom::blink::ScrollType::kProgrammatic);
+      ScrollOffset(0, 100), mojom::blink::ScrollType::kProgrammatic,
+      cc::ScrollSourceType::kNone);
   CompositeForTest();
 
   GetWebFrameWidget()->DispatchThroughCcInputHandler(
@@ -635,7 +672,8 @@ TEST_F(BrowserControlsTest, MAYBE(ScrollUpThenDown)) {
                                       50.f, 0, false);
   web_view->GetBrowserControls().SetShownRatio(0, 0);
   GetFrame()->View()->GetScrollableArea()->SetScrollOffset(
-      ScrollOffset(0, 100), mojom::blink::ScrollType::kProgrammatic);
+      ScrollOffset(0, 100), mojom::blink::ScrollType::kProgrammatic,
+      cc::ScrollSourceType::kNone);
   CompositeForTest();
 
   GetWebFrameWidget()->DispatchThroughCcInputHandler(
@@ -765,7 +803,8 @@ TEST_F(BrowserControlsTest, MAYBE(ScrollableSubregionScrollFirst)) {
                                       50.f, 0, true);
   web_view->GetBrowserControls().SetShownRatio(1, 1);
   GetFrame()->View()->GetScrollableArea()->SetScrollOffset(
-      ScrollOffset(0, 50), mojom::blink::ScrollType::kProgrammatic);
+      ScrollOffset(0, 50), mojom::blink::ScrollType::kProgrammatic,
+      cc::ScrollSourceType::kNone);
   CompositeForTest();
 
   // Test scroll down
@@ -833,7 +872,8 @@ TEST_F(BrowserControlsTest, MAYBE(ScrollableIframeScrollFirst)) {
                                       50.f, 0, true);
   web_view->GetBrowserControls().SetShownRatio(1, 1);
   GetFrame()->View()->GetScrollableArea()->SetScrollOffset(
-      ScrollOffset(0, 50), mojom::blink::ScrollType::kProgrammatic);
+      ScrollOffset(0, 50), mojom::blink::ScrollType::kProgrammatic,
+      cc::ScrollSourceType::kNone);
   CompositeForTest();
 
   // Test scroll down
@@ -896,32 +936,32 @@ TEST_F(BrowserControlsTest, MAYBE(ScrollableIframeScrollFirst)) {
 
 TEST_F(BrowserControlsTest,
        MAYBE(SetMaxSafeAreaInsetWithDynamicSafeAreaInsets)) {
-  ScopedDynamicSafeAreaInsetsForTest dynamic_safe_area_insets(true);
-
   WebViewImpl* web_view = Initialize();
   web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_top(30).set_bottom(30));
 
   // initialize browser controls to be shown.
-  web_view->GetBrowserControls().SetShownRatio(0.0, 1);
+  web_view->GetBrowserControls().SetShownRatio(1, 1);
   web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
-                                      0, 50.f, true);
+                                      50.f, 50.f, true);
   CompositeForTest();
-  // Bottom insets should be 0, as browser control is presented and it's taller
-  // than the bottom of the insets.
+  // Top and bottom insets should be 0, as browser controls are presented and
+  // taller than the insets.
+  EXPECT_EQ("0px", ResolveSafeAreaInsetsTop());
   EXPECT_EQ("0px", ResolveSafeAreaInsetsBottom());
 
-  // Simulate setting a new safe area inset (e.g. screen rotation).
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(60));
+  // Simulate setting a new max safe area inset (e.g. screen rotation).
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_top(60).set_bottom(60));
 
   // New safe area 10px = 60px - 50px.
+  EXPECT_EQ("10px", ResolveSafeAreaInsetsTop(GetFrame()));
   EXPECT_EQ("10px", ResolveSafeAreaInsetsBottom(GetFrame()));
 }
 
 TEST_F(BrowserControlsTest, MAYBE(SetMaxSafeAreaInsetWithSubFrames)) {
   WebViewImpl* web_view = Initialize("fullscreen_iframe.html");
   web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(false);
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
 
   // initialize browser controls to be shown.
   web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
@@ -942,18 +982,16 @@ TEST_F(BrowserControlsTest, MAYBE(SetMaxSafeAreaInsetWithSubFrames)) {
   UpdateAllLifecyclePhases();
 
   // Main frame's SAI should remain the same.
-  SetSafeAreaInsets(iframe, gfx::Insets().set_bottom(40));
+  SetMaxSafeAreaInsets(iframe, gfx::Insets().set_bottom(40));
   EXPECT_EQ("30px", ResolveSafeAreaInsetsBottom(GetFrame()));
   EXPECT_EQ("40px", ResolveSafeAreaInsetsBottom(iframe));
 }
 
 TEST_F(BrowserControlsTest,
        MAYBE(SetMaxSafeAreaInsetWithSubFramesWithDynamicSafeAreaInsets)) {
-  ScopedDynamicSafeAreaInsetsForTest dynamic_safe_area_insets(true);
-
   WebViewImpl* web_view = Initialize("fullscreen_iframe.html");
   web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(30));
 
   // initialize browser controls to be shown.
   web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
@@ -974,15 +1012,54 @@ TEST_F(BrowserControlsTest,
   UpdateAllLifecyclePhases();
 
   // Main frame's SAI should remain the same.
-  SetSafeAreaInsets(iframe, gfx::Insets().set_bottom(40));
+  SetMaxSafeAreaInsets(iframe, gfx::Insets().set_bottom(40));
   EXPECT_EQ("30px", ResolveSafeAreaInsetsBottom(GetFrame()));
   EXPECT_EQ("40px", ResolveSafeAreaInsetsBottom(iframe));
 
-  // Simulate setting the main frame with a different SAI - the main frame's SAI
-  // is forced to go through even there's a fullscreen element.
-  SetSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(40));
+  // Simulate setting the main frame with a different max SAI - the main frame's
+  // SAI is forced to go through even there's a fullscreen element.
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_bottom(40));
   EXPECT_EQ("40px", ResolveSafeAreaInsetsBottom(GetFrame()));
   EXPECT_EQ("40px", ResolveSafeAreaInsetsBottom(iframe));
+}
+
+TEST_F(BrowserControlsTest, MAYBE(SafeAreaMaxInsetVars)) {
+  WebViewImpl* web_view = Initialize();
+  web_view->GetSettings()->SetDynamicSafeAreaInsetsEnabled(true);
+  gfx::Size widget_size = web_view->MainFrameViewWidget()->Size();
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_top(30).set_bottom(30));
+
+  // Initialize with top and bottom controls shown.
+  web_view->GetBrowserControls().SetShownRatio(1, 1);
+  web_view->ResizeWithBrowserControls(widget_size, 50.f, 50.f, true);
+  CompositeForTest();
+
+  EXPECT_EQ("0px", ResolveSafeAreaInsetsTop());
+  EXPECT_EQ("30px", ResolveEnvVar("safe-area-max-inset-top"));
+  EXPECT_EQ("0px", ResolveSafeAreaInsetsBottom());
+  EXPECT_EQ("30px", ResolveEnvVar("safe-area-max-inset-bottom"));
+
+  // Scroll to hide top and bottom controls.
+  VerticalScroll(-40.0f);
+  FinishAnimation();
+  web_view->ResizeWithBrowserControls(widget_size, 50.f, 50.f, false);
+  UpdateAllLifecyclePhases();
+
+  // safe-area-max-inset-top and safe-area-max-inset-bottom should stay the
+  // same.
+  EXPECT_EQ("30px", ResolveSafeAreaInsetsTop());
+  EXPECT_EQ("30px", ResolveEnvVar("safe-area-max-inset-top"));
+  EXPECT_EQ("30px", ResolveSafeAreaInsetsBottom());
+  EXPECT_EQ("30px", ResolveEnvVar("safe-area-max-inset-bottom"));
+
+  // Simulate setting a new max safe area inset (e.g. screen rotation).
+  SetMaxSafeAreaInsets(GetFrame(), gfx::Insets().set_top(60).set_bottom(60));
+  EXPECT_EQ("60px", ResolveEnvVar("safe-area-max-inset-top"));
+  EXPECT_EQ("60px", ResolveEnvVar("safe-area-max-inset-bottom"));
+
+  // Other safe-area-max-inset-* vars are 0.
+  EXPECT_EQ("0px", ResolveEnvVar("safe-area-max-inset-left"));
+  EXPECT_EQ("0px", ResolveEnvVar("safe-area-max-inset-right"));
 }
 
 // Browser controls visibility should remain consistent when height is changed.
@@ -1019,7 +1096,8 @@ TEST_F(BrowserControlsTest, MAYBE(ZeroHeightMeansNoEffect)) {
                                       0, 0, false);
   web_view->GetBrowserControls().SetShownRatio(0, 0);
   GetFrame()->View()->GetScrollableArea()->SetScrollOffset(
-      ScrollOffset(0, 100), mojom::blink::ScrollType::kProgrammatic);
+      ScrollOffset(0, 100), mojom::blink::ScrollType::kProgrammatic,
+      cc::ScrollSourceType::kNone);
   CompositeForTest();
 
   EXPECT_FLOAT_EQ(0.f, web_view->GetBrowserControls().ContentOffset());
@@ -1112,7 +1190,8 @@ TEST_F(BrowserControlsSimTest, MAYBE(StateConstraints)) {
   Compositor().BeginFrame();
 
   GetDocument().View()->GetScrollableArea()->SetScrollOffset(
-      ScrollOffset(0, 100), mojom::blink::ScrollType::kProgrammatic);
+      ScrollOffset(0, 100), mojom::blink::ScrollType::kProgrammatic,
+      cc::ScrollSourceType::kNone);
   // Setting permitted state should change the content offset to match the
   // constraint.
   Compositor().LayerTreeHost()->UpdateBrowserControlsState(
@@ -1215,8 +1294,8 @@ TEST_F(BrowserControlsTest, MAYBE(DontAffectLayoutHeight)) {
   // so
   // 50% should result in both the position:fixed and position: absolute divs
   // having 150px of height.
-  Element* abs_pos = GetElementById(WebString::FromUTF8("abs"));
-  Element* fixed_pos = GetElementById(WebString::FromUTF8("fixed"));
+  Element* abs_pos = GetElementById(WebString("abs"));
+  Element* fixed_pos = GetElementById(WebString("fixed"));
   EXPECT_FLOAT_EQ(150.f, abs_pos->GetBoundingClientRect()->height());
   EXPECT_FLOAT_EQ(150.f, fixed_pos->GetBoundingClientRect()->height());
 
@@ -1281,9 +1360,8 @@ TEST_F(BrowserControlsSimTest, MAYBE(AffectLayoutHeightWhenConstrained)) {
       std::nullopt);
   Compositor().BeginFrame();
 
-  Element* abs_pos = GetDocument().getElementById(WebString::FromUTF8("abs"));
-  Element* fixed_pos =
-      GetDocument().getElementById(WebString::FromUTF8("fixed"));
+  Element* abs_pos = GetDocument().getElementById(WebString("abs"));
+  Element* fixed_pos = GetDocument().getElementById(WebString("fixed"));
 
   ASSERT_EQ(100.f, WebView().GetBrowserControls().ContentOffset());
 
@@ -1390,8 +1468,7 @@ TEST_F(BrowserControlsSimTest, MAYBE(AffectViewportConstrainedSticky)) {
       std::nullopt);
   Compositor().BeginFrame();
 
-  Element* sticky_pos =
-      GetDocument().getElementById(WebString::FromUTF8("sticky"));
+  Element* sticky_pos = GetDocument().getElementById(WebString("sticky"));
   ASSERT_EQ(100.f, WebView().GetBrowserControls().ContentOffset());
   ASSERT_EQ(300, GetDocument().GetFrame()->View()->GetLayoutSize().height());
   EXPECT_FLOAT_EQ(300.f, sticky_pos->GetBoundingClientRect()->bottom());
@@ -1450,8 +1527,8 @@ TEST_P(BrowserControlsViewportUnitTest, MAYBE(DontAffectStaticUnits)) {
 
   // Static '*vh' units should be based on the viewport when the browser
   // controls are hidden.
-  Element* abs_pos = GetElementById(WebString::FromUTF8("abs"));
-  Element* fixed_pos = GetElementById(WebString::FromUTF8("fixed"));
+  Element* abs_pos = GetElementById(WebString("abs"));
+  Element* fixed_pos = GetElementById(WebString("fixed"));
   EXPECT_FLOAT_EQ(param.height, abs_pos->GetBoundingClientRect()->height());
   EXPECT_FLOAT_EQ(param.height, fixed_pos->GetBoundingClientRect()->height());
 
@@ -1482,7 +1559,7 @@ TEST_P(BrowserControlsViewportUnitTest, MAYBE(DontAffectStaticUnits)) {
   // Static *vw units should not change when scrollbar disappears.
   EXPECT_FLOAT_EQ(param.width, abs_pos->GetBoundingClientRect()->width());
   EXPECT_FLOAT_EQ(param.width, fixed_pos->GetBoundingClientRect()->width());
-  Element* spacer = GetElementById(WebString::FromUTF8("spacer"));
+  Element* spacer = GetElementById(WebString("spacer"));
   ASSERT_TRUE(spacer);
   spacer->remove();
   UpdateAllLifecyclePhases();
@@ -1514,8 +1591,8 @@ TEST_F(BrowserControlsTest, MAYBE(DoAffectDVHUnits)) {
   ASSERT_EQ(100.f, web_view->GetBrowserControls().ContentOffset());
 
   // 'dvh' units should respond according to the current state of the controls.
-  Element* abs_pos = GetElementById(WebString::FromUTF8("abs"));
-  Element* fixed_pos = GetElementById(WebString::FromUTF8("fixed"));
+  Element* abs_pos = GetElementById(WebString("abs"));
+  Element* fixed_pos = GetElementById(WebString("fixed"));
   EXPECT_FLOAT_EQ(150.f, abs_pos->GetBoundingClientRect()->height());
   EXPECT_FLOAT_EQ(150.f, fixed_pos->GetBoundingClientRect()->height());
 
@@ -1559,7 +1636,7 @@ TEST_F(BrowserControlsTest, MAYBE(DoAffectDVHUnits)) {
   // dvw units should not change when scrollbar disappears.
   EXPECT_FLOAT_EQ(200.f, abs_pos->GetBoundingClientRect()->width());
   EXPECT_FLOAT_EQ(200.f, fixed_pos->GetBoundingClientRect()->width());
-  Element* spacer = GetElementById(WebString::FromUTF8("spacer"));
+  Element* spacer = GetElementById(WebString("spacer"));
   ASSERT_TRUE(spacer);
   spacer->remove();
   UpdateAllLifecyclePhases();
@@ -1590,8 +1667,8 @@ TEST_F(BrowserControlsTest, MAYBE(DontAffectVHUnitsWithScale)) {
   // we have to account for the minimum page scale factor. Since both boxes
   // are 50vh, and layout scale = 0.5, we have a vh viewport of 400 / 0.5 = 800
   // so we expect 50vh to be 400px.
-  Element* abs_pos = GetElementById(WebString::FromUTF8("abs"));
-  Element* fixed_pos = GetElementById(WebString::FromUTF8("fixed"));
+  Element* abs_pos = GetElementById(WebString("abs"));
+  Element* fixed_pos = GetElementById(WebString("fixed"));
   EXPECT_FLOAT_EQ(400.f, abs_pos->GetBoundingClientRect()->height());
   EXPECT_FLOAT_EQ(400.f, fixed_pos->GetBoundingClientRect()->height());
 
@@ -1662,8 +1739,8 @@ TEST_F(BrowserControlsTest, MAYBE(VHUnitsWithTopMinHeight)) {
   // 'vh' units should be based on the viewport when the browser controls are
   // hidden. However, the viewport height will be limited by the min-height
   // since the top controls can't completely hide.
-  Element* abs_pos = GetElementById(WebString::FromUTF8("abs"));
-  Element* fixed_pos = GetElementById(WebString::FromUTF8("fixed"));
+  Element* abs_pos = GetElementById(WebString("abs"));
+  Element* fixed_pos = GetElementById(WebString("fixed"));
   float div_height = 0.5f * (300 + (100 - 20));
   EXPECT_FLOAT_EQ(div_height, abs_pos->GetBoundingClientRect()->height());
   EXPECT_FLOAT_EQ(div_height, fixed_pos->GetBoundingClientRect()->height());
@@ -1711,8 +1788,8 @@ TEST_F(BrowserControlsTest, MAYBE(VHUnitsWithBottomMinHeight)) {
   // 'vh' units should be based on the viewport when the browser controls are
   // hidden. However, the viewport height will be limited by the min-height
   // since the top and bottom controls can't completely hide.
-  Element* abs_pos = GetElementById(WebString::FromUTF8("abs"));
-  Element* fixed_pos = GetElementById(WebString::FromUTF8("fixed"));
+  Element* abs_pos = GetElementById(WebString("abs"));
+  Element* fixed_pos = GetElementById(WebString("fixed"));
   float div_height = 0.5f * (250 + (100 - 20) + (50 - 10));
   EXPECT_FLOAT_EQ(div_height, abs_pos->GetBoundingClientRect()->height());
   EXPECT_FLOAT_EQ(div_height, fixed_pos->GetBoundingClientRect()->height());
@@ -1760,8 +1837,8 @@ TEST_F(BrowserControlsTest, MAYBE(VHUnitsWithMinHeightsChanging)) {
   // 'vh' units should be based on the viewport when the browser controls are
   // hidden. However, the viewport height will be limited by the min-height
   // since the top and bottom controls can't completely hide.
-  Element* abs_pos = GetElementById(WebString::FromUTF8("abs"));
-  Element* fixed_pos = GetElementById(WebString::FromUTF8("fixed"));
+  Element* abs_pos = GetElementById(WebString("abs"));
+  Element* fixed_pos = GetElementById(WebString("fixed"));
   float div_height = 0.5f * (250 + (100 - 20) + (50 - 10));
   EXPECT_FLOAT_EQ(div_height, abs_pos->GetBoundingClientRect()->height());
   EXPECT_FLOAT_EQ(div_height, fixed_pos->GetBoundingClientRect()->height());
@@ -1869,7 +1946,7 @@ TEST_F(BrowserControlsTest,
     GetVisualViewport().ClampToBoundaries();
     view->LayoutViewport()->SetScrollOffset(
         view->LayoutViewport()->GetScrollOffset(),
-        mojom::blink::ScrollType::kProgrammatic);
+        mojom::blink::ScrollType::kProgrammatic, cc::ScrollSourceType::kNone);
 
     ASSERT_EQ(80.f, web_view->GetBrowserControls().ContentOffset());
     EXPECT_EQ(expected_root_offset, root_viewport->GetScrollOffset().y());
@@ -1926,8 +2003,8 @@ TEST_F(BrowserControlsSimTest, MAYBE(ViewportUnitsWhenControlsLocked)) {
   ASSERT_EQ(100.f, WebView().GetBrowserControls().ContentOffset());
   ASSERT_EQ(300, GetDocument().View()->GetLayoutSize().height());
 
-  Element* abs_pos = GetDocument().getElementById(AtomicString("abs"));
-  Element* fixed_pos = GetDocument().getElementById(AtomicString("fixed"));
+  Element* abs_pos = GetElementById("abs");
+  Element* fixed_pos = GetElementById("fixed");
 
   // Lock the browser controls to hidden.
   {
@@ -1991,8 +2068,6 @@ TEST_F(BrowserControlsTest, MAYBE(TopControlsSizeAdjustment)) {
 }
 
 // Test the size adjustment sent to the viewport when bottom controls exist.
-// There should never be an adjustment since the bottom controls do not change
-// the content offset.
 TEST_F(BrowserControlsTest, MAYBE(BottomControlsSizeAdjustment)) {
   WebViewImpl* web_view = Initialize();
   web_view->ResizeWithBrowserControls(web_view->MainFrameViewWidget()->Size(),
@@ -2008,6 +2083,26 @@ TEST_F(BrowserControlsTest, MAYBE(BottomControlsSizeAdjustment)) {
   web_view->GetBrowserControls().SetShownRatio(0.0, 0.0);
   EXPECT_FLOAT_EQ(0.f,
                   web_view->GetBrowserControls().UnreportedSizeAdjustment());
+}
+
+TEST_F(BrowserControlsTest, MAYBE(TopControlsMinHeightNoSizeAdjustment)) {
+  WebViewImpl* web_view = Initialize();
+  gfx::Size viewport_size = web_view->MainFrameViewWidget()->Size();
+
+  cc::BrowserControlsParams params;
+  params.top_controls_height = 50.f;
+  params.top_controls_min_height = 50.f;
+  params.browser_controls_shrink_blink_size = false;
+
+  web_view->ResizeWithBrowserControls(viewport_size, viewport_size, params);
+  web_view->GetBrowserControls().SetShownRatio(/* top_ratio */ 1,
+                                               /* bottom_ratio */ 0);
+
+  // With top controls shown and height == min_height, there should be no size
+  // adjustment, even with browser_controls_shrink_blink_size == false.
+  EXPECT_FLOAT_EQ(0.f,
+                  web_view->GetBrowserControls().UnreportedSizeAdjustment());
+  EXPECT_FLOAT_EQ(0.f, GetVisualViewport().MaximumScrollOffset().y());
 }
 
 TEST_F(BrowserControlsTest, MAYBE(GrowingHeightKeepsTopControlsHidden)) {

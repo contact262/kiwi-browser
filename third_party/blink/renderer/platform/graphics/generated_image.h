@@ -35,7 +35,7 @@ namespace blink {
 
 class PLATFORM_EXPORT GeneratedImage : public Image {
  public:
-  bool CurrentFrameHasSingleSecurityOrigin() const override { return true; }
+  bool HasSingleSecurityOrigin() const override { return true; }
 
   bool HasIntrinsicSize() const override { return false; }
 
@@ -72,9 +72,13 @@ class PLATFORM_EXPORT GeneratedImage : public Image {
       const ImageDrawOptions& draw_options);
 
   // FIXME: Implement this to be less conservative.
-  bool CurrentFrameKnownToBeOpaque() override { return false; }
+  bool IsOpaque() override { return false; }
 
-  GeneratedImage(const gfx::SizeF& size) : size_(size) {}
+  explicit GeneratedImage(const gfx::SizeF& size)
+      : Image(/*observer=*/nullptr,
+              /*is_multipart=*/false,
+              /*is_cors_same_origin=*/true),
+        size_(size) {}
 
   // Implementation hook for `CreateShader()`. Is passed a source rectangle
   // (see `CreateShader()` above) that should be painted onto the provided

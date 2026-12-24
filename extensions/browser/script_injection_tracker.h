@@ -12,6 +12,7 @@
 #include "extensions/common/extension_id.h"
 #include "extensions/common/mojom/context_type.mojom-forward.h"
 #include "extensions/common/mojom/host_id.mojom-forward.h"
+#include "extensions/common/mojom/injection_type.mojom-shared.h"
 #include "url/gurl.h"
 
 namespace content {
@@ -25,8 +26,10 @@ namespace extensions {
 
 class ActiveTabPermissionGranter;
 class Extension;
+class ExtensionActionRunner;
 class ExtensionWebContentsObserver;
 class UserScriptLoader;
+class PermissionsManager;
 class PermissionsUpdater;
 class RequestContentScript;
 class ScriptExecutor;
@@ -90,6 +93,22 @@ class ScriptInjectionTracker {
   static ExtensionIdSet GetExtensionsThatRanContentScriptsInProcess(
       const content::RenderProcessHost& process);
 
+  // Manually registers that the extension with the given `extension_id` has run
+  // a content script in `process`. This is intended for testing purposes to
+  // simulate script injection state without requiring a full navigation or
+  // renderer-side injection.
+  static void AddExtensionThatRanContentScriptsInProcessForTesting(
+      const content::RenderProcessHost& process,
+      const ExtensionId& extension_id);
+
+  // Manually registers that the extension with the given `extension_id` has run
+  // a user script in `process`. This is intended for testing purposes to
+  // simulate script injection state without requiring a full navigation or
+  // renderer-side injection.
+  static void AddExtensionThatRanUserScriptsInProcessForTesting(
+      const content::RenderProcessHost& process,
+      const ExtensionId& extension_id);
+
   // The few methods below are called by ExtensionWebContentsObserver to notify
   // ScriptInjectionTracker about various events.  The methods correspond
   // directly to methods of content::WebContentsObserver with the same names.
@@ -102,18 +121,36 @@ class ScriptInjectionTracker {
 
   // Called before ExtensionMsg_ExecuteCode is sent to a renderer process
   // (typically when handling chrome.tabs.executeScript or a similar API call).
+  // If `is_withheld` is true (because host access is currently withheld), the
+  // injection is recorded as pending on `frame` and will only be finalized if
+  // `ExtensionActionRunner` later permits it to run.
   //
   // The caller needs to ensure that if `host_id.type() == HostID::EXTENSIONS`,
   // then the extension with the given `host_id` exists and is enabled.
   static void WillExecuteCode(base::PassKey<ScriptExecutor> pass_key,
                               ScriptType script_type,
                               content::RenderFrameHost* frame,
-                              const mojom::HostID& host_id);
+                              const mojom::HostID& host_id,
+                              bool is_withheld);
 
   // Called before `extensions::mojom::LocalFrame::ExecuteDeclarativeScript` is
   // invoked in a renderer process (e.g. when handling RequestContentScript
-  // action of the `chrome.declarativeContent` API).
+  // action of the `chrome.declarativeContent` API). If `is_withheld` is true
+  // (because host access is currently withheld), the injection is recorded as
+  // pending on `frame` and will only be finalized if `ExtensionActionRunner`
+  // later permits it to run.
   static void WillExecuteCode(base::PassKey<RequestContentScript> pass_key,
+                              content::RenderFrameHost* frame,
+                              const Extension& extension,
+                              bool is_withheld);
+
+  // Called when `ExtensionActionRunner` permits a script injection to run in
+  // `frame`. For `kProgrammaticScript` and `kDeclarativeScript`, this finalizes
+  // a pending injection that was previously recorded while host access was
+  // withheld. For `kContentScript`, this records any matching scripts for the
+  // extension in `frame`'s process.
+  static void WillExecuteCode(base::PassKey<ExtensionActionRunner> pass_key,
+                              mojom::InjectionType script_type,
                               content::RenderFrameHost* frame,
                               const Extension& extension);
 
@@ -131,9 +168,17 @@ class ScriptInjectionTracker {
       content::RenderProcessHost& process);
 
   // Called right after the given renderer `process` is notified about
-  // permission updates.
+  // permission updates, including policy host restriction updates.
   static void DidUpdatePermissionsInRenderer(
       base::PassKey<PermissionsUpdater> pass_key,
+      const Extension& extension,
+      content::RenderProcessHost& process);
+
+  // Called right after the given renderer `process` is notified about user
+  // host restriction updates (e.g. the user unrestricting a site), once the
+  // browser-side restrictions have been updated.
+  static void DidUpdatePermissionsInRenderer(
+      base::PassKey<PermissionsManager> pass_key,
       const Extension& extension,
       content::RenderProcessHost& process);
 

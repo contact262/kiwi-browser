@@ -17,7 +17,7 @@ AccountsPolicyManagerFactory* AccountsPolicyManagerFactory::GetInstance() {
 // static
 AccountsPolicyManager* AccountsPolicyManagerFactory::GetForProfile(
     Profile* profile) {
-  DCHECK(profile);
+  CHECK(profile, base::NotFatalUntil::M162);
   return static_cast<AccountsPolicyManager*>(
       GetInstance()->GetServiceForBrowserContext(profile, true));
 }
@@ -42,4 +42,8 @@ AccountsPolicyManagerFactory::BuildServiceInstanceForBrowserContext(
     content::BrowserContext* context) const {
   Profile* profile = Profile::FromBrowserContext(context);
   return std::make_unique<AccountsPolicyManager>(profile);
+}
+
+bool AccountsPolicyManagerFactory::ServiceIsCreatedWithBrowserContext() const {
+  return true;
 }

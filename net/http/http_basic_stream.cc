@@ -4,10 +4,10 @@
 
 #include "net/http/http_basic_stream.h"
 
-#include <set>
 #include <string_view>
 #include <utility>
 
+#include "base/containers/flat_set.h"
 #include "base/functional/bind.h"
 #include "net/http/http_network_session.h"
 #include "net/http/http_raw_request_headers.h"
@@ -106,16 +106,18 @@ bool HttpBasicStream::CanReuseConnection() const {
   return state_.CanReuseConnection();
 }
 
-int64_t HttpBasicStream::GetTotalReceivedBytes() const {
-  if (parser())
+base::ByteSize HttpBasicStream::GetTotalReceivedBytes() const {
+  if (parser()) {
     return parser()->received_bytes();
-  return 0;
+  }
+  return base::ByteSize(0);
 }
 
-int64_t HttpBasicStream::GetTotalSentBytes() const {
-  if (parser())
+base::ByteSize HttpBasicStream::GetTotalSentBytes() const {
+  if (parser()) {
     return parser()->sent_bytes();
-  return 0;
+  }
+  return base::ByteSize(0);
 }
 
 bool HttpBasicStream::GetLoadTimingInfo(
@@ -175,7 +177,7 @@ void HttpBasicStream::SetRequestHeadersCallback(
   request_headers_callback_ = std::move(callback);
 }
 
-const std::set<std::string>& HttpBasicStream::GetDnsAliases() const {
+const base::flat_set<std::string>& HttpBasicStream::GetDnsAliases() const {
   return state_.GetDnsAliases();
 }
 
@@ -192,6 +194,15 @@ void HttpBasicStream::OnHandshakeConfirmed(CompletionOnceCallback callback,
     confirm_handshake_end_ = base::TimeTicks::Now();
   }
   std::move(callback).Run(rv);
+}
+
+void HttpBasicStream::PopulateLoadTimingInternalInfo(
+    LoadTimingInternalInfo* load_timing_internal_info) const {
+  CHECK(load_timing_internal_info);
+  if (state_.connection()) {
+    load_timing_internal_info->resolution_details =
+        state_.connection()->resolution_details();
+  }
 }
 
 }  // namespace net

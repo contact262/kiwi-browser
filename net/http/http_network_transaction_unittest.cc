@@ -2,11 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40284755): Remove this and spanify to fix the errors.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "net/http/http_network_transaction.h"
 
 #include <math.h>  // ceil
@@ -14,6 +9,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -23,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/byte_size.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/files/file_path.h"
@@ -39,6 +36,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/simple_test_clock.h"
 #include "base/test/simple_test_tick_clock.h"
@@ -57,8 +55,10 @@
 #include "net/base/ip_endpoint.h"
 #include "net/base/load_timing_info.h"
 #include "net/base/load_timing_info_test_util.h"
+#include "net/base/load_timing_internal_info.h"
 #include "net/base/net_errors.h"
 #include "net/base/network_anonymization_key.h"
+#include "net/base/network_handle.h"
 #include "net/base/network_isolation_key.h"
 #include "net/base/privacy_mode.h"
 #include "net/base/proxy_chain.h"
@@ -115,10 +115,12 @@
 #include "net/socket/connection_attempts.h"
 #include "net/socket/mock_client_socket_pool_manager.h"
 #include "net/socket/next_proto.h"
+#include "net/socket/socket_pool_additional_capacity.h"
 #include "net/socket/socket_tag.h"
 #include "net/socket/socket_test_util.h"
 #include "net/socket/socks_connect_job.h"
 #include "net/socket/ssl_client_socket.h"
+#include "net/spdy/spdy_http_utils.h"
 #include "net/spdy/spdy_session.h"
 #include "net/spdy/spdy_session_pool.h"
 #include "net/spdy/spdy_test_util_common.h"
@@ -191,12 +193,19 @@ const std::u16string kWrongPassword(u"wrongpassword");
 const char kAlternativeServiceHttpHeader[] =
     "Alt-Svc: h2=\"mail.example.org:443\"\r\n";
 
+constexpr char kStreamRequestSuccessHistogram[] =
+    "Net.NetworkTransaction.StreamRequestCompleteTime4.Success";
+constexpr char kStreamRequestFailureHistogram[] =
+    "Net.NetworkTransaction.StreamRequestCompleteTime4.Failure";
+constexpr char kStreamRequestH3SuccessHistogram[] =
+    "Net.NetworkTransaction.StreamRequestCompleteTime4.GoogleHost.Success";
+
 int GetIdleSocketCountInTransportSocketPool(HttpNetworkSession* session) {
   if (base::FeatureList::IsEnabled(features::kHappyEyeballsV3)) {
     return session->http_stream_pool()->TotalIdleStreamCount();
   }
   return session
-      ->GetSocketPool(HttpNetworkSession::NORMAL_SOCKET_POOL,
+      ->GetSocketPool(HttpNetworkSession::SocketPoolType::kNormal,
                       ProxyChain::Direct())
       ->IdleSocketCount();
 }
@@ -210,7 +219,7 @@ bool IsTransportSocketPoolStalled(HttpNetworkSession* session) {
     return session->http_stream_pool()->IsPoolStalled();
   }
   return session
-      ->GetSocketPool(HttpNetworkSession::NORMAL_SOCKET_POOL,
+      ->GetSocketPool(HttpNetworkSession::SocketPoolType::kNormal,
                       ProxyChain::Direct())
       ->IsStalled();
 }
@@ -218,8 +227,8 @@ bool IsTransportSocketPoolStalled(HttpNetworkSession* session) {
 // Takes in a Value created from a NetLogHttpResponseParameter, and returns
 // a JSONified list of headers as a single string.  Uses single quotes instead
 // of double quotes for easier comparison.
-std::string GetHeaders(const base::Value::Dict& params) {
-  const base::Value::List* header_list = params.FindList("headers");
+std::string GetHeaders(const base::DictValue& params) {
+  const base::ListValue* header_list = params.FindList("headers");
   if (!header_list) {
     return "";
   }
@@ -412,37 +421,34 @@ TransportInfo EmbeddedHttpServerTransportInfo() {
 }
 
 struct TestParams {
-  TestParams(bool priority_header_enabled, bool happy_eyeballs_v3_enabled)
-      : priority_header_enabled(priority_header_enabled),
-        happy_eyeballs_v3_enabled(happy_eyeballs_v3_enabled) {}
+  explicit TestParams(int happy_eyeballs_version)
+      : happy_eyeballs_version(happy_eyeballs_version) {
+    CHECK_LE(1, happy_eyeballs_version);
+    CHECK_LE(happy_eyeballs_version, 3);
+  }
 
-  bool priority_header_enabled;
-  bool happy_eyeballs_v3_enabled;
+  // Value from 1 to 3.
+  int happy_eyeballs_version;
 };
 
 std::vector<TestParams> GetTestParams() {
-  return {TestParams(/*priority_header_enabled=*/true,
-                     /*happy_eyeballs_v3_enabled=*/false),
-          TestParams(/*priority_header_enabled=*/false,
-                     /*happy_eyeballs_v3_enabled=*/false),
-          TestParams(/*priority_header_enabled=*/true,
-                     /*happy_eyeballs_v3_enabled=*/true)};
+  return {TestParams(/*happy_eyeballs_version=*/1),
+          TestParams(/*happy_eyeballs_version=*/2),
+          TestParams(/*happy_eyeballs_version=*/3)};
 }
 
 }  // namespace
 
-// TODO(crbug.com/365771838): Add tests for non-ip protection nested proxy
-// chains if support is enabled for all builds.
 class HttpNetworkTransactionTestBase : public PlatformTest,
                                        public WithTaskEnvironment {
  public:
   ~HttpNetworkTransactionTestBase() override {
     // Important to restore the per-pool limit first, since the pool limit must
     // always be greater than group limit, and the tests reduce both limits.
-    ClientSocketPoolManager::set_max_sockets_per_pool(
-        HttpNetworkSession::NORMAL_SOCKET_POOL, old_max_pool_sockets_);
-    ClientSocketPoolManager::set_max_sockets_per_group(
-        HttpNetworkSession::NORMAL_SOCKET_POOL, old_max_group_sockets_);
+    ClientSocketPoolManager::set_socket_soft_cap_per_pool_for_test(
+        HttpNetworkSession::SocketPoolType::kNormal, old_socket_soft_cap_);
+    ClientSocketPoolManager::set_max_sockets_per_group_for_test(
+        HttpNetworkSession::SocketPoolType::kNormal, old_max_group_sockets_);
   }
 
  protected:
@@ -461,7 +467,7 @@ class HttpNetworkTransactionTestBase : public PlatformTest,
             /*ssl_client_context=*/nullptr,
             /*socket_performance_watcher_factory=*/nullptr,
             /*network_quality_estimator=*/nullptr,
-            /*net_log=*/nullptr,
+            /*net_log=*/NetLog::Get(),
             /*websocket_endpoint_lock_manager=*/nullptr,
             /*http_server_properties=*/nullptr,
             /*alpn_protos=*/nullptr,
@@ -471,9 +477,9 @@ class HttpNetworkTransactionTestBase : public PlatformTest,
         spdy_util_(/*use_priority_header=*/true),
         ssl_(ASYNC, OK),
         old_max_group_sockets_(ClientSocketPoolManager::max_sockets_per_group(
-            HttpNetworkSession::NORMAL_SOCKET_POOL)),
-        old_max_pool_sockets_(ClientSocketPoolManager::max_sockets_per_pool(
-            HttpNetworkSession::NORMAL_SOCKET_POOL)) {
+            HttpNetworkSession::SocketPoolType::kNormal)),
+        old_socket_soft_cap_(ClientSocketPoolManager::socket_soft_cap_per_pool(
+            HttpNetworkSession::SocketPoolType::kNormal)) {
     session_deps_.enable_http2_alternative_service = true;
   }
 
@@ -481,8 +487,8 @@ class HttpNetworkTransactionTestBase : public PlatformTest,
     int rv;
     std::string status_line;
     std::string response_data;
-    int64_t total_received_bytes;
-    int64_t total_sent_bytes;
+    base::ByteSize total_received_bytes;
+    base::ByteSize total_sent_bytes;
     LoadTimingInfo load_timing_info;
     ConnectionAttempts connection_attempts;
     IPEndPoint remote_endpoint_after_start;
@@ -514,6 +520,18 @@ class HttpNetworkTransactionTestBase : public PlatformTest,
   // other argument should be NULL.
   void KeepAliveConnectionResendRequestTest(const MockWrite* write_failure,
                                             const MockRead* read_failure);
+
+  // Sends a request over a reused keep-alive socket, which receives
+  // `informational_response` followed by the connection being closed. The
+  // request should fail with ERR_CONNECTION_CLOSED and not be retried.
+  // `expected_early_hints_calls` is the number of times the early response
+  // headers callback is expected to be invoked.
+  //
+  // Note that `informational_response` may contain multiple sequential sets of
+  // informational response headers.
+  void KeepAliveConnectionInformationalResponseThenCloseTest(
+      std::string_view informational_response,
+      int expected_early_hints_calls);
 
   // Either |write_failure| specifies a write failure or |read_failure|
   // specifies a read failure when using a reused socket.  In either case, the
@@ -617,12 +635,12 @@ class HttpNetworkTransactionTestBase : public PlatformTest,
     StaticSocketDataProvider* data[] = {&reads};
     SimpleGetHelperResult out = SimpleGetHelperForData(data);
 
-    EXPECT_EQ(CountWriteBytes(data_writes), out.total_sent_bytes);
+    EXPECT_EQ(CountWriteByteSize(data_writes), out.total_sent_bytes);
     return out;
   }
 
   void AddSSLSocketData() {
-    ssl_.next_proto = kProtoHTTP2;
+    ssl_.next_proto = NextProto::kProtoHTTP2;
     ssl_.ssl_info.cert =
         ImportCertFromFile(GetTestCertsDirectory(), "spdy_pooling.pem");
     ASSERT_TRUE(ssl_.ssl_info.cert);
@@ -636,13 +654,21 @@ class HttpNetworkTransactionTestBase : public PlatformTest,
 
   void CheckErrorIsPassedBack(int error, IoMode mode);
 
+  // Runs a request that changes proxies on each retry, without receiving any
+  // auth challenges, and checks that it succeeds. If
+  // `use_cached_proxy_credentials` is true, each proxy has credentials in the
+  // auth cache, which are sent preemptively.
+  void ProxyChangesDontHitLimitHelper(bool use_cached_proxy_credentials);
+
   base::RepeatingClosure FastForwardByCallback(base::TimeDelta delta) {
     return base::BindRepeating(&HttpNetworkTransactionTestBase::FastForwardBy,
                                base::Unretained(this), delta);
   }
 
+#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
   void HttpsNestedProxyNoSocketReuseHelper(const ProxyChain& chain1,
                                            const ProxyChain& chain2);
+#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 
   const CommonConnectJobParams dummy_connect_job_params_;
 
@@ -667,7 +693,7 @@ class HttpNetworkTransactionTestBase : public PlatformTest,
   // Original socket limits.  Some tests set these.  Safest to always restore
   // them once each test has been run.
   int old_max_group_sockets_;
-  int old_max_pool_sockets_;
+  int old_socket_soft_cap_;
 };
 
 class HttpNetworkTransactionTest
@@ -678,31 +704,41 @@ class HttpNetworkTransactionTest
     std::vector<base::test::FeatureRef> enabled_features;
     std::vector<base::test::FeatureRef> disabled_features;
 
-    if (PriorityHeaderEnabled()) {
-      enabled_features.emplace_back(features::kPriorityHeader);
+    if (HappyEyeballsV2Enabled()) {
+      enabled_features.emplace_back(features::kHappyEyeballsV2);
     } else {
-      disabled_features.emplace_back(features::kPriorityHeader);
+      disabled_features.emplace_back(features::kHappyEyeballsV2);
     }
-
     if (HappyEyeballsV3Enabled()) {
       enabled_features.emplace_back(features::kHappyEyeballsV3);
     } else {
       disabled_features.emplace_back(features::kHappyEyeballsV3);
     }
+    disabled_features.emplace_back(features::kTcpSocketPoolLimitRandomization);
 
-    feature_list_.InitWithFeatures(enabled_features, disabled_features);
+    AddScopedFeatureList().InitWithFeatures(enabled_features,
+                                            disabled_features);
   }
 
-  bool PriorityHeaderEnabled() const {
-    return GetParam().priority_header_enabled;
+  bool HappyEyeballsV2Enabled() const {
+    return GetParam().happy_eyeballs_version == 2;
   }
 
   bool HappyEyeballsV3Enabled() const {
-    return GetParam().happy_eyeballs_v3_enabled;
+    return GetParam().happy_eyeballs_version == 3;
   }
 
- private:
-  base::test::ScopedFeatureList feature_list_;
+  base::HistogramTester histogram_tester_;
+
+#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
+  const ProxyServer proxy_server_1_{ProxyServer::SCHEME_HTTPS,
+                                    HostPortPair("proxy1.test", 70)};
+  const ProxyServer proxy_server_2_{ProxyServer::SCHEME_HTTPS,
+                                    HostPortPair("proxy2.test", 71)};
+  const ProxyChain nested_proxy_chain_{{proxy_server_1_, proxy_server_2_}};
+#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
+  const ProxyChain example_proxy_server_chain_{ProxyServer{
+      ProxyServer::SCHEME_HTTPS, HostPortPair("www.example.org", 443)}};
 };
 
 INSTANTIATE_TEST_SUITE_P(All,
@@ -787,7 +823,7 @@ class CaptureGroupIdTransportSocketPool : public TransportClientSocketPool {
   void CloseIdleSockets(const char* net_log_reason_utf8) override {}
   void CloseIdleSocketsInGroup(const ClientSocketPool::GroupId& group_id,
                                const char* net_log_reason_utf8) override {}
-  int IdleSocketCount() const override { return 0; }
+  size_t IdleSocketCount() const override { return 0; }
   size_t IdleSocketCountInGroup(
       const ClientSocketPool::GroupId& group_id) const override {
     return 0;
@@ -903,13 +939,16 @@ bool CheckNTLMServerAuth(
   return true;
 }
 
+// `expected_challenger` defaults to the HTTP proxy that most tests use. Tests
+// that authenticate to an HTTPS proxy pass their own value.
 bool CheckNTLMProxyAuth(
-    const std::optional<AuthChallengeInfo>& auth_challenge) {
+    const std::optional<AuthChallengeInfo>& auth_challenge,
+    std::string_view expected_challenger = "http://server") {
   if (!auth_challenge) {
     return false;
   }
   EXPECT_TRUE(auth_challenge->is_proxy);
-  EXPECT_EQ("http://server", auth_challenge->challenger.Serialize());
+  EXPECT_EQ(expected_challenger, auth_challenge->challenger.Serialize());
   EXPECT_EQ(std::string(), auth_challenge->realm);
   EXPECT_EQ(kNtlmAuthScheme, auth_challenge->scheme);
   return true;
@@ -933,11 +972,12 @@ TEST_P(HttpNetworkTransactionTest, SimpleGET) {
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/1.0 200 OK", out.status_line);
   EXPECT_EQ("hello world", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
   EXPECT_EQ(reads_size, out.total_received_bytes);
   EXPECT_EQ(0u, out.connection_attempts.size());
 
   EXPECT_FALSE(out.remote_endpoint_after_start.address().empty());
+  histogram_tester_.ExpectTotalCount(kStreamRequestSuccessHistogram, 1);
 }
 
 // Response with no status line.
@@ -950,8 +990,9 @@ TEST_P(HttpNetworkTransactionTest, SimpleGETNoHeaders) {
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/0.9 200 OK", out.status_line);
   EXPECT_EQ("hello world", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
   EXPECT_EQ(reads_size, out.total_received_bytes);
+  histogram_tester_.ExpectTotalCount(kStreamRequestSuccessHistogram, 1);
 }
 
 // Response with no status line, and a weird port.  Should fail by default.
@@ -978,6 +1019,7 @@ TEST_P(HttpNetworkTransactionTest, SimpleGETNoHeadersWeirdPort) {
   TestCompletionCallback callback;
   int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
   EXPECT_THAT(callback.GetResult(rv), IsError(ERR_INVALID_HTTP_RESPONSE));
+  histogram_tester_.ExpectTotalCount(kStreamRequestSuccessHistogram, 1);
 }
 
 // Tests that request info can be destroyed after the headers phase is complete.
@@ -1036,6 +1078,7 @@ TEST_P(HttpNetworkTransactionTest, SimpleGETHostResolutionFailure) {
   const HttpResponseInfo* response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
   EXPECT_THAT(response->resolve_error_info.error, IsError(ERR_DNS_TIMED_OUT));
+  histogram_tester_.ExpectTotalCount(kStreamRequestFailureHistogram, 1);
 }
 
 // This test verifies that if the transaction fails before even connecting to a
@@ -1059,6 +1102,7 @@ TEST_P(HttpNetworkTransactionTest, ConnectedCallbackNeverCalled) {
   callback.WaitForResult();
 
   EXPECT_THAT(connected_handler.transports(), IsEmpty());
+  histogram_tester_.ExpectTotalCount(kStreamRequestFailureHistogram, 1);
 }
 
 // This test verifies that if the ConnectedCallback returns an error, the
@@ -1298,6 +1342,27 @@ TEST_P(HttpNetworkTransactionTest, ConnectedCallbackCalledAsyncError) {
               ElementsAre(EmbeddedHttpServerTransportInfo()));
 }
 
+// Test the case that the HttpNetworkTransaction is destroyed while requesting a
+// stream, it will log to the failure histogram.
+TEST_P(HttpNetworkTransactionTest, DeleteDuringStreamRequest) {
+  session_deps_.host_resolver = std::make_unique<MockHostResolver>();
+  session_deps_.host_resolver->set_ondemand_mode(true);
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  auto request = DefaultRequestInfo();
+  auto transaction =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback callback;
+  EXPECT_THAT(
+      transaction->Start(&request, callback.callback(), NetLogWithSource()),
+      IsError(ERR_IO_PENDING));
+  base::RunLoop().RunUntilIdle();
+  histogram_tester_.ExpectTotalCount(kStreamRequestFailureHistogram, 0);
+
+  transaction.reset();
+  histogram_tester_.ExpectTotalCount(kStreamRequestFailureHistogram, 1);
+}
+
 // Allow up to 4 bytes of junk to precede status line.
 TEST_P(HttpNetworkTransactionTest, StatusLineJunk3Bytes) {
   MockRead data_reads[] = {
@@ -1308,7 +1373,7 @@ TEST_P(HttpNetworkTransactionTest, StatusLineJunk3Bytes) {
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/1.0 404 Not Found", out.status_line);
   EXPECT_EQ("DATA", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
   EXPECT_EQ(reads_size, out.total_received_bytes);
 }
 
@@ -1322,7 +1387,7 @@ TEST_P(HttpNetworkTransactionTest, StatusLineJunk4Bytes) {
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/1.0 404 Not Found", out.status_line);
   EXPECT_EQ("DATA", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
   EXPECT_EQ(reads_size, out.total_received_bytes);
 }
 
@@ -1336,7 +1401,7 @@ TEST_P(HttpNetworkTransactionTest, StatusLineJunk5Bytes) {
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/0.9 200 OK", out.status_line);
   EXPECT_EQ("xxxxxHTTP/1.1 404 Not Found\nServer: blah", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
   EXPECT_EQ(reads_size, out.total_received_bytes);
 }
 
@@ -1354,7 +1419,7 @@ TEST_P(HttpNetworkTransactionTest, StatusLineJunk4Bytes_Slow) {
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/1.0 404 Not Found", out.status_line);
   EXPECT_EQ("DATA", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
   EXPECT_EQ(reads_size, out.total_received_bytes);
 }
 
@@ -1368,7 +1433,7 @@ TEST_P(HttpNetworkTransactionTest, StatusLinePartial) {
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/0.9 200 OK", out.status_line);
   EXPECT_EQ("HTT", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
   EXPECT_EQ(reads_size, out.total_received_bytes);
 }
 
@@ -1386,8 +1451,8 @@ TEST_P(HttpNetworkTransactionTest, StopsReading204) {
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/1.1 204 No Content", out.status_line);
   EXPECT_EQ("", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
-  int64_t response_size = reads_size - strlen(junk);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
+  base::ByteSizeDelta response_size = reads_size - base::ByteSize(strlen(junk));
   EXPECT_EQ(response_size, out.total_received_bytes);
 }
 
@@ -1402,15 +1467,16 @@ TEST_P(HttpNetworkTransactionTest, ChunkedEncoding) {
       MockRead("1\r\n"),
       MockRead(" \r\n"),
       MockRead("5\r\nworld\r\n"),
-      MockRead(last_read.data()),
+      MockRead(last_read),
       MockRead(SYNCHRONOUS, OK),
   };
   SimpleGetHelperResult out = SimpleGetHelper(data_reads);
   EXPECT_THAT(out.rv, IsOk());
   EXPECT_EQ("HTTP/1.1 200 OK", out.status_line);
   EXPECT_EQ("Hello world", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
-  int64_t response_size = reads_size - extra_data.size();
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
+  base::ByteSizeDelta response_size =
+      reads_size - base::ByteSize(extra_data.size());
   EXPECT_EQ(response_size, out.total_received_bytes);
 }
 
@@ -1647,7 +1713,7 @@ TEST_P(HttpNetworkTransactionTest, Head) {
 
   // Check that the headers got parsed.
   EXPECT_TRUE(response->headers);
-  EXPECT_EQ(1234, response->headers->GetContentLength());
+  EXPECT_EQ(1234u, response->headers->GetContentLength()->InBytes());
   EXPECT_EQ("HTTP/1.1 404 Not Found", response->headers->GetStatusLine());
   EXPECT_TRUE(response->proxy_chain.is_direct());
   EXPECT_THAT(connected_handler.transports(),
@@ -1711,6 +1777,10 @@ TEST_P(HttpNetworkTransactionTest, ReuseConnection) {
     rv = ReadTransaction(&trans, &response_data);
     EXPECT_THAT(rv, IsOk());
     EXPECT_EQ(expected_response_data, response_data);
+
+    LoadTimingInternalInfo load_timing_internal;
+    trans.PopulateLoadTimingInternalInfo(&load_timing_internal);
+    EXPECT_EQ(load_timing_internal.session_source, std::nullopt);
   }
 }
 
@@ -1843,27 +1913,29 @@ TEST_P(HttpNetworkTransactionTest, GetReceivedBodyBytes) {
   const size_t kBufferSize = 256;
 
   auto buf = base::MakeRefCounted<IOBufferWithSize>(kBufferSize);
-  EXPECT_THAT(trans.GetReceivedBodyBytes(), 0);
+  EXPECT_THAT(trans.GetReceivedBodyBytes(), base::ByteSize(0));
 
   TestCompletionCallback read_cb1;
   EXPECT_THAT(read_cb1.GetResult(
                   trans.Read(buf.get(), kBufferSize, read_cb1.callback())),
               strlen(chunk1));
 
-  EXPECT_THAT(trans.GetReceivedBodyBytes(), strlen(chunk1));
+  EXPECT_THAT(trans.GetReceivedBodyBytes(), base::ByteSize(strlen(chunk1)));
 
   TestCompletionCallback read_cb2;
   EXPECT_THAT(read_cb2.GetResult(
                   trans.Read(buf.get(), kBufferSize, read_cb2.callback())),
               strlen(chunk2));
 
-  EXPECT_THAT(trans.GetReceivedBodyBytes(), strlen(chunk1) + strlen(chunk2));
+  EXPECT_THAT(trans.GetReceivedBodyBytes(),
+              base::ByteSize(strlen(chunk1) + strlen(chunk2)));
 
   TestCompletionCallback read_cb3;
   EXPECT_THAT(read_cb3.GetResult(
                   trans.Read(buf.get(), kBufferSize, read_cb3.callback())),
               IsOk());
-  EXPECT_THAT(trans.GetReceivedBodyBytes(), strlen(chunk1) + strlen(chunk2));
+  EXPECT_THAT(trans.GetReceivedBodyBytes(),
+              base::ByteSize(strlen(chunk1) + strlen(chunk2)));
 }
 
 TEST_P(HttpNetworkTransactionTest, LoadTimingMeasuresTimeToFirstByteForHttp) {
@@ -1934,6 +2006,60 @@ TEST_P(HttpNetworkTransactionTest, LoadTimingMeasuresTimeToFirstByteForHttp) {
   EXPECT_EQ("hello world", response_data);
 }
 
+TEST_P(HttpNetworkTransactionTest, LoadTiming_ResolutionDetails) {
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.foo.com/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  std::vector<MockWrite> data_writes = {
+      MockWrite(ASYNC, 0,
+                "GET / HTTP/1.1\r\n"
+                "Host: www.foo.com\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+
+  std::vector<MockRead> data_reads = {
+      MockRead(ASYNC, 1, "HTTP/1.1 200 OK\r\n\r\n"),
+      MockRead(ASYNC, 2, "hello world"),
+      MockRead(SYNCHRONOUS, OK, 3),
+  };
+
+  SequencedSocketData data(data_reads, data_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  ResolutionDetails expected_details;
+  expected_details.source = ResolutionSource::kSystem;
+
+  auto* mock_resolver =
+      static_cast<MockHostResolverBase*>(session_deps_.host_resolver.get());
+  mock_resolver->set_default_resolution_details(expected_details);
+
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+
+  TestCompletionCallback callback;
+  int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  rv = callback.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  LoadTimingInfo load_timing_info;
+  EXPECT_TRUE(trans.GetLoadTimingInfo(&load_timing_info));
+
+  LoadTimingInternalInfo load_timing_internal;
+  trans.PopulateLoadTimingInternalInfo(&load_timing_internal);
+
+  // TODO(crbug.com/485672648): Plumb DNS resolution details to the HEv3 path.
+  if (!HappyEyeballsV3Enabled()) {
+    ASSERT_TRUE(load_timing_internal.resolution_details.has_value());
+    EXPECT_EQ(expected_details.source,
+              load_timing_internal.resolution_details->source);
+  }
+}
+
 // Tests that the time-to-first-byte reported in a transaction's load timing
 // info uses the first response, even if 1XX/informational.
 void HttpNetworkTransactionTestBase::Check100ResponseTiming(bool use_spdy) {
@@ -1958,13 +2084,13 @@ void HttpNetworkTransactionTestBase::Check100ResponseTiming(bool use_spdy) {
   spdy_resp1_headers[spdy::kHttp2StatusHeader] = "100";
   spdy::SpdySerializedFrame spdy_resp1(
       spdy_util_.ConstructSpdyReply(1, spdy_resp1_headers.Clone()));
-  spdy::SpdySerializedFrame spdy_resp2(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame spdy_resp2(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame spdy_data(
       spdy_util_.ConstructSpdyDataFrame(1, "hello world", true));
 
   if (use_spdy) {
-    ssl.next_proto = kProtoHTTP2;
+    ssl.next_proto = NextProto::kProtoHTTP2;
 
     data_writes = {CreateMockWrite(spdy_req, 0)};
 
@@ -2041,9 +2167,11 @@ TEST_P(HttpNetworkTransactionTest, MeasuresTimeToFirst100ResponseForSpdy) {
   Check100ResponseTiming(true /* use_spdy */);
 }
 
-TEST_P(HttpNetworkTransactionTest, Incomplete100ThenEOF) {
+// Truncated response headers are accepted over HTTP (but not HTTPS). See the
+// HttpStreamParser.TruncatedHeaders test for more truncation cases.
+TEST_P(HttpNetworkTransactionTest, Incomplete200ThenEOF) {
   HttpRequestInfo request;
-  request.method = "POST";
+  request.method = "GET";
   request.url = GURL("http://www.foo.com/");
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
@@ -2052,7 +2180,7 @@ TEST_P(HttpNetworkTransactionTest, Incomplete100ThenEOF) {
   HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
 
   MockRead data_reads[] = {
-      MockRead(SYNCHRONOUS, "HTTP/1.0 100 Continue\r\n"),
+      MockRead(SYNCHRONOUS, "HTTP/1.0 200 OK\r\n"),
       MockRead(ASYNC, 0),
   };
   StaticSocketDataProvider data(data_reads, base::span<MockWrite>());
@@ -2065,6 +2193,9 @@ TEST_P(HttpNetworkTransactionTest, Incomplete100ThenEOF) {
 
   rv = callback.WaitForResult();
   EXPECT_THAT(rv, IsOk());
+  ASSERT_TRUE(trans.GetResponseInfo()->headers);
+  EXPECT_EQ("HTTP/1.0 200 OK",
+            trans.GetResponseInfo()->headers->GetStatusLine());
 
   std::string response_data;
   rv = ReadTransaction(&trans, &response_data);
@@ -2110,19 +2241,20 @@ void HttpNetworkTransactionTestBase::KeepAliveConnectionResendRequestTest(
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
   // Written data for successfully sending both requests.
-  MockWrite data1_writes[] = {MockWrite("GET / HTTP/1.1\r\n"
-                                        "Host: www.foo.com\r\n"
-                                        "Connection: keep-alive\r\n\r\n"),
-                              MockWrite("GET / HTTP/1.1\r\n"
-                                        "Host: www.foo.com\r\n"
-                                        "Connection: keep-alive\r\n\r\n")};
+  auto data1_writes =
+      std::to_array<MockWrite>({MockWrite("GET / HTTP/1.1\r\n"
+                                          "Host: www.foo.com\r\n"
+                                          "Connection: keep-alive\r\n\r\n"),
+                                MockWrite("GET / HTTP/1.1\r\n"
+                                          "Host: www.foo.com\r\n"
+                                          "Connection: keep-alive\r\n\r\n")});
 
   // Read results for the first request.
-  MockRead data1_reads[] = {
+  auto data1_reads = std::to_array<MockRead>({
       MockRead("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
       MockRead("hello"),
       MockRead(ASYNC, OK),
-  };
+  });
 
   if (write_failure) {
     ASSERT_FALSE(read_failure);
@@ -2143,7 +2275,8 @@ void HttpNetworkTransactionTestBase::KeepAliveConnectionResendRequestTest(
   StaticSocketDataProvider data2(data2_reads, base::span<MockWrite>());
   session_deps_.socket_factory->AddSocketDataProvider(&data2);
 
-  const char* const kExpectedResponseData[] = {"hello", "world"};
+  const auto kExpectedResponseData =
+      std::to_array<const char*>({"hello", "world"});
 
   uint32_t first_socket_log_id = NetLogSource::kInvalidId;
   for (int i = 0; i < 2; ++i) {
@@ -2181,6 +2314,74 @@ void HttpNetworkTransactionTestBase::KeepAliveConnectionResendRequestTest(
   }
 }
 
+void HttpNetworkTransactionTestBase::
+    KeepAliveConnectionInformationalResponseThenCloseTest(
+        std::string_view informational_response,
+        int expected_early_hints_calls) {
+  // Early Hints are only passed to the consumer on HTTP/1.1 when this feature
+  // is enabled.
+  base::test::ScopedFeatureList feature_list(
+      features::kEnableEarlyHintsOnHttp11);
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.foo.com/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  MockWrite data1_writes[] = {
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.foo.com\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.foo.com\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+  MockRead data1_reads[] = {
+      // Response to the first request.
+      MockRead("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead("hello"),
+      // Response to the second request: An informational response, followed
+      // by the connection being closed before a final response is received.
+      MockRead(informational_response),
+      MockRead(ASYNC, OK),
+  };
+  StaticSocketDataProvider data1(data1_reads, data1_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data1);
+
+  // First request should succeed and return the socket in the socket pool.
+  {
+    HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+    TestCompletionCallback callback;
+    EXPECT_THAT(callback.GetResult(trans.Start(&request, callback.callback(),
+                                               NetLogWithSource())),
+                IsOk());
+    std::string response_data;
+    EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+    EXPECT_EQ("hello", response_data);
+  }
+  EXPECT_EQ(1, GetIdleSocketCountInTransportSocketPool(session.get()));
+
+  // Second request, which reuses the socket, and should fail.
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+  int early_hints_received = 0;
+  trans.SetEarlyResponseHeadersCallback(base::BindLambdaForTesting(
+      [&](scoped_refptr<const HttpResponseHeaders> headers) {
+        EXPECT_EQ(HTTP_EARLY_HINTS, headers->response_code());
+        ++early_hints_received;
+      }));
+  TestCompletionCallback callback;
+  EXPECT_THAT(callback.GetResult(trans.Start(&request, callback.callback(),
+                                             NetLogWithSource())),
+              IsError(ERR_CONNECTION_CLOSED));
+  EXPECT_FALSE(trans.GetResponseInfo()->headers);
+  EXPECT_EQ(expected_early_hints_calls, early_hints_received);
+
+  EXPECT_TRUE(data1.AllReadDataConsumed());
+  EXPECT_TRUE(data1.AllWriteDataConsumed());
+}
+
 void HttpNetworkTransactionTestBase::PreconnectErrorResendRequestTest(
     const MockWrite* write_failure,
     const MockRead* read_failure,
@@ -2206,8 +2407,8 @@ void HttpNetworkTransactionTestBase::PreconnectErrorResendRequestTest(
   SSLSocketDataProvider ssl1(ASYNC, OK);
   SSLSocketDataProvider ssl2(ASYNC, OK);
   if (use_spdy) {
-    ssl1.next_proto = kProtoHTTP2;
-    ssl2.next_proto = kProtoHTTP2;
+    ssl1.next_proto = NextProto::kProtoHTTP2;
+    ssl2.next_proto = NextProto::kProtoHTTP2;
   }
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
@@ -2227,7 +2428,7 @@ void HttpNetworkTransactionTestBase::PreconnectErrorResendRequestTest(
   spdy::SpdySerializedFrame spdy_request_body(
       spdy_util.ConstructSpdyDataFrame(1, "foobar", true));
   spdy::SpdySerializedFrame spdy_response(
-      spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame spdy_data(
       spdy_util.ConstructSpdyDataFrame(1, "hello", true));
 
@@ -2238,9 +2439,10 @@ void HttpNetworkTransactionTestBase::PreconnectErrorResendRequestTest(
       "Host: www.foo.com\r\n"
       "Connection: keep-alive\r\n" +
       (chunked_upload ? "Transfer-Encoding: chunked\r\n\r\n" : "\r\n");
-  const char* kHttpRequest = http_request.c_str();
-  const char kHttpResponse[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
-  const char kHttpData[] = "hello";
+  const std::string_view kHttpRequest(http_request);
+  const std::string_view kHttpResponse =
+      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+  const std::string_view kHttpData = "hello";
 
   std::vector<MockRead> data1_reads;
   std::vector<MockWrite> data1_writes;
@@ -2282,21 +2484,21 @@ void HttpNetworkTransactionTestBase::PreconnectErrorResendRequestTest(
     data2_reads.emplace_back(ASYNC, OK, seq++);
   } else {
     int seq = 0;
-    data2_writes.emplace_back(ASYNC, kHttpRequest, strlen(kHttpRequest), seq++);
+    data2_writes.emplace_back(ASYNC, kHttpRequest, seq++);
     if (chunked_upload) {
-      data2_writes.emplace_back(ASYNC, "6\r\nfoobar\r\n", 11, seq++);
-      data2_writes.emplace_back(ASYNC, "0\r\n\r\n", 5, seq++);
+      data2_writes.emplace_back(ASYNC, seq++, "6\r\nfoobar\r\n");
+      data2_writes.emplace_back(ASYNC, seq++, "0\r\n\r\n");
     }
-    data2_reads.emplace_back(ASYNC, kHttpResponse, strlen(kHttpResponse),
-                             seq++);
-    data2_reads.emplace_back(ASYNC, kHttpData, strlen(kHttpData), seq++);
+    data2_reads.emplace_back(ASYNC, seq++, kHttpResponse);
+    data2_reads.emplace_back(ASYNC, seq++, kHttpData);
     data2_reads.emplace_back(ASYNC, OK, seq++);
   }
   SequencedSocketData data2(data2_reads, data2_writes);
   session_deps_.socket_factory->AddSocketDataProvider(&data2);
 
   // Preconnect a socket.
-  session->http_stream_factory()->PreconnectStreams(1, request);
+  session->http_stream_factory()->PreconnectStreams(1, request,
+                                                    base::OnceClosure());
   // Wait for the preconnect to complete.
   // TODO(davidben): Some way to wait for an idle socket count might be handy.
   base::RunLoop().RunUntilIdle();
@@ -2308,7 +2510,8 @@ void HttpNetworkTransactionTestBase::PreconnectErrorResendRequestTest(
         HostPortPair::FromURL(request.url), PRIVACY_MODE_DISABLED,
         ProxyChain::Direct(), SessionUsage::kDestination, SocketTag(),
         NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
-        /*disable_cert_verification_network_fetches=*/false);
+        /*disable_cert_verification_network_fetches=*/false,
+        handles::kInvalidNetworkHandle);
     EXPECT_FALSE(HasSpdySession(session->spdy_session_pool(), spdy_sesion_key));
   } else {
     EXPECT_EQ(1, GetIdleSocketCountInTransportSocketPool(session.get()));
@@ -2408,7 +2611,8 @@ TEST_P(HttpNetworkTransactionTest, RetryTwiceOnIOError) {
 
   // Construct a non error HTTP2 response.
   spdy::SpdySerializedFrame spdy_response_no_error(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
   spdy::SpdySerializedFrame spdy_data(
       spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead data_read2[] = {CreateMockRead(spdy_response_no_error, 1),
@@ -2462,6 +2666,61 @@ TEST_P(HttpNetworkTransactionTest, KeepAlive408) {
                         "Content-Length: 6\r\n\r\n"
                         "Pickle");
   KeepAliveConnectionResendRequestTest(nullptr, &read_failure);
+}
+
+// When a reused keep-alive connection is closed after receiving a 100 Continue
+// response, but before the final response, the request should fail rather
+// than succeed with a made up response, and should not be retried.
+TEST_P(HttpNetworkTransactionTest, KeepAliveConnection100ThenClose) {
+  KeepAliveConnectionInformationalResponseThenCloseTest(
+      "HTTP/1.1 100 Continue\r\n\r\n", /*expected_early_hints_calls=*/0);
+}
+
+// Same as above, but with a 103 Early Hints response, which takes a different
+// code path.
+TEST_P(HttpNetworkTransactionTest, KeepAliveConnection103ThenClose) {
+  KeepAliveConnectionInformationalResponseThenCloseTest(
+      "HTTP/1.1 103 Early Hints\r\n"
+      "Link: </style.css>; rel=preload; as=style\r\n\r\n",
+      /*expected_early_hints_calls=*/1);
+}
+
+// Same as above, but receives multiple informational responses.
+TEST_P(HttpNetworkTransactionTest, KeepAliveConnectionMultiple1xxThenClose) {
+  KeepAliveConnectionInformationalResponseThenCloseTest(
+      "HTTP/1.1 100 Continue\r\n\r\n"
+      "HTTP/1.1 103 Early Hints\r\n\r\n"
+      "HTTP/1.1 102 Processing\r\n\r\n",
+      /*expected_early_hints_calls=*/1);
+}
+
+// When a new connection is closed after receiving an informational response,
+// but before the final response, the request should fail, and no headers
+// should be exposed. Unlike the reused socket case, HttpStreamParser returns
+// ERR_EMPTY_RESPONSE here, which was never converted into success, but the
+// placeholder response headers used to be exposed to the consumer.
+TEST_P(HttpNetworkTransactionTest, NewConnection1xxThenClose) {
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.foo.com/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+
+  MockRead data_reads[] = {
+      MockRead("HTTP/1.1 100 Continue\r\n\r\n"),
+      MockRead(ASYNC, OK),
+  };
+  StaticSocketDataProvider data(data_reads, base::span<MockWrite>());
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  TestCompletionCallback callback;
+  EXPECT_THAT(callback.GetResult(trans.Start(&request, callback.callback(),
+                                             NetLogWithSource())),
+              IsError(ERR_EMPTY_RESPONSE));
+  EXPECT_FALSE(trans.GetResponseInfo()->headers);
 }
 
 TEST_P(HttpNetworkTransactionTest, PreconnectErrorNotConnectedOnWrite) {
@@ -2693,7 +2952,7 @@ TEST_P(HttpNetworkTransactionTest, KeepAliveAfterUnreadBody) {
   session_deps_.net_log = NetLog::Get();
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
-  const char kRequestData[] =
+  const std::string_view kRequestData =
       "GET / HTTP/1.1\r\n"
       "Host: www.foo.com\r\n"
       "Connection: keep-alive\r\n\r\n";
@@ -2751,7 +3010,7 @@ TEST_P(HttpNetworkTransactionTest, KeepAliveAfterUnreadBody) {
   session_deps_.socket_factory->AddSocketDataProvider(&data);
 
   const int kNumUnreadBodies = std::size(data_writes) - 1;
-  std::string response_lines[kNumUnreadBodies];
+  std::array<std::string, kNumUnreadBodies> response_lines;
 
   uint32_t first_socket_log_id = NetLogSource::kInvalidId;
   for (size_t i = 0; i < kNumUnreadBodies; ++i) {
@@ -2785,7 +3044,7 @@ TEST_P(HttpNetworkTransactionTest, KeepAliveAfterUnreadBody) {
     base::RunLoop().RunUntilIdle();
   }
 
-  const char* const kStatusLines[] = {
+  const auto kStatusLines = std::to_array<const char*>({
       "HTTP/1.1 204 No Content",
       "HTTP/1.1 205 Reset Content",
       "HTTP/1.1 304 Not Modified",
@@ -2795,7 +3054,7 @@ TEST_P(HttpNetworkTransactionTest, KeepAliveAfterUnreadBody) {
       "HTTP/1.1 301 Moved Permanently",
       "HTTP/1.1 200 Hunky-Dory",
       "HTTP/1.1 200 Hunky-Dory",
-  };
+  });
 
   static_assert(kNumUnreadBodies == std::size(kStatusLines),
                 "forgot to update kStatusLines");
@@ -3171,9 +3430,9 @@ TEST_P(HttpNetworkTransactionTest, BasicAuth) {
   EXPECT_TRUE(trans.GetLoadTimingInfo(&load_timing_info1));
   TestLoadTimingNotReused(load_timing_info1, CONNECT_TIMING_HAS_DNS_TIMES);
 
-  int64_t writes_size1 = CountWriteBytes(data_writes1);
+  base::ByteSize writes_size1 = CountWriteByteSize(data_writes1);
   EXPECT_EQ(writes_size1, trans.GetTotalSentBytes());
-  int64_t reads_size1 = CountReadBytes(data_reads1);
+  base::ByteSize reads_size1 = CountReadByteSize(data_reads1);
   EXPECT_EQ(reads_size1, trans.GetTotalReceivedBytes());
 
   const HttpResponseInfo* response = trans.GetResponseInfo();
@@ -3197,15 +3456,16 @@ TEST_P(HttpNetworkTransactionTest, BasicAuth) {
             load_timing_info2.connect_timing.connect_start);
   EXPECT_NE(load_timing_info1.socket_log_id, load_timing_info2.socket_log_id);
 
-  int64_t writes_size2 = CountWriteBytes(data_writes2);
+  base::ByteSize writes_size2 = CountWriteByteSize(data_writes2);
   EXPECT_EQ(writes_size1 + writes_size2, trans.GetTotalSentBytes());
-  int64_t reads_size2 = CountReadBytes(data_reads2);
+  base::ByteSize reads_size2 = CountReadByteSize(data_reads2);
   EXPECT_EQ(reads_size1 + reads_size2, trans.GetTotalReceivedBytes());
 
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
+  EXPECT_TRUE(response->did_use_server_http_auth);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 }
 
 // Test the request-challenge-retry sequence for basic auth.
@@ -3277,9 +3537,9 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthWithAddressChange) {
   EXPECT_TRUE(trans.GetLoadTimingInfo(&load_timing_info1));
   TestLoadTimingNotReused(load_timing_info1, CONNECT_TIMING_HAS_DNS_TIMES);
 
-  int64_t writes_size1 = CountWriteBytes(data_writes1);
+  base::ByteSize writes_size1 = CountWriteByteSize(data_writes1);
   EXPECT_EQ(writes_size1, trans.GetTotalSentBytes());
-  int64_t reads_size1 = CountReadBytes(data_reads1);
+  base::ByteSize reads_size1 = CountReadByteSize(data_reads1);
   EXPECT_EQ(reads_size1, trans.GetTotalReceivedBytes());
 
   const HttpResponseInfo* response = trans.GetResponseInfo();
@@ -3308,15 +3568,16 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthWithAddressChange) {
             load_timing_info2.connect_timing.connect_start);
   EXPECT_NE(load_timing_info1.socket_log_id, load_timing_info2.socket_log_id);
 
-  int64_t writes_size2 = CountWriteBytes(data_writes2);
+  base::ByteSize writes_size2 = CountWriteByteSize(data_writes2);
   EXPECT_EQ(writes_size1 + writes_size2, trans.GetTotalSentBytes());
-  int64_t reads_size2 = CountReadBytes(data_reads2);
+  base::ByteSize reads_size2 = CountReadByteSize(data_reads2);
   EXPECT_EQ(reads_size1 + reads_size2, trans.GetTotalReceivedBytes());
 
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
+  EXPECT_TRUE(response->did_use_server_http_auth);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 
   EXPECT_TRUE(trans.GetRemoteEndpoint(&endpoint));
   ASSERT_FALSE(endpoint.address().empty());
@@ -3427,9 +3688,9 @@ TEST_P(HttpNetworkTransactionTest, DoNotSendAuth) {
   rv = callback.WaitForResult();
   EXPECT_EQ(0, rv);
 
-  int64_t writes_size = CountWriteBytes(data_writes);
+  base::ByteSize writes_size = CountWriteByteSize(data_writes);
   EXPECT_EQ(writes_size, trans.GetTotalSentBytes());
-  int64_t reads_size = CountReadBytes(data_reads);
+  base::ByteSize reads_size = CountReadByteSize(data_reads);
   EXPECT_EQ(reads_size, trans.GetTotalReceivedBytes());
 
   const HttpResponseInfo* response = trans.GetResponseInfo();
@@ -3499,6 +3760,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthKeepAlive) {
     const HttpResponseInfo* response = trans.GetResponseInfo();
     ASSERT_TRUE(response);
     EXPECT_TRUE(CheckBasicServerAuth(response->auth_challenge));
+    EXPECT_FALSE(response->did_use_server_http_auth);
 
     TestCompletionCallback callback2;
 
@@ -3517,15 +3779,16 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthKeepAlive) {
 
     response = trans.GetResponseInfo();
     ASSERT_TRUE(response);
+    EXPECT_TRUE(response->did_use_server_http_auth);
     EXPECT_FALSE(response->auth_challenge.has_value());
-    EXPECT_EQ(5, response->headers->GetContentLength());
+    EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
 
     std::string response_data;
     EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
 
-    int64_t writes_size = CountWriteBytes(data_writes);
+    base::ByteSize writes_size = CountWriteByteSize(data_writes);
     EXPECT_EQ(writes_size, trans.GetTotalSentBytes());
-    int64_t reads_size = CountReadBytes(data_reads);
+    base::ByteSize reads_size = CountReadByteSize(data_reads);
     EXPECT_EQ(reads_size, trans.GetTotalReceivedBytes());
   }
 }
@@ -3599,8 +3862,9 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthKeepAliveNoBody) {
 
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
+  EXPECT_TRUE(response->did_use_server_http_auth);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
 }
 
 // Test the request-challenge-retry sequence for basic auth, over a keep-alive
@@ -3638,7 +3902,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthKeepAliveLargeBody) {
       MockRead("Content-Type: text/html; charset=iso-8859-1\r\n"),
       // 5134 = 12 + 5 * 1024 + 2
       MockRead("Content-Length: 5134\r\n\r\n"),
-      MockRead(ASYNC, large_body_string.data(), large_body_string.size()),
+      MockRead(ASYNC, large_body_string),
 
       // Lastly, the server responds with the actual content.
       MockRead("HTTP/1.1 200 OK\r\n"),
@@ -3680,8 +3944,9 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthKeepAliveLargeBody) {
 
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
+  EXPECT_TRUE(response->did_use_server_http_auth);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
 }
 
 // Test the request-challenge-retry sequence for basic auth, over a keep-alive
@@ -3763,8 +4028,9 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthKeepAliveImpatientServer) {
 
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
+  EXPECT_TRUE(response->did_use_server_http_auth);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
 }
 
 // Test the request-challenge-retry sequence for basic auth, over a connection
@@ -3891,13 +4157,13 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyNoKeepAliveHttp10) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
 
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kProxied;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 70);
-  expected_transport.negotiated_protocol = kProtoUnknown;
+  expected_transport.negotiated_protocol = NextProto::kProtoUnknown;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   // Check that credentials were successfully cached, with the right target.
@@ -4044,7 +4310,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyNoKeepAliveHttp11) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
   EXPECT_EQ(PacResultElementToProxyChain("PROXY myproxy:70"),
             response->proxy_chain);
@@ -4052,7 +4318,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyNoKeepAliveHttp11) {
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kProxied;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 70);
-  expected_transport.negotiated_protocol = kProtoUnknown;
+  expected_transport.negotiated_protocol = NextProto::kProtoUnknown;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   // The password prompt info should not be set.
@@ -4157,7 +4423,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyKeepAliveHttp10) {
     ASSERT_TRUE(response->headers);
     EXPECT_TRUE(response->headers->IsKeepAlive());
     EXPECT_EQ(407, response->headers->response_code());
-    EXPECT_EQ(10, response->headers->GetContentLength());
+    EXPECT_EQ(10u, response->headers->GetContentLength()->InBytes());
     EXPECT_TRUE(HttpVersion(1, 0) == response->headers->GetHttpVersion());
     EXPECT_TRUE(CheckBasicProxyAuth(response->auth_challenge));
 
@@ -4173,7 +4439,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyKeepAliveHttp10) {
     ASSERT_TRUE(response->headers);
     EXPECT_TRUE(response->headers->IsKeepAlive());
     EXPECT_EQ(407, response->headers->response_code());
-    EXPECT_EQ(10, response->headers->GetContentLength());
+    EXPECT_EQ(10u, response->headers->GetContentLength()->InBytes());
     EXPECT_TRUE(HttpVersion(1, 0) == response->headers->GetHttpVersion());
     EXPECT_TRUE(CheckBasicProxyAuth(response->auth_challenge));
 
@@ -4270,10 +4536,9 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyKeepAliveHttp11) {
     ASSERT_TRUE(response->headers);
     EXPECT_TRUE(response->headers->IsKeepAlive());
     EXPECT_EQ(407, response->headers->response_code());
-    EXPECT_EQ(10, response->headers->GetContentLength());
+    EXPECT_EQ(10u, response->headers->GetContentLength()->InBytes());
     EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
     EXPECT_TRUE(CheckBasicProxyAuth(response->auth_challenge));
-    EXPECT_FALSE(response->did_use_http_auth);
     EXPECT_EQ(PacResultElementToProxyChain("PROXY myproxy:70"),
               response->proxy_chain);
 
@@ -4289,10 +4554,10 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyKeepAliveHttp11) {
     ASSERT_TRUE(response->headers);
     EXPECT_TRUE(response->headers->IsKeepAlive());
     EXPECT_EQ(407, response->headers->response_code());
-    EXPECT_EQ(10, response->headers->GetContentLength());
+    EXPECT_EQ(10u, response->headers->GetContentLength()->InBytes());
     EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
     EXPECT_TRUE(CheckBasicProxyAuth(response->auth_challenge));
-    EXPECT_TRUE(response->did_use_http_auth);
+    EXPECT_FALSE(response->did_use_server_http_auth);
     EXPECT_EQ(PacResultElementToProxyChain("PROXY myproxy:70"),
               response->proxy_chain);
 
@@ -4418,7 +4683,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyKeepAliveExtraData) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
 
   // The password prompt info should not be set.
@@ -4757,8 +5022,7 @@ TEST_P(HttpNetworkTransactionTest,
   // This test would need to use a single socket without this option enabled.
   // Best to use this option when it would affect a test, as it will eventually
   // become the default behavior.
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(
+  AddScopedFeatureList().InitAndEnableFeature(
       features::kPartitionConnectionsByNetworkIsolationKey);
 
   // Proxy matches request URL.
@@ -5021,8 +5285,7 @@ TEST_P(HttpNetworkTransactionTest,
   // This test would need to use a single socket without this option enabled.
   // Best to use this option when it would affect a test, as it will eventually
   // become the default behavior.
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(
+  AddScopedFeatureList().InitAndEnableFeature(
       features::kPartitionConnectionsByNetworkIsolationKey);
 
   // Proxy matches request URL.
@@ -5568,7 +5831,7 @@ TEST_P(HttpNetworkTransactionTest,
   ASSERT_TRUE(response->headers);
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
 
   // The password prompt info should not be set.
@@ -5691,7 +5954,7 @@ TEST_P(HttpNetworkTransactionTest,
   ASSERT_TRUE(response->headers);
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
 
   // The password prompt info should not be set.
@@ -6200,19 +6463,19 @@ class SameProxyWithDifferentSchemesProxyResolver : public ProxyResolver {
     *results = ProxyInfo();
     results->set_traffic_annotation(
         MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS));
-    if (url.path() == "/socks4") {
+    if (url.GetPath() == "/socks4") {
       results->UsePacString("SOCKS " + ProxyHostPortPairAsString());
       return OK;
     }
-    if (url.path() == "/socks5") {
+    if (url.GetPath() == "/socks5") {
       results->UsePacString("SOCKS5 " + ProxyHostPortPairAsString());
       return OK;
     }
-    if (url.path() == "/http") {
+    if (url.GetPath() == "/http") {
       results->UsePacString("PROXY " + ProxyHostPortPairAsString());
       return OK;
     }
-    if (url.path() == "/https") {
+    if (url.GetPath() == "/https") {
       results->UsePacString("HTTPS " + ProxyHostPortPairAsString());
       return OK;
     }
@@ -6250,20 +6513,20 @@ TEST_P(HttpNetworkTransactionTest, SameDestinationForDifferentProxyTypes) {
           std::make_unique<ProxyConfigServiceFixed>(ProxyConfigWithAnnotation(
               ProxyConfig::CreateAutoDetect(), TRAFFIC_ANNOTATION_FOR_TESTS)),
           std::make_unique<SameProxyWithDifferentSchemesProxyResolverFactory>(),
-          nullptr, /*quick_check_enabled=*/true);
+          /*host_resolver_for_override_rules=*/nullptr, nullptr,
+          /*quick_check_enabled=*/true);
 
   std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
 
   MockWrite socks_writes[] = {
-      MockWrite(SYNCHRONOUS, kSOCKS4OkRequestLocalHostPort80,
-                kSOCKS4OkRequestLocalHostPort80Length),
+      MockWrite(SYNCHRONOUS, kSOCKS4OkRequestLocalHostPort80),
       MockWrite(SYNCHRONOUS,
                 "GET /socks4 HTTP/1.1\r\n"
                 "Host: test\r\n"
                 "Connection: keep-alive\r\n\r\n"),
   };
   MockRead socks_reads[] = {
-      MockRead(SYNCHRONOUS, kSOCKS4OkReply, kSOCKS4OkReplyLength),
+      MockRead(SYNCHRONOUS, kSOCKS4OkReply),
       MockRead("HTTP/1.0 200 OK\r\n"
                "Connection: keep-alive\r\n"
                "Content-Length: 15\r\n\r\n"
@@ -6282,16 +6545,16 @@ TEST_P(HttpNetworkTransactionTest, SameDestinationForDifferentProxyTypes) {
       0x00, 0x50,            // 16-bit port (80)
   };
   MockWrite socks5_writes[] = {
-      MockWrite(ASYNC, kSOCKS5GreetRequest, kSOCKS5GreetRequestLength),
-      MockWrite(ASYNC, kSOCKS5Request, std::size(kSOCKS5Request)),
+      MockWrite(ASYNC, kSOCKS5GreetRequest),
+      MockWrite(ASYNC, base::as_byte_span(kSOCKS5Request)),
       MockWrite(SYNCHRONOUS,
                 "GET /socks5 HTTP/1.1\r\n"
                 "Host: test\r\n"
                 "Connection: keep-alive\r\n\r\n"),
   };
   MockRead socks5_reads[] = {
-      MockRead(ASYNC, kSOCKS5GreetResponse, kSOCKS5GreetResponseLength),
-      MockRead(ASYNC, kSOCKS5OkResponse, kSOCKS5OkResponseLength),
+      MockRead(ASYNC, kSOCKS5GreetResponse),
+      MockRead(ASYNC, kSOCKS5OkResponse),
       MockRead("HTTP/1.0 200 OK\r\n"
                "Connection: keep-alive\r\n"
                "Content-Length: 15\r\n\r\n"
@@ -6386,7 +6649,7 @@ TEST_P(HttpNetworkTransactionTest, SameDestinationForDifferentProxyTypes) {
     expected_transport.endpoint =
         IPEndPoint(IPAddress::IPv4Localhost(),
                    SameProxyWithDifferentSchemesProxyResolver::kProxyPort);
-    expected_transport.negotiated_protocol = kProtoUnknown;
+    expected_transport.negotiated_protocol = NextProto::kProtoUnknown;
     EXPECT_THAT(connected_handler.transports(),
                 ElementsAre(expected_transport));
 
@@ -6402,7 +6665,7 @@ TEST_P(HttpNetworkTransactionTest, SameDestinationForDifferentProxyTypes) {
     EXPECT_EQ(test_case.expected_idle_socks4_sockets,
               session
                   ->GetSocketPool(
-                      HttpNetworkSession::NORMAL_SOCKET_POOL,
+                      HttpNetworkSession::SocketPoolType::kNormal,
                       ProxyChain(ProxyServer::SCHEME_SOCKS4,
                                  SameProxyWithDifferentSchemesProxyResolver::
                                      ProxyHostPortPair()))
@@ -6410,7 +6673,7 @@ TEST_P(HttpNetworkTransactionTest, SameDestinationForDifferentProxyTypes) {
     EXPECT_EQ(test_case.expected_idle_socks5_sockets,
               session
                   ->GetSocketPool(
-                      HttpNetworkSession::NORMAL_SOCKET_POOL,
+                      HttpNetworkSession::SocketPoolType::kNormal,
                       ProxyChain(ProxyServer::SCHEME_SOCKS5,
                                  SameProxyWithDifferentSchemesProxyResolver::
                                      ProxyHostPortPair()))
@@ -6418,7 +6681,7 @@ TEST_P(HttpNetworkTransactionTest, SameDestinationForDifferentProxyTypes) {
     EXPECT_EQ(test_case.expected_idle_http_sockets,
               session
                   ->GetSocketPool(
-                      HttpNetworkSession::NORMAL_SOCKET_POOL,
+                      HttpNetworkSession::SocketPoolType::kNormal,
                       ProxyChain(ProxyServer::SCHEME_HTTP,
                                  SameProxyWithDifferentSchemesProxyResolver::
                                      ProxyHostPortPair()))
@@ -6426,7 +6689,7 @@ TEST_P(HttpNetworkTransactionTest, SameDestinationForDifferentProxyTypes) {
     EXPECT_EQ(test_case.expected_idle_https_sockets,
               session
                   ->GetSocketPool(
-                      HttpNetworkSession::NORMAL_SOCKET_POOL,
+                      HttpNetworkSession::SocketPoolType::kNormal,
                       ProxyChain(ProxyServer::SCHEME_HTTPS,
                                  SameProxyWithDifferentSchemesProxyResolver::
                                      ProxyHostPortPair()))
@@ -6507,7 +6770,7 @@ TEST_P(HttpNetworkTransactionTest, HttpProxyLoadTimingNoPacTwoRequests) {
   ASSERT_EQ(1u, response1->proxy_chain.length());
   EXPECT_TRUE(response1->proxy_chain.GetProxyServer(0).is_http());
   ASSERT_TRUE(response1->headers);
-  EXPECT_EQ(1, response1->headers->GetContentLength());
+  EXPECT_EQ(1u, response1->headers->GetContentLength()->InBytes());
 
   LoadTimingInfo load_timing_info1;
   EXPECT_TRUE(trans1->GetLoadTimingInfo(&load_timing_info1));
@@ -6530,7 +6793,7 @@ TEST_P(HttpNetworkTransactionTest, HttpProxyLoadTimingNoPacTwoRequests) {
   ASSERT_EQ(1u, response2->proxy_chain.length());
   EXPECT_TRUE(response2->proxy_chain.GetProxyServer(0).is_http());
   ASSERT_TRUE(response2->headers);
-  EXPECT_EQ(2, response2->headers->GetContentLength());
+  EXPECT_EQ(2u, response2->headers->GetContentLength()->InBytes());
 
   LoadTimingInfo load_timing_info2;
   EXPECT_TRUE(trans2->GetLoadTimingInfo(&load_timing_info2));
@@ -6613,7 +6876,7 @@ TEST_P(HttpNetworkTransactionTest, HttpProxyLoadTimingWithPacTwoRequests) {
   const HttpResponseInfo* response1 = trans1->GetResponseInfo();
   ASSERT_TRUE(response1);
   ASSERT_TRUE(response1->headers);
-  EXPECT_EQ(1, response1->headers->GetContentLength());
+  EXPECT_EQ(1u, response1->headers->GetContentLength()->InBytes());
 
   LoadTimingInfo load_timing_info1;
   EXPECT_TRUE(trans1->GetLoadTimingInfo(&load_timing_info1));
@@ -6635,7 +6898,7 @@ TEST_P(HttpNetworkTransactionTest, HttpProxyLoadTimingWithPacTwoRequests) {
   const HttpResponseInfo* response2 = trans2->GetResponseInfo();
   ASSERT_TRUE(response2);
   ASSERT_TRUE(response2->headers);
-  EXPECT_EQ(2, response2->headers->GetContentLength());
+  EXPECT_EQ(2u, response2->headers->GetContentLength()->InBytes());
 
   LoadTimingInfo load_timing_info2;
   EXPECT_TRUE(trans2->GetLoadTimingInfo(&load_timing_info2));
@@ -6661,7 +6924,8 @@ TEST_P(HttpNetworkTransactionTest, ProxyResolvedWithNetworkAnonymizationKey) {
               proxy_config, TRAFFIC_ANNOTATION_FOR_TESTS)),
           std::make_unique<CapturingProxyResolverFactory>(
               &capturing_proxy_resolver),
-          nullptr, /*quick_check_enabled=*/true);
+          /*host_resolver_for_override_rules=*/nullptr, nullptr,
+          /*quick_check_enabled=*/true);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
@@ -6789,7 +7053,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyGet) {
   EXPECT_TRUE(response->proxy_chain.GetProxyServer(0).is_https());
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
 
   // DNS aliases should be empty when using a proxy.
@@ -6798,7 +7062,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyGet) {
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kProxied;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 70);
-  expected_transport.negotiated_protocol = kProtoUnknown;
+  expected_transport.negotiated_protocol = NextProto::kProtoUnknown;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   // The password prompt info should not be set.
@@ -6809,6 +7073,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyGet) {
   EXPECT_FALSE(response->ssl_info.cert);
 }
 
+#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 // Test a simple GET (for an HTTP endpoint) through two HTTPS proxies
 // (HTTPS -> HTTPS -> HTTP). This should tunnel through both proxies.
 TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyGet) {
@@ -6818,16 +7083,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyGet) {
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  // Configure a nested proxy.
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -6896,7 +7153,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyGet) {
   EXPECT_TRUE(response->proxy_chain.GetProxyServer(1).is_https());
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
 
   // DNS aliases should be empty when using a proxy.
@@ -6914,6 +7171,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyGet) {
   // not be reported as a property of the origin.
   EXPECT_FALSE(response->ssl_info.cert);
 }
+#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 
 // Test a SPDY GET (for an HTTP endpoint) through an HTTPS (SPDY) proxy
 // (SPDY -> HTTP).
@@ -6931,13 +7189,13 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGet) {
   session_deps_.net_log = NetLog::Get();
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
-  // fetch http://www.example.org/ via SPDY
+  // Fetch http://www.example.org/ via SPDY.
   spdy::SpdySerializedFrame req(
       spdy_util_.ConstructSpdyGet("http://www.example.org/", 1, LOWEST));
   MockWrite spdy_writes[] = {CreateMockWrite(req, 0)};
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads[] = {
       CreateMockRead(resp, 1),
@@ -6952,7 +7210,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGet) {
   ssl.ssl_info.cert =
       ImportCertFromFile(GetTestCertsDirectory(), "ok_cert.pem");
   ASSERT_TRUE(ssl.ssl_info.cert);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   ConnectedHandler connected_handler;
@@ -6987,7 +7245,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGet) {
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kProxied;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 70);
-  expected_transport.negotiated_protocol = kProtoHTTP2;
+  expected_transport.negotiated_protocol = NextProto::kProtoHTTP2;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   std::string response_data;
@@ -6999,6 +7257,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGet) {
   EXPECT_FALSE(response->ssl_info.cert);
 }
 
+#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 // Test a SPDY GET (for an HTTP endpoint) through two HTTPS (SPDY) proxies
 // (SPDY -> SPDY -> HTTP).
 TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyGet) {
@@ -7008,16 +7267,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyGet) {
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  // Configure a nested proxy.
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -7029,30 +7280,32 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyGet) {
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:80 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // request is calculated correctly.
   SpdyTestUtil spdy_util2(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame endpoint_connect(spdy_util2.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 80)));
   spdy::SpdySerializedFrame wrapped_endpoint_connect(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
 
   spdy::SpdySerializedFrame endpoint_connect_resp(
-      spdy_util2.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util2.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
   spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
 
-  // fetch http://www.example.org/ via HTTP.
+  // Fetch http://www.example.org/ via HTTP/1.x.
   // Since this request will go over two tunnels, it needs to be double-wrapped.
   const char kGet[] =
       "GET / HTTP/1.1\r\n"
@@ -7100,11 +7353,11 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyGet) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   ConnectedHandler connected_handler;
@@ -7133,9 +7386,9 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyGet) {
   const HttpResponseInfo* response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
   EXPECT_EQ(response->proxy_chain.GetProxyServer(/*chain_index=*/0),
-            kProxyServer1);
+            proxy_server_1_);
   EXPECT_EQ(response->proxy_chain.GetProxyServer(/*chain_index=*/1),
-            kProxyServer2);
+            proxy_server_2_);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
 
@@ -7145,7 +7398,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyGet) {
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kProxied;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 70);
-  expected_transport.negotiated_protocol = kProtoUnknown;
+  expected_transport.negotiated_protocol = NextProto::kProtoUnknown;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   std::string response_data;
@@ -7167,13 +7420,11 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySameProxyTwiceSpdyGet) {
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
   // Configure a nested proxy.
-  const ProxyServer kProxyServer{ProxyServer::SCHEME_HTTPS,
-                                 HostPortPair("proxy.test", 70)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer, kProxyServer}});
+  const ProxyChain kSameServerNestedProxyChain{
+      {proxy_server_1_, proxy_server_1_}};
 
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(kSameServerNestedProxyChain);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -7186,30 +7437,31 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySameProxyTwiceSpdyGet) {
 
   // CONNECT to proxy.test:70 via SPDY.
   spdy::SpdySerializedFrame proxy_connect(spdy_util_.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer.host_port_pair()));
+      proxy_server_1_.host_port_pair()));
 
-  spdy::SpdySerializedFrame proxy_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame proxy_connect_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
 
   // CONNECT to www.example.org:80 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // request is calculated correctly.
   SpdyTestUtil new_spdy_util(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 80)));
   spdy::SpdySerializedFrame wrapped_endpoint_connect(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
 
   spdy::SpdySerializedFrame endpoint_connect_resp(
-      new_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
   spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
 
-  // fetch http://www.example.org/ via HTTP.
+  // Fetch http://www.example.org/ via HTTP/1.x.
   // Since this request will go over two tunnels, it needs to be double-wrapped.
   const char kGet[] =
       "GET / HTTP/1.1\r\n"
@@ -7257,11 +7509,11 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySameProxyTwiceSpdyGet) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   ConnectedHandler connected_handler;
@@ -7290,9 +7542,9 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySameProxyTwiceSpdyGet) {
   const HttpResponseInfo* response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
   EXPECT_EQ(response->proxy_chain.GetProxyServer(/*chain_index=*/0),
-            kProxyServer);
+            proxy_server_1_);
   EXPECT_EQ(response->proxy_chain.GetProxyServer(/*chain_index=*/1),
-            kProxyServer);
+            proxy_server_1_);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
 
@@ -7302,7 +7554,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySameProxyTwiceSpdyGet) {
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kProxied;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 70);
-  expected_transport.negotiated_protocol = kProtoUnknown;
+  expected_transport.negotiated_protocol = NextProto::kProtoUnknown;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   std::string response_data;
@@ -7317,15 +7569,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySameProxyTwiceSpdyGet) {
 // Test that a SPDY protocol error encountered when attempting to perform an
 // HTTP request over a multi-proxy chain is handled correctly.
 TEST_P(HttpNetworkTransactionTest, NestedProxyHttpOverSpdyProtocolError) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -7337,19 +7582,20 @@ TEST_P(HttpNetworkTransactionTest, NestedProxyHttpOverSpdyProtocolError) {
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:80 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // request is calculated correctly.
   SpdyTestUtil spdy_util2(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame endpoint_connect(spdy_util2.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 80)));
   spdy::SpdySerializedFrame wrapped_endpoint_connect(
@@ -7382,11 +7628,11 @@ TEST_P(HttpNetworkTransactionTest, NestedProxyHttpOverSpdyProtocolError) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   HttpRequestInfo request;
@@ -7410,6 +7656,7 @@ TEST_P(HttpNetworkTransactionTest, NestedProxyHttpOverSpdyProtocolError) {
   rv = callback.WaitForResult();
   ASSERT_THAT(rv, IsError(ERR_HTTP2_PROTOCOL_ERROR));
 }
+#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 
 // Test that a proxy server requesting a client auth cert doesn't cause a crash.
 // TODO(crbug.com/40284947): This test can be deleted once we no longer
@@ -7428,7 +7675,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsClientAuthCertNeededNoCrash) {
 
   // CONNECT to www.example.org:443 via SPDY.
   spdy::SpdySerializedFrame endpoint_connect(spdy_util_.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
 
@@ -7450,7 +7697,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsClientAuthCertNeededNoCrash) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   HttpRequestInfo request;
@@ -7476,6 +7723,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsClientAuthCertNeededNoCrash) {
   EXPECT_FALSE(cert_request_info);
 }
 
+#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 // Test that the first proxy server in a multi-proxy chain requesting a client
 // auth cert doesn't cause a crash.
 // TODO(crbug.com/40284947): Support client auth certificates for
@@ -7484,15 +7732,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsClientAuthCertNeededNoCrash) {
 // chain).
 TEST_P(HttpNetworkTransactionTest,
        HttpsNestedProxyClientAuthCertNeededFirstProxyNoCrash) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -7504,9 +7745,9 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame spdy_response_go_away(
       spdy_util_.ConstructSpdyGoAway(0, spdy::ERROR_CODE_PROTOCOL_ERROR,
@@ -7526,7 +7767,7 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   HttpRequestInfo request;
@@ -7560,15 +7801,8 @@ TEST_P(HttpNetworkTransactionTest,
 // chain).
 TEST_P(HttpNetworkTransactionTest,
        HttpsNestedProxyClientAuthCertNeededFirstProxyNoCrash2) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -7583,12 +7817,12 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   auto cert_request_info_proxy = base::MakeRefCounted<SSLCertRequestInfo>();
-  cert_request_info_proxy->host_and_port = kProxyServer1.host_port_pair();
+  cert_request_info_proxy->host_and_port = proxy_server_1_.host_port_pair();
 
   SSLSocketDataProvider ssl(ASYNC, ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
   ssl.cert_request_info = cert_request_info_proxy;
   ssl.expected_send_client_cert = false;
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   HttpRequestInfo request;
@@ -7611,7 +7845,7 @@ TEST_P(HttpNetworkTransactionTest,
       trans.GetResponseInfo()->cert_request_info.get();
   ASSERT_TRUE(cert_request_info);
   EXPECT_TRUE(cert_request_info->is_proxy);
-  EXPECT_EQ(cert_request_info->host_and_port, kProxyServer1.host_port_pair());
+  EXPECT_EQ(cert_request_info->host_and_port, proxy_server_1_.host_port_pair());
 }
 
 // Test that a read returning ERR_SSL_CLIENT_AUTH_CERT_NEEDED after the first
@@ -7622,15 +7856,8 @@ TEST_P(HttpNetworkTransactionTest,
 // chain).
 TEST_P(HttpNetworkTransactionTest,
        HttpsNestedProxyClientAuthCertNeededAfterFirstConnectNoCrash2) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -7642,19 +7869,20 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:80 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // request is calculated correctly.
   SpdyTestUtil spdy_util2(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame endpoint_connect(spdy_util2.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 80)));
   spdy::SpdySerializedFrame wrapped_endpoint_connect(
@@ -7683,11 +7911,11 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   HttpRequestInfo request;
@@ -7723,15 +7951,8 @@ TEST_P(HttpNetworkTransactionTest,
 // chain).
 TEST_P(HttpNetworkTransactionTest,
        HttpsNestedProxyClientAuthCertNeededSecondProxyNoCrash) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -7743,12 +7964,13 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      /*extra_headers=*/nullptr, 0, 1,
+      base::span<const std::string_view>(), 1,
       HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   spdy::SpdySerializedFrame rst(
       spdy_util_.ConstructSpdyRstStream(1, spdy::ERROR_CODE_CANCEL));
@@ -7767,16 +7989,16 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   auto cert_request_info_proxy = base::MakeRefCounted<SSLCertRequestInfo>();
-  cert_request_info_proxy->host_and_port = kProxyServer2.host_port_pair();
+  cert_request_info_proxy->host_and_port = proxy_server_2_.host_port_pair();
 
   SSLSocketDataProvider ssl2(ASYNC, ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
   ssl2.cert_request_info = cert_request_info_proxy;
   ssl2.expected_send_client_cert = false;
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   HttpRequestInfo request;
@@ -7799,7 +8021,7 @@ TEST_P(HttpNetworkTransactionTest,
       trans.GetResponseInfo()->cert_request_info.get();
   ASSERT_TRUE(cert_request_info);
   EXPECT_TRUE(cert_request_info->is_proxy);
-  EXPECT_EQ(cert_request_info->host_and_port, kProxyServer2.host_port_pair());
+  EXPECT_EQ(cert_request_info->host_and_port, proxy_server_2_.host_port_pair());
 }
 
 // Test that the endpoint requesting a client auth cert over a multi-proxy chain
@@ -7810,15 +8032,8 @@ TEST_P(HttpNetworkTransactionTest,
 // chain).
 TEST_P(HttpNetworkTransactionTest,
        HttpsNestedProxyClientAuthCertNeededEndpointNoCrash) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -7830,18 +8045,21 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:443 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // CONNECT is calculated correctly.
   SpdyTestUtil new_spdy_util;
   spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
 
   // Since this request and response are sent over the tunnel established
@@ -7851,7 +8069,8 @@ TEST_P(HttpNetworkTransactionTest,
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
 
   spdy::SpdySerializedFrame endpoint_connect_resp(
-      new_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
   spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
 
@@ -7882,11 +8101,11 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   auto cert_request_info_origin = base::MakeRefCounted<SSLCertRequestInfo>();
@@ -7925,6 +8144,7 @@ TEST_P(HttpNetworkTransactionTest,
   EXPECT_EQ(cert_request_info->host_and_port,
             HostPortPair("www.example.org", 443));
 }
+#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 
 // Verifies that a session which races and wins against the owning transaction
 // (completing prior to host resolution), doesn't fail the transaction.
@@ -7945,13 +8165,13 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGetWithSessionRace) {
   session_deps_.net_log = NetLog::Get();
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
-  // Fetch http://www.example.org/ through the SPDY proxy.
+  // Fetch http://www.example.org/ via SPDY through the SPDY proxy.
   spdy::SpdySerializedFrame req(
       spdy_util_.ConstructSpdyGet("http://www.example.org/", 1, LOWEST));
   MockWrite spdy_writes[] = {CreateMockWrite(req, 0)};
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads[] = {
       CreateMockRead(resp, 1),
@@ -7963,7 +8183,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGetWithSessionRace) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   TestCompletionCallback callback1;
@@ -7981,7 +8201,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGetWithSessionRace) {
   SpdySessionKey key(HostPortPair("proxy", 70), PRIVACY_MODE_DISABLED,
                      ProxyChain::Direct(), SessionUsage::kProxy, SocketTag(),
                      NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
-                     /*disable_cert_verification_network_fetches=*/true);
+                     /*disable_cert_verification_network_fetches=*/true,
+                     handles::kInvalidNetworkHandle);
   base::WeakPtr<SpdySession> spdy_session =
       CreateSpdySession(session.get(), key, net_log_with_source);
 
@@ -8021,14 +8242,13 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGetWithProxyAuth) {
   // The first request will be a bare GET, the second request will be a
   // GET with a Proxy-Authorization header.
   spdy_util_.set_default_url(request.url);
-  spdy::SpdySerializedFrame req_get(
-      spdy_util_.ConstructSpdyGet(nullptr, 0, 1, LOWEST));
+  spdy::SpdySerializedFrame req_get(spdy_util_.ConstructSpdyGet(
+      base::span<const std::string_view>(), 1, LOWEST));
   spdy_util_.UpdateWithStreamDestruction(1);
-  const char* const kExtraAuthorizationHeaders[] = {"proxy-authorization",
-                                                    "Basic Zm9vOmJhcg=="};
-  spdy::SpdySerializedFrame req_get_authorization(spdy_util_.ConstructSpdyGet(
-      kExtraAuthorizationHeaders, std::size(kExtraAuthorizationHeaders) / 2, 3,
-      LOWEST));
+  const std::string_view kExtraAuthorizationHeaders[] = {"proxy-authorization",
+                                                         "Basic Zm9vOmJhcg=="};
+  spdy::SpdySerializedFrame req_get_authorization(
+      spdy_util_.ConstructSpdyGet(kExtraAuthorizationHeaders, 3, LOWEST));
   MockWrite spdy_writes[] = {
       CreateMockWrite(req_get, 0),
       CreateMockWrite(req_get_authorization, 3),
@@ -8037,16 +8257,15 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGetWithProxyAuth) {
   // The first response is a 407 proxy authentication challenge, and the second
   // response will be a 200 response since the second request includes a valid
   // Authorization header.
-  const char* const kExtraAuthenticationHeaders[] = {
+  const std::string_view kExtraAuthenticationHeaders[] = {
       "proxy-authenticate", "Basic realm=\"MyRealm1\""};
   spdy::SpdySerializedFrame resp_authentication(
-      spdy_util_.ConstructSpdyReplyError(
-          "407", kExtraAuthenticationHeaders,
-          std::size(kExtraAuthenticationHeaders) / 2, 1));
+      spdy_util_.ConstructSpdyReplyError("407", kExtraAuthenticationHeaders,
+                                         1));
   spdy::SpdySerializedFrame body_authentication(
       spdy_util_.ConstructSpdyDataFrame(1, true));
-  spdy::SpdySerializedFrame resp_data(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame resp_data(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   spdy::SpdySerializedFrame body_data(
       spdy_util_.ConstructSpdyDataFrame(3, true));
   MockRead spdy_reads[] = {
@@ -8061,7 +8280,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyGetWithProxyAuth) {
   session_deps_.socket_factory->AddSocketDataProvider(&data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   TestCompletionCallback callback1;
@@ -8118,20 +8337,21 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectHttps) {
 
   HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
 
-  // CONNECT to www.example.org:443 via SPDY
+  // CONNECT to www.example.org:443 via SPDY.
   spdy::SpdySerializedFrame connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
-  // fetch https://www.example.org/ via HTTP
 
+  // Fetch https://www.example.org/ via HTTP/1.x.
   const char kGet[] =
       "GET / HTTP/1.1\r\n"
       "Host: www.example.org\r\n"
       "Connection: keep-alive\r\n\r\n";
   spdy::SpdySerializedFrame wrapped_get(
       spdy_util_.ConstructSpdyDataFrame(1, kGet, false));
-  spdy::SpdySerializedFrame conn_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   const char kResp[] =
       "HTTP/1.1 200 OK\r\n"
       "Content-Length: 10\r\n\r\n";
@@ -8157,7 +8377,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectHttps) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
@@ -8185,6 +8405,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectHttps) {
   EXPECT_EQ(kRespData, response_data);
 }
 
+#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 // Test a SPDY CONNECT through two HTTPS (SPDY) proxies to an HTTPS (non-SPDY)
 // server (SPDY -> SPDY -> HTTPS).
 TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyConnectHttps) {
@@ -8194,16 +8415,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyConnectHttps) {
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  // Configure a nested proxy.
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -8218,18 +8431,21 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyConnectHttps) {
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:443 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // CONNECT is calculated correctly.
   SpdyTestUtil new_spdy_util;
   spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
 
   // Since this request and response are sent over the tunnel established
@@ -8239,11 +8455,12 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyConnectHttps) {
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
 
   spdy::SpdySerializedFrame endpoint_connect_resp(
-      new_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
   spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
 
-  // fetch https://www.example.org/ via HTTP.
+  // Fetch https://www.example.org/ via HTTP/1.x.
   // Since this request will go over two tunnels, it needs to be double-wrapped.
   const char kGet[] =
       "GET / HTTP/1.1\r\n"
@@ -8291,10 +8508,10 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyConnectHttps) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   SSLSocketDataProvider ssl3(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
@@ -8326,6 +8543,354 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdyConnectHttps) {
   EXPECT_EQ(kRespData, response_data);
 }
 
+// Test that a backup job is not created for an HTTPS (non-SPDY) request through
+// two HTTPS (SPDY) proxies (SPDY -> SPDY -> HTTPS) when the second CONNECT
+// request takes longer than `net::ClientSocketPool::kMaxConnectRetryIntervalMs`
+// to complete.
+TEST_P(HttpNetworkTransactionTest,
+       HttpsNestedProxySpdyConnectHttpsNoBackupJob) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      features::kPermitTcpSocketPoolConnectBackupJobs);
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("https://www.example.test/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  ProxyList proxy_list;
+  proxy_list.AddProxyChain(nested_proxy_chain_);
+  ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
+
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedForTest(
+          ProxyConfigWithAnnotation(proxy_config,
+                                    TRAFFIC_ANNOTATION_FOR_TESTS));
+
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+
+  // CONNECT to proxy2.test:71 via SPDY.
+  spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
+
+  spdy::SpdySerializedFrame proxy2_connect_resp(
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
+
+  // CONNECT to www.example.test:443 via SPDY.
+  // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
+  // CONNECT is calculated correctly.
+  SpdyTestUtil new_spdy_util;
+  spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      HostPortPair("www.example.test", 443)));
+
+  // Since this request and response are sent over the tunnel established
+  // previously, from a socket-perspective these need to be wrapped as data
+  // frames.
+  spdy::SpdySerializedFrame wrapped_endpoint_connect(
+      spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
+
+  spdy::SpdySerializedFrame endpoint_connect_resp(
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
+  spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
+      spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
+
+  // Fetch https://www.example.test/ via HTTP/1.x.
+  // Since this request will go over two tunnels, it needs to be double-wrapped.
+  const char kGet[] =
+      "GET / HTTP/1.1\r\n"
+      "Host: www.example.test\r\n"
+      "Connection: keep-alive\r\n\r\n";
+  spdy::SpdySerializedFrame wrapped_get(
+      new_spdy_util.ConstructSpdyDataFrame(1, kGet, false));
+  spdy::SpdySerializedFrame wrapped_wrapped_get(
+      spdy_util_.ConstructWrappedSpdyFrame(wrapped_get, 1));
+
+  const char kResp[] =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Length: 10\r\n\r\n"
+      "1234567890";
+  spdy::SpdySerializedFrame wrapped_get_resp(
+      new_spdy_util.ConstructSpdyDataFrame(1, kResp, false));
+  spdy::SpdySerializedFrame wrapped_wrapped_get_resp(
+      spdy_util_.ConstructWrappedSpdyFrame(wrapped_get_resp, 1));
+
+  MockWrite spdy_writes[] = {
+      CreateMockWrite(proxy2_connect, 0),
+      CreateMockWrite(wrapped_endpoint_connect, 2),
+      CreateMockWrite(wrapped_wrapped_get, 5),
+  };
+
+  MockRead spdy_reads[] = {
+      CreateMockRead(proxy2_connect_resp, 1, ASYNC),
+      // Delay this read to simulate a slow connection and trigger the backup
+      // job.
+      MockRead(ASYNC, ERR_IO_PENDING, 3),
+      CreateMockRead(wrapped_endpoint_connect_resp, 4, ASYNC),
+      CreateMockRead(wrapped_wrapped_get_resp, 6, ASYNC),
+      // Note: We leave the socket open here instead of closing it to avoid
+      // request failures possibly related to crbug.com/41180906.
+      MockRead(SYNCHRONOUS, ERR_IO_PENDING, 7),
+  };
+
+  SequencedSocketData spdy_data(spdy_reads, spdy_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
+
+  SSLSocketDataProvider ssl(ASYNC, OK);
+  ssl.next_proto = NextProto::kProtoHTTP2;
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
+  SSLSocketDataProvider ssl2(ASYNC, OK);
+  ssl2.next_proto = NextProto::kProtoHTTP2;
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
+  SSLSocketDataProvider ssl3(ASYNC, OK);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
+
+  TestCompletionCallback callback1;
+
+  int rv = trans.Start(&request, callback1.callback(),
+                       NetLogWithSource::Make(NetLogSourceType::NONE));
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  spdy_data.RunUntilPaused();
+
+  // Advance the clock to attempt to trigger the backup job. No backup job
+  // should be created since the `ConnectJob::HasEstablishedConnection()` call
+  // in `TransportClientSocketPool::Group::OnBackupJobTimerFired()` will return
+  // true.
+  FastForwardBy(
+      base::Milliseconds(net::ClientSocketPool::kMaxConnectRetryIntervalMs));
+
+  spdy_data.Resume();
+
+  ASSERT_THAT(callback1.GetResult(rv), IsOk());
+
+  LoadTimingInfo load_timing_info;
+  EXPECT_TRUE(trans.GetLoadTimingInfo(&load_timing_info));
+  TestLoadTimingNotReused(load_timing_info, CONNECT_TIMING_HAS_SSL_TIMES);
+
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  ASSERT_TRUE(response->headers);
+  EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
+
+  std::string response_data;
+  ASSERT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+  EXPECT_EQ("1234567890", response_data);
+
+  spdy_data.ExpectAllReadDataConsumed();
+  spdy_data.ExpectAllWriteDataConsumed();
+}
+
+// Test that a backup job is not created for an HTTPS (non-SPDY) request through
+// two HTTPS (SPDY) proxies (SPDY -> SPDY -> HTTPS) when the second CONNECT
+// request takes longer than `net::ClientSocketPool::kMaxConnectRetryIntervalMs`
+// to complete when using an existing socket to the second proxy. This tests the
+// fix for crbug.com/448445046.
+TEST_P(HttpNetworkTransactionTest,
+       HttpsNestedProxySpdyConnectHttpsNoBackupJobUsingExistingSocket) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      features::kPermitTcpSocketPoolConnectBackupJobs);
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("https://www.example.test/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  ProxyList proxy_list;
+  proxy_list.AddProxyChain(nested_proxy_chain_);
+  ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
+
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedForTest(
+          ProxyConfigWithAnnotation(proxy_config,
+                                    TRAFFIC_ANNOTATION_FOR_TESTS));
+
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+
+  // CONNECT to proxy2.test:71 via SPDY.
+  spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
+
+  spdy::SpdySerializedFrame proxy2_connect_resp(
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
+
+  // CONNECT to www.example.test:443 via SPDY.
+  // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
+  // CONNECT is calculated correctly.
+  SpdyTestUtil new_spdy_util;
+  spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      HostPortPair("www.example.test", 443)));
+
+  // Since this request and response are sent over the tunnel established
+  // previously, from a socket-perspective these need to be wrapped as data
+  // frames.
+  spdy::SpdySerializedFrame wrapped_endpoint_connect(
+      spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
+
+  spdy::SpdySerializedFrame endpoint_connect_resp(
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
+
+  spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
+      spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
+
+  // Fetch https://www.example.test/ via HTTP/1.x.
+  // Since this request will go over two tunnels, it needs to be double-wrapped.
+  const char kGet[] =
+      "GET / HTTP/1.1\r\n"
+      "Host: www.example.test\r\n"
+      "Connection: keep-alive\r\n\r\n";
+  spdy::SpdySerializedFrame wrapped_get(
+      new_spdy_util.ConstructSpdyDataFrame(1, kGet, false));
+  spdy::SpdySerializedFrame wrapped_wrapped_get(
+      spdy_util_.ConstructWrappedSpdyFrame(wrapped_get, 1));
+
+  const char kResp[] =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Length: 10\r\n\r\n"
+      "1234567890";
+  spdy::SpdySerializedFrame wrapped_get_resp(
+      new_spdy_util.ConstructSpdyDataFrame(1, kResp, false));
+  spdy::SpdySerializedFrame wrapped_wrapped_get_resp(
+      spdy_util_.ConstructWrappedSpdyFrame(wrapped_get_resp, 1));
+
+  // CONNECT to www.example2.test:443 via SPDY for the second request.
+  spdy::SpdySerializedFrame second_endpoint_connect(
+      new_spdy_util.ConstructSpdyConnect(
+          base::span<const std::string_view>(), 3,
+          HttpProxyConnectJob::kH2QuicTunnelPriority,
+          HostPortPair("www.example2.test", 443)));
+
+  spdy::SpdySerializedFrame second_wrapped_endpoint_connect(
+      spdy_util_.ConstructWrappedSpdyFrame(second_endpoint_connect, 1));
+
+  spdy::SpdySerializedFrame second_endpoint_connect_resp(
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          3));
+  spdy::SpdySerializedFrame second_wrapped_endpoint_connect_resp(
+      spdy_util_.ConstructWrappedSpdyFrame(second_endpoint_connect_resp, 1));
+
+  // fetch https://www.example2.test/ via HTTP.
+  // Since this request will go over two tunnels, it needs to be double-wrapped.
+  const char kGet2[] =
+      "GET / HTTP/1.1\r\n"
+      "Host: www.example2.test\r\n"
+      "Connection: keep-alive\r\n\r\n";
+  spdy::SpdySerializedFrame second_wrapped_get(
+      new_spdy_util.ConstructSpdyDataFrame(3, kGet2, false));
+  spdy::SpdySerializedFrame second_wrapped_wrapped_get(
+      spdy_util_.ConstructWrappedSpdyFrame(second_wrapped_get, 1));
+
+  const char kResp2[] =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Length: 10\r\n\r\n"
+      "0987654321";
+  spdy::SpdySerializedFrame second_wrapped_get_resp(
+      new_spdy_util.ConstructSpdyDataFrame(3, kResp2, false));
+  spdy::SpdySerializedFrame second_wrapped_wrapped_get_resp(
+      spdy_util_.ConstructWrappedSpdyFrame(second_wrapped_get_resp, 1));
+
+  MockWrite spdy_writes[] = {
+      CreateMockWrite(proxy2_connect, 0),
+      CreateMockWrite(wrapped_endpoint_connect, 2),
+      CreateMockWrite(wrapped_wrapped_get, 5),
+      CreateMockWrite(second_wrapped_endpoint_connect, 7),
+      CreateMockWrite(second_wrapped_wrapped_get, 10),
+  };
+
+  MockRead spdy_reads[] = {
+      CreateMockRead(proxy2_connect_resp, 1, ASYNC),
+      // TODO(crbug.com/41180906): We have to manually delay this read so
+      // that the higher-level SPDY stream doesn't get notified of an available
+      // read before the write it initiated (the second CONNECT) finishes,
+      // causing the stream to be reset with HTTP2_PROTOCOL_ERROR.
+      MockRead(ASYNC, ERR_IO_PENDING, 3),
+      CreateMockRead(wrapped_endpoint_connect_resp, 4, ASYNC),
+      CreateMockRead(wrapped_wrapped_get_resp, 6, ASYNC),
+      // Delay this read to simulate a slow connection and trigger the backup
+      // job.
+      MockRead(ASYNC, ERR_IO_PENDING, 8),
+      CreateMockRead(second_wrapped_endpoint_connect_resp, 9, ASYNC),
+      CreateMockRead(second_wrapped_wrapped_get_resp, 11, ASYNC),
+      // Note: We leave the socket open here instead of closing it to avoid
+      // request failures possibly related to crbug.com/41180906.
+      MockRead(SYNCHRONOUS, ERR_IO_PENDING, 12),
+  };
+
+  SequencedSocketData spdy_data(spdy_reads, spdy_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
+
+  SSLSocketDataProvider ssl(ASYNC, OK);
+  ssl.next_proto = NextProto::kProtoHTTP2;
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
+  SSLSocketDataProvider ssl2(ASYNC, OK);
+  ssl2.next_proto = NextProto::kProtoHTTP2;
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
+  SSLSocketDataProvider ssl3(ASYNC, OK);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
+  // For the connection to the second endpoint:
+  SSLSocketDataProvider ssl4(ASYNC, OK);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl4);
+
+  TestCompletionCallback callback1;
+
+  int rv = trans.Start(&request, callback1.callback(),
+                       NetLogWithSource::Make(NetLogSourceType::NONE));
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  spdy_data.RunUntilPaused();
+  base::RunLoop().RunUntilIdle();
+  spdy_data.Resume();
+
+  ASSERT_THAT(callback1.GetResult(rv), IsOk());
+
+  std::string response_data;
+  ASSERT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+  EXPECT_EQ("1234567890", response_data);
+
+  // Make a second request to a different origin.
+  request.url = GURL("https://www.example2.test/");
+  HttpNetworkTransaction trans2(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback callback2;
+  rv = trans2.Start(&request, callback2.callback(),
+                    NetLogWithSource::Make(NetLogSourceType::NONE));
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  spdy_data.RunUntilPaused();
+
+  // Advance the clock to attempt to trigger the backup job. No backup job
+  // should be created since the `ConnectJob::HasEstablishedConnection()` call
+  // in `TransportClientSocketPool::Group::OnBackupJobTimerFired()` will return
+  // true.
+  FastForwardBy(
+      base::Milliseconds(net::ClientSocketPool::kMaxConnectRetryIntervalMs));
+  base::RunLoop().RunUntilIdle();
+  spdy_data.Resume();
+
+  ASSERT_THAT(callback2.GetResult(rv), IsOk());
+
+  std::string response_data2;
+  ASSERT_THAT(ReadTransaction(&trans2, &response_data2), IsOk());
+  EXPECT_EQ("0987654321", response_data2);
+
+  spdy_data.ExpectAllReadDataConsumed();
+  spdy_data.ExpectAllWriteDataConsumed();
+}
+#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
+
 // Test a SPDY CONNECT through an HTTPS Proxy to a SPDY server (SPDY -> SPDY).
 TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectSpdy) {
   SpdyTestUtil spdy_util_wrapped(/*use_priority_header=*/true);
@@ -8345,20 +8910,21 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectSpdy) {
 
   HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
 
-  // CONNECT to www.example.org:443 via SPDY
+  // CONNECT to www.example.org:443 via SPDY.
   spdy::SpdySerializedFrame connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
-  // fetch https://www.example.org/ via SPDY
+  // Fetch https://www.example.org/ via SPDY.
   const char kMyUrl[] = "https://www.example.org/";
   spdy::SpdySerializedFrame get(
       spdy_util_wrapped.ConstructSpdyGet(kMyUrl, 1, LOWEST));
   spdy::SpdySerializedFrame wrapped_get(
       spdy_util_.ConstructWrappedSpdyFrame(get, 1));
-  spdy::SpdySerializedFrame conn_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
-  spdy::SpdySerializedFrame get_resp(
-      spdy_util_wrapped.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
+  spdy::SpdySerializedFrame get_resp(spdy_util_wrapped.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame wrapped_get_resp(
       spdy_util_.ConstructWrappedSpdyFrame(get_resp, 1));
   spdy::SpdySerializedFrame body(
@@ -8389,10 +8955,10 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectSpdy) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   TestCompletionCallback callback1;
@@ -8422,6 +8988,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectSpdy) {
   EXPECT_EQ(kUploadData, response_data);
 }
 
+#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 // Test a SPDY CONNECT for an HTTPS (non-SPDY) endpoint through an HTTPS
 // (non-SPDY) proxy and HTTPS (SPDY) proxy chain (HTTPS -> SPDY -> HTTPS).
 TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectSpdy) {
@@ -8431,16 +8998,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectSpdy) {
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  // Configure a nested proxy.
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -8453,24 +9012,26 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectSpdy) {
   HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
 
   // CONNECT to proxy2.test:71 via HTTP.
-  const char kProxy2Connect[] =
+  std::string_view kProxy2Connect =
       "CONNECT proxy2.test:71 HTTP/1.1\r\n"
       "Host: proxy2.test:71\r\n"
       "Proxy-Connection: keep-alive\r\n"
       "User-Agent: test-ua\r\n\r\n";
 
-  const char kProxy2ConnectResp[] =
+  std::string_view kProxy2ConnectResp =
       "HTTP/1.1 200 Connection Established\r\n\r\n";
 
   // CONNECT to www.example.org:443 via SPDY.
   spdy::SpdySerializedFrame endpoint_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
 
   spdy::SpdySerializedFrame endpoint_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
-  // fetch https://www.example.org/ via HTTP.
+  // Fetch https://www.example.org/ via HTTP/1.x.
   // Since this request and response are sent over the tunnel established
   // previously, from a socket-perspective these need to be wrapped as data
   // frames.
@@ -8511,7 +9072,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectSpdy) {
   SSLSocketDataProvider ssl(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   SSLSocketDataProvider ssl3(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
@@ -8548,16 +9109,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectHttps) {
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  // Configure a nested proxy.
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -8571,11 +9124,13 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectHttps) {
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:443 via HTTPS.
   const char kEndpointConnect[] =
@@ -8595,7 +9150,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectHttps) {
   spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
       spdy_util_.ConstructSpdyDataFrame(1, kEndpointConnectResp, false));
 
-  // fetch https://www.example.org/ via HTTP.
+  // Fetch https://www.example.org/ via HTTP/1.x.
   // Since this request will go over the SPDY tunnel, it needs to be wrapped as
   // well.
   const char kGet[] =
@@ -8633,7 +9188,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectHttps) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
@@ -8662,6 +9217,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyMixedConnectHttps) {
   ASSERT_THAT(ReadTransaction(&trans, &response_data), IsOk());
   EXPECT_EQ(kRespData, response_data);
 }
+#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 
 // Test a SPDY CONNECT failure through an HTTPS (SPDY) proxy
 // (SPDY -> HTTPS/SPDY).
@@ -8683,7 +9239,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectFailure) {
 
   // CONNECT to www.example.org:443 via SPDY.
   spdy::SpdySerializedFrame connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
   spdy::SpdySerializedFrame rst(
       spdy_util_.ConstructSpdyRstStream(1, spdy::ERROR_CODE_CANCEL));
@@ -8707,7 +9264,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectFailure) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   TestCompletionCallback callback1;
@@ -8722,6 +9279,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyConnectFailure) {
   // TODO(juliatuttle): Anything else to check here?
 }
 
+#if BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 // Test a SPDY CONNECT failure through two HTTPS (SPDY) proxies where the
 // connection to the first proxy fails (SPDY -> HTTPS/SPDY -> HTTPS/SPDY).
 TEST_P(HttpNetworkTransactionTest,
@@ -8732,16 +9290,8 @@ TEST_P(HttpNetworkTransactionTest,
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  // Configure a nested proxy.
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -8755,8 +9305,9 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
   spdy::SpdySerializedFrame proxy2_connect_error_resp(
       spdy_util_.ConstructSpdyReplyError(1));
 
@@ -8780,7 +9331,7 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   TestCompletionCallback callback1;
@@ -8803,16 +9354,8 @@ TEST_P(HttpNetworkTransactionTest,
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  // Configure a nested proxy.
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -8820,6 +9363,7 @@ TEST_P(HttpNetworkTransactionTest,
           std::make_unique<ProxyConfigServiceFixed>(ProxyConfigWithAnnotation(
               proxy_config, TRAFFIC_ANNOTATION_FOR_TESTS)),
           /*resolver_factory=*/nullptr,
+          /*host_resolver_for_override_rules=*/nullptr,
           /*net_log=*/nullptr, /*quick_check_enabled=*/true);
   session_deps_.net_log = NetLog::Get();
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
@@ -8828,18 +9372,21 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // request is calculated correctly.
   SpdyTestUtil new_spdy_util;
   // CONNECT to www.example.org:443 via SPDY.
   spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
   spdy::SpdySerializedFrame rst(
       new_spdy_util.ConstructSpdyRstStream(1, spdy::ERROR_CODE_CANCEL));
@@ -8882,10 +9429,10 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   TestCompletionCallback callback1;
@@ -8950,7 +9497,7 @@ void HttpNetworkTransactionTestBase::HttpsNestedProxyNoSocketReuseHelper(
                            "User-Agent: test-ua\r\n\r\n",
                            proxy_host_port_pair_string.c_str(),
                            proxy_host_port_pair_string.c_str()));
-    data_writes1.emplace_back(connects.back().c_str());
+    data_writes1.emplace_back(connects.back());
     data_reads1.emplace_back("HTTP/1.1 200 Connection Established\r\n\r\n");
   }
 
@@ -9024,7 +9571,7 @@ void HttpNetworkTransactionTestBase::HttpsNestedProxyNoSocketReuseHelper(
                            "User-Agent: test-ua\r\n\r\n",
                            proxy_host_port_pair_string.c_str(),
                            proxy_host_port_pair_string.c_str()));
-    data_writes2.emplace_back(connects.back().c_str());
+    data_writes2.emplace_back(connects.back());
     data_reads2.emplace_back("HTTP/1.1 200 Connection Established\r\n\r\n");
   }
 
@@ -9086,48 +9633,26 @@ void HttpNetworkTransactionTestBase::HttpsNestedProxyNoSocketReuseHelper(
 // establish a tunnel through only the first hop, ensure that socket re-use does
 // not occur (HTTPS A -> HTTPS B != HTTPS A).
 TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyNoSocketReuseFirstHop) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
-  const ProxyChain kFirstHopOnlyChain{{kProxyServer1}};
-  HttpsNestedProxyNoSocketReuseHelper(kNestedProxyChain, kFirstHopOnlyChain);
+  const ProxyChain kFirstHopOnlyChain{{proxy_server_1_}};
+  HttpsNestedProxyNoSocketReuseHelper(nested_proxy_chain_, kFirstHopOnlyChain);
 }
 
 // If we have established a proxy tunnel through a two hop proxy and then
 // establish a tunnel through only the second hop, ensure that socket re-use
 // does not occur (HTTPS A -> HTTPS B != HTTPS B).
 TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyNoSocketReuseSecondHop) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
+  const ProxyChain kSecondHopOnlyChain{{proxy_server_2_}};
 
-  const ProxyChain kSecondHopOnlyChain{{kProxyServer2}};
-
-  HttpsNestedProxyNoSocketReuseHelper(kNestedProxyChain, kSecondHopOnlyChain);
+  HttpsNestedProxyNoSocketReuseHelper(nested_proxy_chain_, kSecondHopOnlyChain);
 }
 
 // If we have established a proxy tunnel through a two hop proxy and then
 // establish a tunnel through the same proxies with the order reversed, ensure
 // that socket re-use does not occur (HTTPS A -> HTTPS B != HTTPS B -> HTTPS A).
 TEST_P(HttpNetworkTransactionTest, HttpsNestedProxyNoSocketReuseReversedChain) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
+  const ProxyChain kReversedChain{{proxy_server_2_, proxy_server_1_}};
 
-  const ProxyChain kReversedChain =
-      ProxyChain::ForIpProtection({{kProxyServer2, kProxyServer1}});
-
-  HttpsNestedProxyNoSocketReuseHelper(kNestedProxyChain, kReversedChain);
+  HttpsNestedProxyNoSocketReuseHelper(nested_proxy_chain_, kReversedChain);
 }
 
 // If we have established a proxy tunnel through a two hop proxy using SPDY,
@@ -9144,20 +9669,13 @@ TEST_P(HttpNetworkTransactionTest,
   request.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  // Configure a nested proxy.
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-  const ProxyChain kFirstHopOnlyChain{{kProxyServer1}};
-  const ProxyChain kSecondHopOnlyChain{{kProxyServer1}};
+  const ProxyChain kFirstHopOnlyChain{proxy_server_1_};
+  const ProxyChain kSecondHopOnlyChain{proxy_server_2_};
 
   session_deps_.proxy_delegate = std::make_unique<TestProxyDelegate>();
   auto* proxy_delegate =
       static_cast<TestProxyDelegate*>(session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kNestedProxyChain);
+  proxy_delegate->set_proxy_chain(nested_proxy_chain_);
 
   session_deps_.proxy_resolution_service =
       ConfiguredProxyResolutionService::CreateFixedForTest(
@@ -9169,18 +9687,21 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:443 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // CONNECT is calculated correctly.
   SpdyTestUtil new_spdy_util;
   spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
 
   // Since this request and response are sent over the tunnel established
@@ -9190,11 +9711,12 @@ TEST_P(HttpNetworkTransactionTest,
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
 
   spdy::SpdySerializedFrame endpoint_connect_resp(
-      new_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
   spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
 
-  // fetch https://www.example.org/ via HTTP.
+  // Fetch https://www.example.org/ via HTTP/1.x.
   // Since this request will go over two tunnels, it needs to be double-wrapped.
   const char kGet[] =
       "GET / HTTP/1.1\r\n"
@@ -9222,10 +9744,12 @@ TEST_P(HttpNetworkTransactionTest,
   const char kTrans2RespData[] = "abcdefghij";
   spdy::SpdySerializedFrame second_trans_endpoint_connect(
       spdy_util_.ConstructSpdyConnect(
-          nullptr, 0, 3, HttpProxyConnectJob::kH2QuicTunnelPriority,
+          base::span<const std::string_view>(), 3,
+          HttpProxyConnectJob::kH2QuicTunnelPriority,
           HostPortPair("www.example.org", 443)));
   spdy::SpdySerializedFrame second_trans_endpoint_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       3));
   spdy::SpdySerializedFrame second_trans_wrapped_get(
       new_spdy_util.ConstructSpdyDataFrame(3, kGet, false));
   spdy::SpdySerializedFrame second_trans_wrapped_get_resp(
@@ -9257,17 +9781,20 @@ TEST_P(HttpNetworkTransactionTest,
       CreateMockRead(second_trans_endpoint_connect_resp, 9),
       CreateMockRead(second_trans_wrapped_get_resp, 11, ASYNC),
       CreateMockRead(second_trans_wrapped_body, 12, ASYNC),
-      MockRead(ASYNC, 0, 13),
+      // Pause reads so that the socket will remain open (so we can see whether
+      // it gets reused below).
+      MockRead(ASYNC, ERR_IO_PENDING, 13),
+      MockRead(ASYNC, 0, 14),
   };
 
   SequencedSocketData spdy_data1(spdy_reads1, spdy_writes1);
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data1);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   SSLSocketDataProvider ssl3(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
@@ -9290,7 +9817,7 @@ TEST_P(HttpNetworkTransactionTest,
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
-  EXPECT_EQ(kNestedProxyChain, response->proxy_chain);
+  EXPECT_EQ(nested_proxy_chain_, response->proxy_chain);
 
   std::string response_data;
   ASSERT_THAT(ReadTransaction(&trans1, &response_data), IsOk());
@@ -9333,13 +9860,15 @@ TEST_P(HttpNetworkTransactionTest,
   SpdyTestUtil third_spdy_util;
   spdy::SpdySerializedFrame third_trans_endpoint_connect(
       third_spdy_util.ConstructSpdyConnect(
-          nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+          base::span<const std::string_view>(), 1,
+          HttpProxyConnectJob::kH2QuicTunnelPriority,
           HostPortPair("www.example.org", 443)));
 
   spdy::SpdySerializedFrame third_trans_endpoint_connect_resp(
-      third_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      third_spdy_util.ConstructSpdyGetReply(
+          base::span<const std::string_view>(), 1));
 
-  // fetch https://www.example.org/ via HTTP.
+  // Fetch https://www.example.org/ via HTTP/1.x.
   spdy::SpdySerializedFrame third_trans_wrapped_get(
       third_spdy_util.ConstructSpdyDataFrame(1, kGet, false));
 
@@ -9366,7 +9895,7 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data2);
 
   SSLSocketDataProvider ssl5(ASYNC, OK);
-  ssl5.next_proto = kProtoHTTP2;
+  ssl5.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl5);
 
   SSLSocketDataProvider ssl6(ASYNC, OK);
@@ -9386,13 +9915,16 @@ TEST_P(HttpNetworkTransactionTest,
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
-  EXPECT_EQ(kFirstHopOnlyChain, response->proxy_chain);
+  EXPECT_EQ(kSecondHopOnlyChain, response->proxy_chain);
 
   ASSERT_THAT(ReadTransaction(&trans3, &response_data), IsOk());
   EXPECT_EQ(kTrans3RespData, response_data);
 
   EXPECT_EQ(proxy_delegate->on_before_tunnel_request_call_count(), 4u);
 
+  // Wait for the socket we left open to close so all data is consumed.
+  spdy_data1.RunUntilPaused();
+  spdy_data1.Resume();
   EXPECT_TRUE(spdy_data1.AllReadDataConsumed());
   EXPECT_TRUE(spdy_data1.AllWriteDataConsumed());
   EXPECT_TRUE(spdy_data2.AllReadDataConsumed());
@@ -9410,17 +9942,10 @@ TEST_P(HttpNetworkTransactionTest,
   request1.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   session_deps_.proxy_delegate = std::make_unique<TestProxyDelegate>();
   auto* proxy_delegate =
       static_cast<TestProxyDelegate*>(session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kNestedProxyChain);
+  proxy_delegate->set_proxy_chain(nested_proxy_chain_);
 
   session_deps_.proxy_resolution_service =
       ConfiguredProxyResolutionService::CreateFixedForTest(
@@ -9432,18 +9957,21 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:443 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // CONNECT is calculated correctly.
   SpdyTestUtil new_spdy_util;
   spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
 
   // Since the first request and response are sent over the tunnel established
@@ -9453,11 +9981,12 @@ TEST_P(HttpNetworkTransactionTest,
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
 
   spdy::SpdySerializedFrame endpoint_connect_resp(
-      new_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
   spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
 
-  // fetch https://www.example.org/ via HTTP.
+  // Fetch https://www.example.org/ via HTTP/1.x.
   // Since the first request will go over two tunnels, it needs to be
   // double-wrapped.
   const char kGet1[] =
@@ -9486,18 +10015,20 @@ TEST_P(HttpNetworkTransactionTest,
   // CONNECT to www.example.com:443 via SPDY.
   spdy::SpdySerializedFrame second_trans_endpoint_connect(
       new_spdy_util.ConstructSpdyConnect(
-          nullptr, 0, 3, HttpProxyConnectJob::kH2QuicTunnelPriority,
+          base::span<const std::string_view>(), 3,
+          HttpProxyConnectJob::kH2QuicTunnelPriority,
           HostPortPair("www.example.com", 443)));
   spdy::SpdySerializedFrame second_trans_wrapped_endpoint_connect(
       spdy_util_.ConstructWrappedSpdyFrame(second_trans_endpoint_connect, 1));
 
   spdy::SpdySerializedFrame second_trans_endpoint_connect_resp(
-      new_spdy_util.ConstructSpdyGetReply(nullptr, 0, 3));
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          3));
   spdy::SpdySerializedFrame second_trans_wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(second_trans_endpoint_connect_resp,
                                            1));
 
-  // fetch https://www.example.com/2 via HTTP.
+  // Fetch https://www.example.com/2 via HTTP/1.x.
   const char kGet2[] =
       "GET /2 HTTP/1.1\r\n"
       "Host: www.example.com\r\n"
@@ -9554,10 +10085,10 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data1);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   SSLSocketDataProvider ssl3(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
@@ -9580,7 +10111,7 @@ TEST_P(HttpNetworkTransactionTest,
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
-  EXPECT_EQ(kNestedProxyChain, response->proxy_chain);
+  EXPECT_EQ(nested_proxy_chain_, response->proxy_chain);
 
   std::string response_data;
   ASSERT_THAT(ReadTransaction(&trans1, &response_data), IsOk());
@@ -9613,7 +10144,7 @@ TEST_P(HttpNetworkTransactionTest,
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
-  EXPECT_EQ(kNestedProxyChain, response->proxy_chain);
+  EXPECT_EQ(nested_proxy_chain_, response->proxy_chain);
 
   ASSERT_THAT(ReadTransaction(&trans2, &response_data), IsOk());
   EXPECT_EQ(kTrans2RespData, response_data);
@@ -9622,15 +10153,8 @@ TEST_P(HttpNetworkTransactionTest,
 // Ensure that socket reuse occurs after an error from a SPDY connection through
 // the nested proxy.
 TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdySocketReuseAfterError) {
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  const ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({{kProxyServer1, kProxyServer2}});
-
   ProxyList proxy_list;
-  proxy_list.AddProxyChain(kNestedProxyChain);
+  proxy_list.AddProxyChain(nested_proxy_chain_);
   ProxyConfig proxy_config = ProxyConfig::CreateForTesting(proxy_list);
 
   session_deps_.proxy_resolution_service =
@@ -9642,18 +10166,21 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdySocketReuseAfterError) {
 
   // CONNECT to proxy2.test:71 via SPDY.
   spdy::SpdySerializedFrame proxy2_connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      kProxyServer2.host_port_pair()));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      proxy_server_2_.host_port_pair()));
 
   spdy::SpdySerializedFrame proxy2_connect_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+      spdy_util_.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                       1));
 
   // CONNECT to www.example.org:443 via SPDY.
   // Need to use a new `SpdyTestUtil()` so that the stream parent ID of this
   // CONNECT is calculated correctly.
   SpdyTestUtil new_spdy_util;
   spdy::SpdySerializedFrame endpoint_connect(new_spdy_util.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
 
   // Since this request and response are sent over the tunnel established
@@ -9663,7 +10190,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdySocketReuseAfterError) {
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect, 1));
 
   spdy::SpdySerializedFrame endpoint_connect_resp(
-      new_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
   spdy::SpdySerializedFrame wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(endpoint_connect_resp, 1));
 
@@ -9675,17 +10203,19 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdySocketReuseAfterError) {
   new_spdy_util.UpdateWithStreamDestruction(1);
   spdy::SpdySerializedFrame attempt2_endpoint_connect(
       new_spdy_util.ConstructSpdyConnect(
-          nullptr, 0, 3, HttpProxyConnectJob::kH2QuicTunnelPriority,
+          base::span<const std::string_view>(), 3,
+          HttpProxyConnectJob::kH2QuicTunnelPriority,
           HostPortPair("www.example.org", 443)));
   spdy::SpdySerializedFrame attempt2_wrapped_endpoint_connect(
       spdy_util_.ConstructWrappedSpdyFrame(attempt2_endpoint_connect, 1));
 
   spdy::SpdySerializedFrame attempt2_endpoint_connect_resp(
-      new_spdy_util.ConstructSpdyGetReply(nullptr, 0, 3));
+      new_spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          3));
   spdy::SpdySerializedFrame attempt2_wrapped_endpoint_connect_resp(
       spdy_util_.ConstructWrappedSpdyFrame(attempt2_endpoint_connect_resp, 1));
 
-  // fetch https://www.example.org/ via HTTPS.
+  // Fetch https://www.example.org/ via HTTPS/1.x.
   // Since this request will go over two tunnels, it needs to be double-wrapped.
   const char kGet[] =
       "GET / HTTP/1.1\r\n"
@@ -9739,15 +10269,15 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdySocketReuseAfterError) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   auto cert_request_info_proxy = base::MakeRefCounted<SSLCertRequestInfo>();
-  cert_request_info_proxy->host_and_port = kProxyServer1.host_port_pair();
+  cert_request_info_proxy->host_and_port = proxy_server_1_.host_port_pair();
 
   SSLSocketDataProvider ssl3(ASYNC, ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
   ssl3.cert_request_info = cert_request_info_proxy;
@@ -9802,6 +10332,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsNestedProxySpdySocketReuseAfterError) {
   ASSERT_THAT(ReadTransaction(&trans2, &response_data), IsOk());
   EXPECT_EQ(kRespData, response_data);
 }
+#endif  // BUILDFLAG(ENABLE_BRACKETED_PROXY_URIS)
 
 // Test the case where a proxied H2 session doesn't exist when an auth challenge
 // is observed, but does exist by the time auth credentials are provided. In
@@ -9821,21 +10352,22 @@ TEST_P(HttpNetworkTransactionTest, ProxiedH2SessionAppearsDuringAuth) {
               proxy_config, TRAFFIC_ANNOTATION_FOR_TESTS)),
           std::make_unique<CapturingProxyResolverFactory>(
               &capturing_proxy_resolver),
-          nullptr, /*quick_check_enabled=*/true);
+          /*host_resolver_for_override_rules=*/nullptr, nullptr,
+          /*quick_check_enabled=*/true);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
   const char kMyUrl[] = "https://www.example.org/";
   spdy::SpdySerializedFrame get(spdy_util_.ConstructSpdyGet(kMyUrl, 1, LOWEST));
-  spdy::SpdySerializedFrame get_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame get_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body(spdy_util_.ConstructSpdyDataFrame(1, true));
 
   spdy_util_.UpdateWithStreamDestruction(1);
   spdy::SpdySerializedFrame get2(
       spdy_util_.ConstructSpdyGet(kMyUrl, 3, LOWEST));
-  spdy::SpdySerializedFrame get_resp2(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame get_resp2(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   spdy::SpdySerializedFrame body2(spdy_util_.ConstructSpdyDataFrame(3, true));
 
   MockWrite auth_challenge_writes[] = {
@@ -9911,11 +10443,11 @@ TEST_P(HttpNetworkTransactionTest, ProxiedH2SessionAppearsDuringAuth) {
       &auth_response_discarded_socket);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
   TestCompletionCallback callback;
@@ -10004,12 +10536,13 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to www.example.org:443 via SPDY.
   spdy::SpdySerializedFrame connect1(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
-  spdy::SpdySerializedFrame conn_resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
 
-  // Fetch https://www.example.org/ via HTTP.
+  // Fetch https://www.example.org/ via HTTP/1.x.
   const char kGet1[] =
       "GET / HTTP/1.1\r\n"
       "Host: www.example.org\r\n"
@@ -10033,10 +10566,10 @@ TEST_P(HttpNetworkTransactionTest,
       3, std::move(connect2_block), HttpProxyConnectJob::kH2QuicTunnelPriority,
       false));
 
-  spdy::SpdySerializedFrame conn_resp2(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame conn_resp2(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
 
-  // Fetch https://mail.example.org/ via HTTP.
+  // Fetch https://mail.example.org/ via HTTP/1.x.
   const char kGet2[] =
       "GET / HTTP/1.1\r\n"
       "Host: mail.example.org\r\n"
@@ -10072,7 +10605,7 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
@@ -10094,7 +10627,6 @@ TEST_P(HttpNetworkTransactionTest,
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
 
-  std::string response_data;
   auto buf = base::MakeRefCounted<IOBufferWithSize>(256);
   rv = trans.Read(buf.get(), 256, callback.callback());
   EXPECT_EQ(1, callback.GetResult(rv));
@@ -10145,12 +10677,13 @@ TEST_P(HttpNetworkTransactionTest,
 
   // CONNECT to www.example.org:443 via SPDY.
   spdy::SpdySerializedFrame connect1(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
-  spdy::SpdySerializedFrame conn_resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
 
-  // Fetch https://www.example.org/ via HTTP.
+  // Fetch https://www.example.org/ via HTTP/1.x.
   const char kGet1[] =
       "GET / HTTP/1.1\r\n"
       "Host: www.example.org\r\n"
@@ -10165,7 +10698,7 @@ TEST_P(HttpNetworkTransactionTest,
   spdy::SpdySerializedFrame wrapped_body1(
       spdy_util_.ConstructSpdyDataFrame(1, "1", false));
 
-  // Fetch https://www.example.org/2 via HTTP.
+  // Fetch https://www.example.org/2 via HTTP/1.x.
   const char kGet2[] =
       "GET /2 HTTP/1.1\r\n"
       "Host: www.example.org\r\n"
@@ -10199,7 +10732,7 @@ TEST_P(HttpNetworkTransactionTest,
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
@@ -10223,7 +10756,6 @@ TEST_P(HttpNetworkTransactionTest,
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
 
-  std::string response_data;
   auto buf = base::MakeRefCounted<IOBufferWithSize>(256);
   EXPECT_EQ(1, trans->Read(buf.get(), 256, callback.callback()));
   trans.reset();
@@ -10276,8 +10808,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyLoadTimingTwoHttpRequests) {
       spdy_util_.ConstructGetHeaderBlockForProxy("http://www.example.org/"));
   spdy::SpdySerializedFrame get1(
       spdy_util_.ConstructSpdyHeaders(1, std::move(headers), LOWEST, true));
-  spdy::SpdySerializedFrame get_resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame get_resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body1(
       spdy_util_.ConstructSpdyDataFrame(1, "1", true));
   spdy_util_.UpdateWithStreamDestruction(1);
@@ -10287,8 +10819,8 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyLoadTimingTwoHttpRequests) {
       spdy_util_.ConstructGetHeaderBlockForProxy("http://mail.example.org/"));
   spdy::SpdySerializedFrame get2(
       spdy_util_.ConstructSpdyHeaders(3, std::move(headers2), LOWEST, true));
-  spdy::SpdySerializedFrame get_resp2(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame get_resp2(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   spdy::SpdySerializedFrame body2(
       spdy_util_.ConstructSpdyDataFrame(3, "22", true));
 
@@ -10309,7 +10841,7 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyLoadTimingTwoHttpRequests) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   TestCompletionCallback callback;
@@ -10329,7 +10861,6 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxySpdyLoadTimingTwoHttpRequests) {
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200", response->headers->GetStatusLine());
 
-  std::string response_data;
   auto buf = base::MakeRefCounted<IOBufferWithSize>(256);
   rv = trans->Read(buf.get(), 256, callback.callback());
   EXPECT_EQ(1, callback.GetResult(rv));
@@ -10366,24 +10897,26 @@ TEST_P(HttpNetworkTransactionTest, SpdyProxyIsolation1) {
               proxy_config, TRAFFIC_ANNOTATION_FOR_TESTS)),
           std::make_unique<CapturingProxyResolverFactory>(
               &capturing_proxy_resolver),
-          nullptr, /*quick_check_enabled=*/true);
+          /*host_resolver_for_override_rules=*/nullptr, nullptr,
+          /*quick_check_enabled=*/true);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
   SpdyTestUtil spdy_util1(/*use_priority_header=*/true);
   // CONNECT to www.example.org:443 via HTTP/2.
   spdy::SpdySerializedFrame connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
-  // fetch https://www.example.org/ via HTTP/2.
+  // Fetch https://www.example.org/ via HTTP/2.
   const char kMyUrl[] = "https://www.example.org/";
   spdy::SpdySerializedFrame get(spdy_util1.ConstructSpdyGet(kMyUrl, 1, LOWEST));
   spdy::SpdySerializedFrame wrapped_get(
       spdy_util_.ConstructWrappedSpdyFrame(get, 1));
-  spdy::SpdySerializedFrame conn_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
-  spdy::SpdySerializedFrame get_resp(
-      spdy_util1.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
+  spdy::SpdySerializedFrame get_resp(spdy_util1.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame wrapped_get_resp(
       spdy_util_.ConstructWrappedSpdyFrame(get_resp, 1));
   spdy::SpdySerializedFrame body(spdy_util1.ConstructSpdyDataFrame(1, true));
@@ -10419,8 +10952,8 @@ TEST_P(HttpNetworkTransactionTest, SpdyProxyIsolation1) {
       spdy_util2.ConstructSpdyGet("https://proxy:70/", 1, LOWEST));
   MockWrite spdy_writes2[] = {CreateMockWrite(req, 0)};
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util2.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util2.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util2.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads2[] = {
       CreateMockRead(resp, 1),
@@ -10431,13 +10964,13 @@ TEST_P(HttpNetworkTransactionTest, SpdyProxyIsolation1) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data2);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   SSLSocketDataProvider ssl3(ASYNC, OK);
-  ssl3.next_proto = kProtoHTTP2;
+  ssl3.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
 
   TestCompletionCallback callback;
@@ -10501,7 +11034,8 @@ TEST_P(HttpNetworkTransactionTest, SpdyProxyIsolation2) {
               proxy_config, TRAFFIC_ANNOTATION_FOR_TESTS)),
           std::make_unique<CapturingProxyResolverFactory>(
               &capturing_proxy_resolver),
-          nullptr, /*quick_check_enabled=*/true);
+          /*host_resolver_for_override_rules=*/nullptr, nullptr,
+          /*quick_check_enabled=*/true);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
   // Fetch https://proxy:70/ via HTTP/2.
@@ -10510,8 +11044,8 @@ TEST_P(HttpNetworkTransactionTest, SpdyProxyIsolation2) {
       spdy_util1.ConstructSpdyGet("https://proxy:70/", 1, LOWEST));
   MockWrite spdy_writes1[] = {CreateMockWrite(req, 0)};
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util1.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util1.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util1.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads1[] = {
       CreateMockRead(resp, 1),
@@ -10524,17 +11058,18 @@ TEST_P(HttpNetworkTransactionTest, SpdyProxyIsolation2) {
   SpdyTestUtil spdy_util2(/*use_priority_header=*/true);
   // CONNECT to www.example.org:443 via HTTP/2.
   spdy::SpdySerializedFrame connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
-  // fetch https://www.example.org/ via HTTP/2.
+  // Fetch https://www.example.org/ via HTTP/2.
   const char kMyUrl[] = "https://www.example.org/";
   spdy::SpdySerializedFrame get(spdy_util2.ConstructSpdyGet(kMyUrl, 1, LOWEST));
   spdy::SpdySerializedFrame wrapped_get(
       spdy_util_.ConstructWrappedSpdyFrame(get, 1));
-  spdy::SpdySerializedFrame conn_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
-  spdy::SpdySerializedFrame get_resp(
-      spdy_util2.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
+  spdy::SpdySerializedFrame get_resp(spdy_util2.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame wrapped_get_resp(
       spdy_util_.ConstructWrappedSpdyFrame(get_resp, 1));
   spdy::SpdySerializedFrame body(spdy_util2.ConstructSpdyDataFrame(1, true));
@@ -10564,13 +11099,13 @@ TEST_P(HttpNetworkTransactionTest, SpdyProxyIsolation2) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data2);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   SSLSocketDataProvider ssl3(ASYNC, OK);
-  ssl3.next_proto = kProtoHTTP2;
+  ssl3.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
 
   TestCompletionCallback callback;
@@ -10692,7 +11227,6 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyAuthRetry) {
   EXPECT_EQ(407, response->headers->response_code());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
   EXPECT_TRUE(CheckBasicSecureProxyAuth(response->auth_challenge));
-  EXPECT_FALSE(response->did_use_http_auth);
   EXPECT_EQ(PacResultElementToProxyChain("HTTPS myproxy:70"),
             response->proxy_chain);
 
@@ -10714,9 +11248,9 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyAuthRetry) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
-  EXPECT_TRUE(response->did_use_http_auth);
+  EXPECT_FALSE(response->did_use_server_http_auth);
   EXPECT_EQ(PacResultElementToProxyChain("HTTPS myproxy:70"),
             response->proxy_chain);
 
@@ -10808,7 +11342,6 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyAuthRetryNoKeepAlive) {
   EXPECT_EQ(407, response->headers->response_code());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
   EXPECT_TRUE(CheckBasicSecureProxyAuth(response->auth_challenge));
-  EXPECT_FALSE(response->did_use_http_auth);
   EXPECT_EQ(PacResultElementToProxyChain("HTTPS myproxy:70"),
             response->proxy_chain);
 
@@ -10830,9 +11363,9 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyAuthRetryNoKeepAlive) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
-  EXPECT_TRUE(response->did_use_http_auth);
+  EXPECT_FALSE(response->did_use_server_http_auth);
   EXPECT_EQ(PacResultElementToProxyChain("HTTPS myproxy:70"),
             response->proxy_chain);
 
@@ -10887,11 +11420,11 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyAuthRetryNoKeepAliveChangeProxy) {
 
   MockWrite data_writes2[] = {
       // After calling trans.RestartWithAuth(), this is the request we should
-      // be issuing -- the final header line contains the credentials.
+      // be issuing. The credentials entered for the first proxy must not be
+      // sent to a different proxy.
       MockWrite("GET http://www.example.org/ HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
-                "Proxy-Connection: keep-alive\r\n"
-                "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+                "Proxy-Connection: keep-alive\r\n\r\n"),
   };
 
   MockRead data_reads2[] = {
@@ -10934,7 +11467,6 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyAuthRetryNoKeepAliveChangeProxy) {
   EXPECT_EQ(407, response->headers->response_code());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
   EXPECT_TRUE(CheckBasicSecureProxyAuth(response->auth_challenge));
-  EXPECT_FALSE(response->did_use_http_auth);
   EXPECT_EQ(proxy_chain1, response->proxy_chain);
 
   TestCompletionCallback callback2;
@@ -10958,9 +11490,9 @@ TEST_P(HttpNetworkTransactionTest, HttpsProxyAuthRetryNoKeepAliveChangeProxy) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
-  EXPECT_TRUE(response->did_use_http_auth);
+  EXPECT_FALSE(response->did_use_server_http_auth);
   EXPECT_EQ(proxy_chain2, response->proxy_chain);
 
   // The password prompt info should not be set.
@@ -11061,7 +11593,6 @@ TEST_P(HttpNetworkTransactionTest,
   EXPECT_EQ(407, response->headers->response_code());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
   EXPECT_TRUE(CheckBasicSecureProxyAuth(response->auth_challenge));
-  EXPECT_FALSE(response->did_use_http_auth);
   EXPECT_EQ(proxy_chain, response->proxy_chain);
 
   TestCompletionCallback callback2;
@@ -11084,13 +11615,825 @@ TEST_P(HttpNetworkTransactionTest,
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
-  EXPECT_FALSE(response->did_use_http_auth);
   EXPECT_EQ(direct, response->proxy_chain);
 
   // The password prompt info should not be set.
   EXPECT_FALSE(response->auth_challenge.has_value());
+}
+
+// Test that cached credentials for an HTTP proxy are sent preemptively.
+TEST_P(HttpNetworkTransactionTest, HttpProxyPreemptiveAuth) {
+  const auto proxy_chain = PacResultElementToProxyChain("PROXY myproxy:70");
+
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedFromPacResultForTest(
+          "PROXY myproxy:70", TRAFFIC_ANNOTATION_FOR_TESTS);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  session->http_auth_cache()->Add(
+      url::SchemeHostPort(GURL("http://myproxy:70/")), HttpAuth::AUTH_PROXY,
+      "MyRealm1", HttpAuth::AUTH_SCHEME_BASIC, NetworkAnonymizationKey(),
+      "Basic realm=MyRealm1", AuthCredentials(kFoo, kBar), "/");
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  MockWrite data_writes[] = {
+      MockWrite("GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+  };
+  MockRead data_reads[] = {
+      MockRead("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead("hello"),
+      MockRead(SYNCHRONOUS, OK),
+  };
+  StaticSocketDataProvider data(data_reads, data_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback callback;
+  int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsOk());
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  ASSERT_TRUE(response->headers);
+  EXPECT_EQ(200, response->headers->response_code());
+  EXPECT_EQ(proxy_chain, response->proxy_chain);
+  std::string response_data;
+  EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+  EXPECT_EQ("hello", response_data);
+}
+
+// Test that cached credentials for one HTTP proxy are not sent preemptively to
+// a different fallback proxy after a keep-alive connection to the first proxy
+// resets and the retry falls back to a second proxy.
+TEST_P(HttpNetworkTransactionTest,
+       HttpProxyPreemptiveAuthKeepAliveResetFallback) {
+  const auto proxy_chain1 = PacResultElementToProxyChain("PROXY myproxy:70");
+  const auto proxy_chain2 = PacResultElementToProxyChain("PROXY myproxy2:70");
+
+  const IPAddress kProxy1IP(1, 2, 3, 4);
+  const IPAddress kProxy2IP(5, 6, 7, 8);
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  host_resolver->rules()->AddRule("myproxy", "1.2.3.4");
+  host_resolver->rules()->AddRule("myproxy2", "5.6.7.8");
+  session_deps_.host_resolver = std::move(host_resolver);
+
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedFromPacResultForTest(
+          "PROXY myproxy:70; PROXY myproxy2:70", TRAFFIC_ANNOTATION_FOR_TESTS);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  session->http_auth_cache()->Add(
+      url::SchemeHostPort(GURL("http://myproxy:70/")), HttpAuth::AUTH_PROXY,
+      "MyRealm1", HttpAuth::AUTH_SCHEME_BASIC, NetworkAnonymizationKey(),
+      "Basic realm=MyRealm1", AuthCredentials(kFoo, kBar), "/");
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  // First socket to myproxy:70. The first request succeeds and stays alive in
+  // the pool. The second request over the reused keep-alive connection is
+  // reset before headers are received, triggering a retry.
+  MockWrite data_writes1[] = {
+      MockWrite(ASYNC, 0,
+                "GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+      MockWrite(ASYNC, 3,
+                "GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+  };
+  MockRead data_reads1[] = {
+      MockRead(ASYNC, 1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead(ASYNC, 2, "hello"),
+      MockRead(ASYNC, ERR_CONNECTION_RESET, 4),
+  };
+  SequencedSocketData data1(data_reads1, data_writes1);
+  data1.set_expected_addresses(AddressList(IPEndPoint(kProxy1IP, 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(&data1);
+
+  // Second socket: retry to myproxy:70 fails, triggering fallback.
+  SequencedSocketData fail_data;
+  fail_data.set_connect_data(MockConnect(ASYNC, ERR_CONNECTION_REFUSED));
+  fail_data.set_expected_addresses(AddressList(IPEndPoint(kProxy1IP, 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(&fail_data);
+
+  // Third socket: fallback to myproxy2:70. There are no cached credentials
+  // for this proxy, so the request must not carry a Proxy-Authorization
+  // header.
+  MockWrite data_writes2[] = {
+      MockWrite(ASYNC, 0,
+                "GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n\r\n"),
+  };
+  MockRead data_reads2[] = {
+      MockRead(ASYNC, 1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead(ASYNC, 2, "world"),
+  };
+  SequencedSocketData data2(data_reads2, data_writes2);
+  data2.set_expected_addresses(AddressList(IPEndPoint(kProxy2IP, 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(&data2);
+
+  // Setup: warm up a persistent connection to myproxy:70 in the socket pool.
+  {
+    HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+    TestCompletionCallback callback;
+    int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+    EXPECT_THAT(callback.GetResult(rv), IsOk());
+    std::string response_data;
+    EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+    EXPECT_EQ("hello", response_data);
+  }
+
+  // Second transaction: reuses the myproxy:70 socket which resets, then falls
+  // back to myproxy2:70 without preemptive auth.
+  {
+    HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+    TestCompletionCallback callback;
+    int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+    EXPECT_THAT(callback.GetResult(rv), IsOk());
+    const HttpResponseInfo* response = trans.GetResponseInfo();
+    ASSERT_TRUE(response);
+    ASSERT_TRUE(response->headers);
+    EXPECT_EQ(200, response->headers->response_code());
+    EXPECT_EQ(proxy_chain2, response->proxy_chain);
+    std::string response_data;
+    EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+    EXPECT_EQ("world", response_data);
+  }
+
+  EXPECT_TRUE(data1.AllReadDataConsumed());
+  EXPECT_TRUE(data1.AllWriteDataConsumed());
+  EXPECT_TRUE(fail_data.AllReadDataConsumed());
+  EXPECT_TRUE(fail_data.AllWriteDataConsumed());
+  EXPECT_TRUE(data2.AllReadDataConsumed());
+  EXPECT_TRUE(data2.AllWriteDataConsumed());
+}
+
+// Test that when a keep-alive connection to one HTTP proxy resets and retrying
+// falls back to a second proxy that has its own cached credentials, the
+// fallback proxy's credentials are sent preemptively rather than the first
+// proxy's.
+TEST_P(HttpNetworkTransactionTest,
+       HttpProxyPreemptiveAuthKeepAliveResetFallbackUsesOwnCredentials) {
+  const auto proxy_chain1 = PacResultElementToProxyChain("PROXY myproxy:70");
+  const auto proxy_chain2 = PacResultElementToProxyChain("PROXY myproxy2:70");
+
+  const IPAddress kProxy1IP(1, 2, 3, 4);
+  const IPAddress kProxy2IP(5, 6, 7, 8);
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  host_resolver->rules()->AddRule("myproxy", "1.2.3.4");
+  host_resolver->rules()->AddRule("myproxy2", "5.6.7.8");
+  session_deps_.host_resolver = std::move(host_resolver);
+
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedFromPacResultForTest(
+          "PROXY myproxy:70; PROXY myproxy2:70", TRAFFIC_ANNOTATION_FOR_TESTS);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  // Add credentials for both proxies.
+  session->http_auth_cache()->Add(
+      url::SchemeHostPort(GURL("http://myproxy:70/")), HttpAuth::AUTH_PROXY,
+      "MyRealm1", HttpAuth::AUTH_SCHEME_BASIC, NetworkAnonymizationKey(),
+      "Basic realm=MyRealm1", AuthCredentials(kFoo, kBar), "/");
+  session->http_auth_cache()->Add(
+      url::SchemeHostPort(GURL("http://myproxy2:70/")), HttpAuth::AUTH_PROXY,
+      "MyRealm2", HttpAuth::AUTH_SCHEME_BASIC, NetworkAnonymizationKey(),
+      "Basic realm=MyRealm2", AuthCredentials(kFoo2, kBar2), "/");
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  // First socket to myproxy:70. The first request succeeds and stays alive in
+  // the pool. The second request over the reused keep-alive connection is
+  // reset before headers are received, triggering a retry.
+  MockWrite data_writes1[] = {
+      MockWrite(ASYNC, 0,
+                "GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+      MockWrite(ASYNC, 3,
+                "GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+  };
+  MockRead data_reads1[] = {
+      MockRead(ASYNC, 1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead(ASYNC, 2, "hello"),
+      MockRead(ASYNC, ERR_CONNECTION_RESET, 4),
+  };
+  SequencedSocketData data1(data_reads1, data_writes1);
+  data1.set_expected_addresses(AddressList(IPEndPoint(kProxy1IP, 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(&data1);
+
+  // Second socket: retry to myproxy:70 fails, triggering fallback.
+  SequencedSocketData fail_data;
+  fail_data.set_connect_data(MockConnect(ASYNC, ERR_CONNECTION_REFUSED));
+  fail_data.set_expected_addresses(AddressList(IPEndPoint(kProxy1IP, 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(&fail_data);
+
+  // Third socket: fallback to myproxy2:70. The second proxy's own credentials
+  // (foo2:bar2 -> Zm9vMjpiYXIy) must be sent preemptively.
+  MockWrite data_writes2[] = {
+      MockWrite(ASYNC, 0,
+                "GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic Zm9vMjpiYXIy\r\n\r\n"),
+  };
+  MockRead data_reads2[] = {
+      MockRead(ASYNC, 1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead(ASYNC, 2, "world"),
+  };
+  SequencedSocketData data2(data_reads2, data_writes2);
+  data2.set_expected_addresses(AddressList(IPEndPoint(kProxy2IP, 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(&data2);
+
+  // Setup: warm up a persistent connection to myproxy:70 in the socket pool.
+  {
+    HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+    TestCompletionCallback callback;
+    int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+    EXPECT_THAT(callback.GetResult(rv), IsOk());
+    std::string response_data;
+    EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+    EXPECT_EQ("hello", response_data);
+  }
+
+  // Second transaction: reuses the myproxy:70 socket which resets, then falls
+  // back to myproxy2:70 with myproxy2's own preemptive auth.
+  {
+    HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+    TestCompletionCallback callback;
+    int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+    EXPECT_THAT(callback.GetResult(rv), IsOk());
+    const HttpResponseInfo* response = trans.GetResponseInfo();
+    ASSERT_TRUE(response);
+    ASSERT_TRUE(response->headers);
+    EXPECT_EQ(200, response->headers->response_code());
+    EXPECT_EQ(proxy_chain2, response->proxy_chain);
+    std::string response_data;
+    EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+    EXPECT_EQ("world", response_data);
+  }
+
+  EXPECT_TRUE(data1.AllReadDataConsumed());
+  EXPECT_TRUE(data1.AllWriteDataConsumed());
+  EXPECT_TRUE(fail_data.AllReadDataConsumed());
+  EXPECT_TRUE(fail_data.AllWriteDataConsumed());
+  EXPECT_TRUE(data2.AllReadDataConsumed());
+  EXPECT_TRUE(data2.AllWriteDataConsumed());
+}
+
+// Test the case where a reused connection to an HTTP proxy with cached auth
+// credentials is reset, resulting in a retry. The retry to the same proxy
+// fails to connect, triggering fallback to a SOCKS proxy. A 407 received over
+// the SOCKS proxy should be rejected with ERR_UNEXPECTED_PROXY_AUTH, rather
+// than being treated as a challenge from the HTTP proxy, and should not affect
+// the HTTP proxy's cached credentials.
+TEST_P(HttpNetworkTransactionTest,
+       HttpProxyPreemptiveAuthKeepAliveResetFallbackToSocks407) {
+  const IPAddress kProxy1IP(1, 2, 3, 4);
+  const IPAddress kSocksProxyIP(5, 6, 7, 8);
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  host_resolver->rules()->AddRule("myproxy", "1.2.3.4");
+  host_resolver->rules()->AddRule("sockshost", "5.6.7.8");
+  session_deps_.host_resolver = std::move(host_resolver);
+
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedFromPacResultForTest(
+          "PROXY myproxy:70; SOCKS5 sockshost:1080",
+          TRAFFIC_ANNOTATION_FOR_TESTS);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  const url::SchemeHostPort kProxy1SchemeHostPort(GURL("http://myproxy:70/"));
+  session->http_auth_cache()->Add(
+      kProxy1SchemeHostPort, HttpAuth::AUTH_PROXY, "MyRealm1",
+      HttpAuth::AUTH_SCHEME_BASIC, NetworkAnonymizationKey(),
+      "Basic realm=MyRealm1", AuthCredentials(kFoo, kBar), "/");
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  // First socket to myproxy:70. The first request succeeds, and leaves the
+  // socket alive in the socket pool. It's then reused for a second request but
+  // receives a connection reset, triggering a retry.
+  MockWrite data_writes1[] = {
+      MockWrite(ASYNC, 0,
+                "GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+      MockWrite(ASYNC, 3,
+                "GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+  };
+  MockRead data_reads1[] = {
+      MockRead(ASYNC, 1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead(ASYNC, 2, "hello"),
+      MockRead(ASYNC, ERR_CONNECTION_RESET, 4),
+  };
+  SequencedSocketData data1(data_reads1, data_writes1);
+  data1.set_expected_addresses(AddressList(IPEndPoint(kProxy1IP, 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(&data1);
+
+  // Second socket: retry to myproxy:70 fails, triggering fallback to the SOCKS
+  // proxy.
+  SequencedSocketData fail_data;
+  fail_data.set_connect_data(MockConnect(ASYNC, ERR_CONNECTION_REFUSED));
+  fail_data.set_expected_addresses(AddressList(IPEndPoint(kProxy1IP, 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(&fail_data);
+
+  // Third socket: fallback to the SOCKS proxy. After establishing a connection
+  // through the proxy and sending an HTTP request, the server responds with a
+  // 407 for the HTTP proxy's realm.
+  const char kSOCKS5ExampleOkRequest[] = {
+      0x05,  // Version
+      0x01,  // Command (CONNECT)
+      0x00,  // Reserved.
+      0x03,  // Address type (DOMAINNAME).
+      0x0F,  // Length of domain (15)
+      'w',  'w', 'w', '.', 'e',  'x',
+      'a',  'm', 'p', 'l', 'e',         // Domain string
+      '.',  'o', 'r', 'g', 0x00, 0x50,  // 16-bit port (80)
+  };
+  MockWrite data_writes2[] = {
+      MockWrite(ASYNC, kSOCKS5GreetRequest),
+      MockWrite(ASYNC, base::as_byte_span(kSOCKS5ExampleOkRequest)),
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+  MockRead data_reads2[] = {
+      MockRead(ASYNC, kSOCKS5GreetResponse),
+      MockRead(ASYNC, kSOCKS5OkResponse),
+      MockRead("HTTP/1.1 407 Proxy Authentication Required\r\n"
+               "Proxy-Authenticate: Basic realm=\"MyRealm1\"\r\n"
+               "Content-Length: 0\r\n\r\n"),
+  };
+  StaticSocketDataProvider data2(data_reads2, data_writes2);
+  data2.set_expected_addresses(AddressList(IPEndPoint(kSocksProxyIP, 1080)));
+  session_deps_.socket_factory->AddSocketDataProvider(&data2);
+
+  // First request sets up a persistent connection to myproxy:70 in the socket
+  // pool.
+  {
+    HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+    TestCompletionCallback callback;
+    int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+    EXPECT_THAT(callback.GetResult(rv), IsOk());
+    std::string response_data;
+    EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+    EXPECT_EQ("hello", response_data);
+  }
+
+  // Second transaction: reuses the myproxy:70 socket, which is reset. The retry
+  // to myproxy:70 fails to connect, so it falls back to the SOCKS proxy, which
+  // returns a 407.
+  {
+    HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+    TestCompletionCallback callback;
+    int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+    EXPECT_THAT(callback.GetResult(rv), IsError(ERR_UNEXPECTED_PROXY_AUTH));
+    EXPECT_FALSE(trans.GetResponseInfo()->auth_challenge.has_value());
+  }
+
+  // myproxy's credentials should not have been removed from the cache.
+  HttpAuthCache::Entry* entry = session->http_auth_cache()->Lookup(
+      kProxy1SchemeHostPort, HttpAuth::AUTH_PROXY, "MyRealm1",
+      HttpAuth::AUTH_SCHEME_BASIC, NetworkAnonymizationKey());
+  ASSERT_TRUE(entry);
+  EXPECT_EQ(kFoo, entry->credentials().username());
+  EXPECT_EQ(kBar, entry->credentials().password());
+
+  EXPECT_TRUE(data1.AllReadDataConsumed());
+  EXPECT_TRUE(data1.AllWriteDataConsumed());
+  EXPECT_TRUE(fail_data.AllReadDataConsumed());
+  EXPECT_TRUE(fail_data.AllWriteDataConsumed());
+  EXPECT_TRUE(data2.AllReadDataConsumed());
+  EXPECT_TRUE(data2.AllWriteDataConsumed());
+}
+
+// Test that the number of times auth controllers are discarded due to proxy
+// changes is bounded. Each proxy in the list responds with a 407, and closes
+// the connection, and the connection attempt made after restarting with
+// credentials fails, triggering fallback to the next proxy, which discards the
+// proxy auth controller.
+TEST_P(HttpNetworkTransactionTest, TooManyAuthControllerResetsOnProxyChange) {
+  constexpr size_t kNumProxies = 5;
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  std::string pac_string;
+  ProxyChain last_proxy_chain;
+  for (size_t i = 0; i < kNumProxies; ++i) {
+    host_resolver->rules()->AddRule(base::StringPrintf("proxy%zu", i),
+                                    base::StringPrintf("1.1.1.%zu", i + 1));
+    if (i > 0) {
+      pac_string += "; ";
+    }
+    std::string next_proxy = base::StringPrintf("PROXY proxy%zu:70", i);
+    if (i == kNumProxies - 1) {
+      last_proxy_chain = PacResultElementToProxyChain(next_proxy);
+    }
+    pac_string += next_proxy;
+  }
+  session_deps_.host_resolver = std::move(host_resolver);
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedFromPacResultForTest(
+          pac_string, TRAFFIC_ANNOTATION_FOR_TESTS);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  MockWrite auth_writes[] = {
+      MockWrite("GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n\r\n"),
+  };
+  MockRead auth_reads[] = {
+      MockRead("HTTP/1.1 407 Proxy Authentication Required\r\n"
+               "Proxy-Authenticate: Basic realm=\"MyRealm1\"\r\n"
+               "Connection: close\r\n"
+               "Content-Length: 0\r\n\r\n"),
+  };
+
+  // For all but the last proxy, the first connection returns a 407, and the
+  // second connection fails.
+  MockConnectCompleter last_proxy_connect_completer;
+  std::vector<std::unique_ptr<StaticSocketDataProvider>> data_providers;
+  for (size_t i = 0; i < kNumProxies - 1; ++i) {
+    IPEndPoint endpoint(IPAddress(1, 1, 1, static_cast<uint8_t>(i + 1)), 70);
+
+    data_providers.push_back(
+        std::make_unique<StaticSocketDataProvider>(auth_reads, auth_writes));
+    data_providers.back()->set_expected_addresses(AddressList(endpoint));
+    session_deps_.socket_factory->AddSocketDataProvider(
+        data_providers.back().get());
+
+    data_providers.push_back(std::make_unique<StaticSocketDataProvider>());
+    data_providers.back()->set_connect_data(
+        MockConnect(ASYNC, ERR_CONNECTION_REFUSED));
+    data_providers.back()->set_expected_addresses(AddressList(endpoint));
+    session_deps_.socket_factory->AddSocketDataProvider(
+        data_providers.back().get());
+  }
+  // A connection is established to the last proxy, but it's never used, since
+  // switching to it exceeds the limit. Use a MockConnectCompleter to verify
+  // the connection is attempted.
+  data_providers.push_back(std::make_unique<StaticSocketDataProvider>());
+  data_providers.back()->set_connect_data(
+      MockConnect(&last_proxy_connect_completer));
+  data_providers.back()->set_expected_addresses(AddressList(
+      IPEndPoint(IPAddress(1, 1, 1, static_cast<uint8_t>(kNumProxies)), 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(
+      data_providers.back().get());
+
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback callback;
+  int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsOk());
+
+  for (size_t i = 0; i < kNumProxies - 1; ++i) {
+    SCOPED_TRACE(i);
+    const HttpResponseInfo* response = trans.GetResponseInfo();
+    ASSERT_TRUE(response);
+    ASSERT_TRUE(response->headers);
+    EXPECT_EQ(407, response->headers->response_code());
+    EXPECT_EQ(PacResultElementToProxyChain(
+                  base::StringPrintf("PROXY proxy%zu:70", i)),
+              response->proxy_chain);
+    EXPECT_TRUE(response->auth_challenge.has_value());
+
+    rv =
+        trans.RestartWithAuth(AuthCredentials(kFoo, kBar), callback.callback());
+    if (i < kNumProxies - 2) {
+      EXPECT_THAT(callback.GetResult(rv), IsOk());
+    } else {
+      ASSERT_THAT(rv, IsError(ERR_IO_PENDING));
+      last_proxy_connect_completer.WaitForConnectAndComplete(OK);
+      EXPECT_THAT(callback.WaitForResult(), IsError(ERR_TOO_MANY_RETRIES));
+    }
+  }
+
+  // The response should indicate the last proxy was used, and have no headers
+  // or auth challenge.
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->headers);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+  EXPECT_EQ(response->proxy_chain, last_proxy_chain);
+
+  for (const auto& data_provider : data_providers) {
+    EXPECT_TRUE(data_provider->AllReadDataConsumed());
+    EXPECT_TRUE(data_provider->AllWriteDataConsumed());
+  }
+}
+
+// Same as above, but with server auth instead of proxy auth, to check that the
+// server auth controller of http:// requests is discarded on proxy changes.
+TEST_P(HttpNetworkTransactionTest,
+       TooManyServerAuthControllerResetsOnProxyChange) {
+  constexpr size_t kNumProxies = 5;
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  std::string pac_string;
+  ProxyChain last_proxy_chain;
+  for (size_t i = 0; i < kNumProxies; ++i) {
+    host_resolver->rules()->AddRule(base::StringPrintf("proxy%zu", i),
+                                    base::StringPrintf("1.1.1.%zu", i + 1));
+    if (i > 0) {
+      pac_string += "; ";
+    }
+    std::string next_proxy = base::StringPrintf("PROXY proxy%zu:70", i);
+    if (i == kNumProxies - 1) {
+      last_proxy_chain = PacResultElementToProxyChain(next_proxy);
+    }
+    pac_string += next_proxy;
+  }
+  session_deps_.host_resolver = std::move(host_resolver);
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedFromPacResultForTest(
+          pac_string, TRAFFIC_ANNOTATION_FOR_TESTS);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  // The first request has no credentials. After that, the credentials entered
+  // for the previous proxy are in the cache, so are sent preemptively.
+  MockWrite first_auth_writes[] = {
+      MockWrite("GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n\r\n"),
+  };
+  MockWrite auth_writes[] = {
+      MockWrite("GET http://www.example.org/ HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Authorization: Basic Zm9vOmJhcg==\r\n\r\n"),
+  };
+  MockRead auth_reads[] = {
+      MockRead("HTTP/1.1 401 Unauthorized\r\n"
+               "WWW-Authenticate: Basic realm=\"MyRealm1\"\r\n"
+               "Connection: close\r\n"
+               "Content-Length: 0\r\n\r\n"),
+  };
+
+  // For all but the last proxy, the first connection returns a 401, and the
+  // second connection fails.
+  MockConnectCompleter last_proxy_connect_completer;
+  std::vector<std::unique_ptr<StaticSocketDataProvider>> data_providers;
+  for (size_t i = 0; i < kNumProxies - 1; ++i) {
+    IPEndPoint endpoint(IPAddress(1, 1, 1, static_cast<uint8_t>(i + 1)), 70);
+
+    if (i == 0) {
+      data_providers.push_back(std::make_unique<StaticSocketDataProvider>(
+          auth_reads, first_auth_writes));
+    } else {
+      data_providers.push_back(
+          std::make_unique<StaticSocketDataProvider>(auth_reads, auth_writes));
+    }
+    data_providers.back()->set_expected_addresses(AddressList(endpoint));
+    session_deps_.socket_factory->AddSocketDataProvider(
+        data_providers.back().get());
+
+    data_providers.push_back(std::make_unique<StaticSocketDataProvider>());
+    data_providers.back()->set_connect_data(
+        MockConnect(ASYNC, ERR_CONNECTION_REFUSED));
+    data_providers.back()->set_expected_addresses(AddressList(endpoint));
+    session_deps_.socket_factory->AddSocketDataProvider(
+        data_providers.back().get());
+  }
+  // A connection is established to the last proxy, but it's never used, since
+  // switching to it exceeds the limit. Use a MockConnectCompleter to verify
+  // the connection is attempted.
+  data_providers.push_back(std::make_unique<StaticSocketDataProvider>());
+  data_providers.back()->set_connect_data(
+      MockConnect(&last_proxy_connect_completer));
+  data_providers.back()->set_expected_addresses(AddressList(
+      IPEndPoint(IPAddress(1, 1, 1, static_cast<uint8_t>(kNumProxies)), 70)));
+  session_deps_.socket_factory->AddSocketDataProvider(
+      data_providers.back().get());
+
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback callback;
+  int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsOk());
+
+  for (size_t i = 0; i < kNumProxies - 1; ++i) {
+    SCOPED_TRACE(i);
+    const HttpResponseInfo* response = trans.GetResponseInfo();
+    ASSERT_TRUE(response);
+    ASSERT_TRUE(response->headers);
+    EXPECT_EQ(401, response->headers->response_code());
+    EXPECT_EQ(PacResultElementToProxyChain(
+                  base::StringPrintf("PROXY proxy%zu:70", i)),
+              response->proxy_chain);
+    EXPECT_TRUE(response->auth_challenge.has_value());
+
+    rv =
+        trans.RestartWithAuth(AuthCredentials(kFoo, kBar), callback.callback());
+    if (i < kNumProxies - 2) {
+      EXPECT_THAT(callback.GetResult(rv), IsOk());
+    } else {
+      ASSERT_THAT(rv, IsError(ERR_IO_PENDING));
+      last_proxy_connect_completer.WaitForConnectAndComplete(OK);
+      EXPECT_THAT(callback.WaitForResult(), IsError(ERR_TOO_MANY_RETRIES));
+    }
+  }
+
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->headers);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+  EXPECT_EQ(response->proxy_chain, last_proxy_chain);
+
+  for (const auto& data_provider : data_providers) {
+    EXPECT_TRUE(data_provider->AllReadDataConsumed());
+    EXPECT_TRUE(data_provider->AllWriteDataConsumed());
+  }
+}
+
+// TestProxyDelegate that uses the next proxy chain in a list each time a proxy
+// is resolved. Assumes there's exactly one proxy resolution per stream request.
+class RotatingProxyDelegate : public TestProxyDelegate {
+ public:
+  explicit RotatingProxyDelegate(std::vector<ProxyChain> proxy_chains)
+      : proxy_chains_(std::move(proxy_chains)) {}
+
+  void set_next_index(size_t next_index) { next_index_ = next_index; }
+
+  void OnResolveProxy(const GURL& url,
+                      const NetworkAnonymizationKey& network_anonymization_key,
+                      const std::string& method,
+                      const ProxyRetryInfoMap& proxy_retry_info,
+                      ProxyInfo* result) override {
+    CHECK_LT(next_index_, proxy_chains_.size());
+    set_proxy_chain(proxy_chains_[next_index_++]);
+    TestProxyDelegate::OnResolveProxy(url, network_anonymization_key, method,
+                                      proxy_retry_info, result);
+  }
+
+ private:
+  const std::vector<ProxyChain> proxy_chains_;
+  size_t next_index_ = 0;
+};
+
+// Each retry is caused by a reused keep-alive connection being reset, and uses
+// a different proxy.
+void HttpNetworkTransactionTestBase::ProxyChangesDontHitLimitHelper(
+    bool use_cached_proxy_credentials) {
+  constexpr size_t kNumProxies = 5;
+  std::vector<ProxyChain> proxy_chains;
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  for (size_t i = 0; i < kNumProxies; ++i) {
+    host_resolver->rules()->AddRule(base::StringPrintf("proxy%zu", i),
+                                    base::StringPrintf("1.1.1.%zu", i + 1));
+    proxy_chains.push_back(PacResultElementToProxyChain(
+        base::StringPrintf("PROXY proxy%zu:70", i)));
+  }
+  session_deps_.host_resolver = std::move(host_resolver);
+
+  session_deps_.proxy_delegate =
+      std::make_unique<RotatingProxyDelegate>(proxy_chains);
+  auto* proxy_delegate =
+      static_cast<RotatingProxyDelegate*>(session_deps_.proxy_delegate.get());
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedForTest(
+          "proxy0:70", TRAFFIC_ANNOTATION_FOR_TESTS);
+  session_deps_.proxy_resolution_service->SetProxyDelegate(proxy_delegate);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  if (use_cached_proxy_credentials) {
+    for (size_t i = 0; i < kNumProxies; ++i) {
+      session->http_auth_cache()->Add(
+          url::SchemeHostPort(
+              GURL(base::StringPrintf("http://proxy%zu:70", i))),
+          HttpAuth::AUTH_PROXY, "MyRealm1", HttpAuth::AUTH_SCHEME_BASIC,
+          NetworkAnonymizationKey(), "Basic realm=MyRealm1",
+          AuthCredentials(kFoo, kBar), "/");
+    }
+  }
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  const std::string request_str =
+      base::StrCat({"GET http://www.example.org/ HTTP/1.1\r\n"
+                    "Host: www.example.org\r\n"
+                    "Proxy-Connection: keep-alive\r\n",
+                    use_cached_proxy_credentials
+                        ? "Proxy-Authorization: Basic Zm9vOmJhcg==\r\n"
+                        : "",
+                    "\r\n"});
+  MockWrite writes[] = {
+      MockWrite(ASYNC, 0, request_str),
+      MockWrite(ASYNC, 3, request_str),
+  };
+  // The second request on each connection is reset, except on the last one.
+  MockRead reset_reads[] = {
+      MockRead(ASYNC, 1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead(ASYNC, 2, "hello"),
+      MockRead(ASYNC, ERR_CONNECTION_RESET, 4),
+  };
+  MockRead success_reads[] = {
+      MockRead(ASYNC, 1, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead(ASYNC, 2, "hello"),
+      MockRead(ASYNC, 4, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"),
+      MockRead(ASYNC, 5, "world"),
+  };
+  std::vector<std::unique_ptr<SequencedSocketData>> data_providers;
+  for (size_t i = 0; i < kNumProxies; ++i) {
+    if (i < kNumProxies - 1) {
+      data_providers.push_back(
+          std::make_unique<SequencedSocketData>(reset_reads, writes));
+    } else {
+      data_providers.push_back(
+          std::make_unique<SequencedSocketData>(success_reads, writes));
+    }
+    data_providers.back()->set_expected_addresses(AddressList(
+        IPEndPoint(IPAddress(1, 1, 1, static_cast<uint8_t>(i + 1)), 70)));
+    session_deps_.socket_factory->AddSocketDataProvider(
+        data_providers.back().get());
+  }
+
+  // Warm up a keep-alive connection to each proxy.
+  for (size_t i = 0; i < kNumProxies; ++i) {
+    SCOPED_TRACE(i);
+    proxy_delegate->set_next_index(i);
+    HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+    TestCompletionCallback callback;
+    int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+    EXPECT_THAT(callback.GetResult(rv), IsOk());
+    std::string response_data;
+    EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+    EXPECT_EQ("hello", response_data);
+  }
+
+  // Each attempt reuses a connection to a different proxy, which is reset,
+  // except for the last one.
+  proxy_delegate->set_next_index(0);
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback callback;
+  int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsOk());
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_EQ(proxy_chains.back(), response->proxy_chain);
+  std::string response_data;
+  EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+  EXPECT_EQ("world", response_data);
+
+  for (const auto& data_provider : data_providers) {
+    EXPECT_TRUE(data_provider->AllReadDataConsumed());
+    EXPECT_TRUE(data_provider->AllWriteDataConsumed());
+  }
+}
+
+// Test that proxy changes don't count against the limit on discarding auth
+// state when no auth is in use, even though auth controllers are still
+// created.
+TEST_P(HttpNetworkTransactionTest, ProxyChangesWithoutAuthDontHitLimit) {
+  ProxyChangesDontHitLimitHelper(/*use_cached_proxy_credentials=*/false);
+}
+
+// Test that proxy changes don't count against the limit on discarding auth
+// state when only preemptive auth, using cached credentials, is in use.
+TEST_P(HttpNetworkTransactionTest, ProxyChangesWithPreemptiveAuthDontHitLimit) {
+  ProxyChangesDontHitLimitHelper(/*use_cached_proxy_credentials=*/true);
 }
 
 void HttpNetworkTransactionTestBase::ConnectStatusHelperWithExpectedStatus(
@@ -11429,7 +12772,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthProxyThenServer) {
 
   response = trans.GetResponseInfo();
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 }
 
 // For the NTLM implementation using SSPI, we skip the NTLM tests since we
@@ -11496,7 +12839,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2) {
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(negotiate_msg.c_str()),
+      MockWrite(negotiate_msg),
       MockWrite("\r\n\r\n"),
 
       // After calling trans.RestartWithAuth(), we should send a Type 3 message
@@ -11506,7 +12849,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2) {
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(authenticate_msg.c_str()),
+      MockWrite(authenticate_msg),
       MockWrite("\r\n\r\n"),
   };
 
@@ -11514,7 +12857,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2) {
       // The origin server responds with a Type 2 message.
       MockRead("HTTP/1.1 401 Access Denied\r\n"),
       MockRead("WWW-Authenticate: NTLM "),
-      MockRead(challenge_msg.c_str()),
+      MockRead(challenge_msg),
       MockRead("\r\n"),
       MockRead("Content-Length: 42\r\n"),
       MockRead("Content-Type: text/html\r\n\r\n"),
@@ -11567,6 +12910,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2) {
 
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
+  EXPECT_TRUE(response->did_use_server_http_auth);
   EXPECT_FALSE(response->auth_challenge.has_value());
 
   TestCompletionCallback callback3;
@@ -11580,7 +12924,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2) {
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(14, response->headers->GetContentLength());
+  EXPECT_EQ(14u, response->headers->GetContentLength()->InBytes());
 
   std::string response_data;
   rv = ReadTransaction(&trans, &response_data);
@@ -11657,7 +13001,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2WrongThenRightPassword) {
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(negotiate_msg.c_str()),
+      MockWrite(negotiate_msg),
       MockWrite("\r\n\r\n"),
 
       // After calling trans.RestartWithAuth(), we should send a Type 3 message
@@ -11667,14 +13011,14 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2WrongThenRightPassword) {
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(wrong_password_authenticate_msg.c_str()),
+      MockWrite(wrong_password_authenticate_msg),
       MockWrite("\r\n\r\n"),
   };
 
   MockRead data_reads2[] = {
       // The origin server responds with a Type 2 message.
       MockRead("HTTP/1.1 401 Access Denied\r\n"),
-      MockRead("WWW-Authenticate: NTLM "), MockRead(challenge_msg.c_str()),
+      MockRead("WWW-Authenticate: NTLM "), MockRead(challenge_msg),
       MockRead("\r\n"), MockRead("Content-Length: 42\r\n"),
       MockRead("Content-Type: text/html\r\n\r\n"),
       MockRead("You are not authorized to view this page\r\n"),
@@ -11695,7 +13039,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2WrongThenRightPassword) {
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(negotiate_msg.c_str()),
+      MockWrite(negotiate_msg),
       MockWrite("\r\n\r\n"),
 
       // After calling trans.RestartWithAuth(), we should send a Type 3 message
@@ -11705,7 +13049,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2WrongThenRightPassword) {
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(authenticate_msg.c_str()),
+      MockWrite(authenticate_msg),
       MockWrite("\r\n\r\n"),
   };
 
@@ -11713,7 +13057,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2WrongThenRightPassword) {
       // The origin server responds with a Type 2 message.
       MockRead("HTTP/1.1 401 Access Denied\r\n"),
       MockRead("WWW-Authenticate: NTLM "),
-      MockRead(challenge_msg.c_str()),
+      MockRead(challenge_msg),
       MockRead("\r\n"),
       MockRead("Content-Length: 42\r\n"),
       MockRead("Content-Type: text/html\r\n\r\n"),
@@ -11803,7 +13147,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2WrongThenRightPassword) {
 
   response = trans.GetResponseInfo();
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(14, response->headers->GetContentLength());
+  EXPECT_EQ(14u, response->headers->GetContentLength()->InBytes());
 
   std::string response_data;
   rv = ReadTransaction(&trans, &response_data);
@@ -11818,6 +13162,575 @@ TEST_P(HttpNetworkTransactionTest, NTLMAuthV2WrongThenRightPassword) {
   EXPECT_TRUE(data3.AllWriteDataConsumed());
 }
 
+// The server closes the connection on the challenge response, so the
+// authenticate message is sent on a replacement connection. As long as the
+// replacement connection presents the same server certificate, the handshake
+// continues where it left off.
+TEST_P(HttpNetworkTransactionTest, NTLMAuthV2ContinuesAcrossReconnect) {
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("https://server/kids/login.aspx");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+  request.load_flags = LOAD_DO_NOT_USE_EMBEDDED_IDENTITY;
+
+  HttpAuthNtlmMechanism::ScopedProcSetter proc_setter(
+      MockGetMSTime, MockGenerateRandom, MockGetHostName);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  // Generate the NTLM messages based on known test data.
+  std::string negotiate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kExpectedNegotiateMsg),
+      std::size(ntlm::test::kExpectedNegotiateMsg)));
+  std::string challenge_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kChallengeMsgFromSpecV2),
+      std::size(ntlm::test::kChallengeMsgFromSpecV2)));
+  std::string authenticate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(
+          ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2),
+      std::size(ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2)));
+
+  std::string request_write2 =
+      base::StrCat({"GET /kids/login.aspx HTTP/1.1\r\n"
+                    "Host: server\r\n"
+                    "Connection: keep-alive\r\n"
+                    "Authorization: NTLM ",
+                    negotiate_msg, "\r\n\r\n"});
+
+  std::string response_read2 =
+      base::StrCat({"HTTP/1.1 401 Access Denied\r\n"
+                    "WWW-Authenticate: NTLM ",
+                    challenge_msg,
+                    "\r\n"
+                    "Connection: close\r\n"
+                    "Content-Length: 42\r\n"
+                    "Content-Type: text/html\r\n\r\n"});
+
+  std::string request_write3 =
+      base::StrCat({"GET /kids/login.aspx HTTP/1.1\r\n"
+                    "Host: server\r\n"
+                    "Connection: keep-alive\r\n"
+                    "Authorization: NTLM ",
+                    authenticate_msg, "\r\n\r\n"});
+
+  MockWrite data_writes1[] = {
+      MockWrite(ASYNC, 0,
+                "GET /kids/login.aspx HTTP/1.1\r\n"
+                "Host: server\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+
+  MockRead data_reads1[] = {
+      MockRead(ASYNC, 1,
+               "HTTP/1.1 401 Access Denied\r\n"
+               "WWW-Authenticate: NTLM\r\n"
+               "Connection: close\r\n"
+               "Content-Length: 42\r\n"
+               "Content-Type: text/html\r\n\r\n"),
+      // Missing content -- won't matter, as connection will be reset.
+  };
+
+  MockWrite data_writes2[] = {
+      // After restarting with a null identity, this is the
+      // request we should be issuing -- the final header line contains a Type
+      // 1 message.
+      MockWrite(ASYNC, 0, request_write2),
+  };
+
+  MockRead data_reads2[] = {
+      // The origin server responds with a Type 2 message, but closes the
+      // connection, so the Type 3 message has to be sent on a fresh one.
+      MockRead(ASYNC, 1, response_read2),
+      // Missing content -- won't matter, as connection will be reset.
+  };
+
+  MockWrite data_writes3[] = {
+      // The Type 3 message is sent on the replacement connection.
+      MockWrite(ASYNC, 0, request_write3),
+  };
+
+  MockRead data_reads3[] = {
+      // The desired content.
+      MockRead(ASYNC, 1,
+               "HTTP/1.1 200 OK\r\n"
+               "Content-Type: text/html; charset=utf-8\r\n"
+               "Content-Length: 14\r\n\r\n"),
+      MockRead(ASYNC, 2, "Please Login\r\n"),
+  };
+
+  SequencedSocketData data1(data_reads1, data_writes1);
+  SequencedSocketData data2(data_reads2, data_writes2);
+  SequencedSocketData data3(data_reads3, data_writes3);
+  session_deps_.socket_factory->AddSocketDataProvider(&data1);
+  session_deps_.socket_factory->AddSocketDataProvider(&data2);
+  session_deps_.socket_factory->AddSocketDataProvider(&data3);
+
+  SSLSocketDataProvider ssl1(ASYNC, OK);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
+  SSLSocketDataProvider ssl2(ASYNC, OK);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
+  SSLSocketDataProvider ssl3(ASYNC, OK);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
+
+  TestCompletionCallback callback1;
+
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+
+  int rv = trans.Start(&request, callback1.callback(), NetLogWithSource());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  rv = callback1.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  EXPECT_FALSE(trans.IsReadyToRestartForAuth());
+
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_TRUE(CheckNTLMServerAuth(response->auth_challenge));
+
+  TestCompletionCallback callback2;
+
+  rv = trans.RestartWithAuth(
+      AuthCredentials(ntlm::test::kDomainUserCombined, ntlm::test::kPassword),
+      callback2.callback());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  rv = callback2.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  EXPECT_TRUE(trans.IsReadyToRestartForAuth());
+
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+
+  TestCompletionCallback callback3;
+
+  rv = trans.RestartWithAuth(AuthCredentials(), callback3.callback());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  rv = callback3.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+  EXPECT_EQ(14u, response->headers->GetContentLength()->InBytes());
+
+  std::string response_data;
+  rv = ReadTransaction(&trans, &response_data);
+  EXPECT_THAT(rv, IsOk());
+  EXPECT_EQ("Please Login\r\n", response_data);
+
+  EXPECT_TRUE(data1.AllReadDataConsumed());
+  EXPECT_TRUE(data1.AllWriteDataConsumed());
+  EXPECT_TRUE(data2.AllReadDataConsumed());
+  EXPECT_TRUE(data2.AllWriteDataConsumed());
+  EXPECT_TRUE(data3.AllReadDataConsumed());
+  EXPECT_TRUE(data3.AllWriteDataConsumed());
+}
+
+// The server closes the connection on the challenge response, and the
+// replacement connection presents a different server certificate. The
+// handler created on the original connection derives state from that
+// connection's certificate, so no authorization header may be generated from
+// it for the replacement connection; the handshake restarts from scratch
+// after the server challenges again.
+TEST_P(HttpNetworkTransactionTest,
+       NTLMAuthV2RestartsWhenCertificateChangesAcrossReconnect) {
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("https://server/kids/login.aspx");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+  request.load_flags = LOAD_DO_NOT_USE_EMBEDDED_IDENTITY;
+
+  HttpAuthNtlmMechanism::ScopedProcSetter proc_setter(
+      MockGetMSTime, MockGenerateRandom, MockGetHostName);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  // Generate the NTLM messages based on known test data. Only the negotiate
+  // message is expected on the wire; the authenticate message must never be
+  // sent to the connection with the changed certificate.
+  std::string negotiate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kExpectedNegotiateMsg),
+      std::size(ntlm::test::kExpectedNegotiateMsg)));
+  std::string challenge_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kChallengeMsgFromSpecV2),
+      std::size(ntlm::test::kChallengeMsgFromSpecV2)));
+
+  scoped_refptr<X509Certificate> cert1 =
+      ImportCertFromFile(GetTestCertsDirectory(), "ok_cert.pem");
+  ASSERT_TRUE(cert1);
+
+  // Two live connections to the same server yield distinct X509Certificate
+  // objects with identical contents. Import the certificate a second time so
+  // the first two connections model that. This keeps ServerCertMatches() off
+  // its pointer-identity fast path, so the EqualsExcludingChain() byte
+  // comparison that runs in production is actually exercised here.
+  scoped_refptr<X509Certificate> cert1_reimported =
+      ImportCertFromFile(GetTestCertsDirectory(), "ok_cert.pem");
+  ASSERT_TRUE(cert1_reimported);
+  ASSERT_NE(cert1.get(), cert1_reimported.get());
+  ASSERT_TRUE(cert1->EqualsExcludingChain(cert1_reimported.get()));
+  scoped_refptr<X509Certificate> cert2 =
+      ImportCertFromFile(GetTestCertsDirectory(), "wildcard.pem");
+  ASSERT_TRUE(cert2);
+  ASSERT_FALSE(cert1->EqualsExcludingChain(cert2.get()));
+
+  std::string request_write2 =
+      base::StrCat({"GET /kids/login.aspx HTTP/1.1\r\n"
+                    "Host: server\r\n"
+                    "Connection: keep-alive\r\n"
+                    "Authorization: NTLM ",
+                    negotiate_msg, "\r\n\r\n"});
+
+  std::string response_read2 =
+      base::StrCat({"HTTP/1.1 401 Access Denied\r\n"
+                    "WWW-Authenticate: NTLM ",
+                    challenge_msg,
+                    "\r\n"
+                    "Connection: close\r\n"
+                    "Content-Length: 42\r\n"
+                    "Content-Type: text/html\r\n\r\n"});
+
+  std::string request_write3_restarted =
+      base::StrCat({"GET /kids/login.aspx HTTP/1.1\r\n"
+                    "Host: server\r\n"
+                    "Connection: keep-alive\r\n"
+                    "Authorization: NTLM ",
+                    negotiate_msg, "\r\n\r\n"});
+
+  std::string response_read3_restarted =
+      base::StrCat({"HTTP/1.1 401 Access Denied\r\n"
+                    "WWW-Authenticate: NTLM ",
+                    challenge_msg,
+                    "\r\n"
+                    "Content-Length: 0\r\n\r\n"});
+
+  MockWrite data_writes1[] = {
+      MockWrite(ASYNC, 0,
+                "GET /kids/login.aspx HTTP/1.1\r\n"
+                "Host: server\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+
+  MockRead data_reads1[] = {
+      MockRead(ASYNC, 1,
+               "HTTP/1.1 401 Access Denied\r\n"
+               "WWW-Authenticate: NTLM\r\n"
+               "Connection: close\r\n"
+               "Content-Length: 42\r\n"
+               "Content-Type: text/html\r\n\r\n"),
+      // Missing content -- won't matter, as connection will be reset.
+  };
+
+  MockWrite data_writes2[] = {
+      // After restarting with a null identity, this is the
+      // request we should be issuing -- the final header line contains a Type
+      // 1 message.
+      MockWrite(ASYNC, 0, request_write2),
+  };
+
+  MockRead data_reads2[] = {
+      // The origin server responds with a Type 2 message, but closes the
+      // connection.
+      MockRead(ASYNC, 1, response_read2),
+      // Missing content -- won't matter, as connection will be reset.
+  };
+
+  MockWrite data_writes3[] = {
+      // The replacement connection presents a different certificate, so the
+      // request goes out without an authorization header.
+      MockWrite(ASYNC, 0,
+                "GET /kids/login.aspx HTTP/1.1\r\n"
+                "Host: server\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+
+      // After the server challenges again, the handshake starts over on this
+      // connection with a Type 1 message.
+      MockWrite(ASYNC, 2, request_write3_restarted),
+  };
+
+  MockRead data_reads3[] = {
+      // A fresh challenge for the request without an authorization header.
+      MockRead(ASYNC, 1,
+               "HTTP/1.1 401 Access Denied\r\n"
+               "WWW-Authenticate: NTLM\r\n"
+               "Content-Length: 0\r\n\r\n"),
+
+      // The server responds to the new Type 1 message with a Type 2 message.
+      MockRead(ASYNC, 3, response_read3_restarted),
+  };
+
+  SequencedSocketData data1(data_reads1, data_writes1);
+  SequencedSocketData data2(data_reads2, data_writes2);
+  SequencedSocketData data3(data_reads3, data_writes3);
+  session_deps_.socket_factory->AddSocketDataProvider(&data1);
+  session_deps_.socket_factory->AddSocketDataProvider(&data2);
+  session_deps_.socket_factory->AddSocketDataProvider(&data3);
+
+  SSLSocketDataProvider ssl1(ASYNC, OK);
+  ssl1.ssl_info.cert = cert1;
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
+  SSLSocketDataProvider ssl2(ASYNC, OK);
+  ssl2.ssl_info.cert = cert1_reimported;
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
+  SSLSocketDataProvider ssl3(ASYNC, OK);
+  ssl3.ssl_info.cert = cert2;
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl3);
+
+  TestCompletionCallback callback1;
+
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+
+  int rv = trans.Start(&request, callback1.callback(), NetLogWithSource());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  rv = callback1.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  EXPECT_FALSE(trans.IsReadyToRestartForAuth());
+
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_TRUE(CheckNTLMServerAuth(response->auth_challenge));
+
+  TestCompletionCallback callback2;
+
+  rv = trans.RestartWithAuth(
+      AuthCredentials(ntlm::test::kDomainUserCombined, ntlm::test::kPassword),
+      callback2.callback());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  rv = callback2.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  ASSERT_TRUE(trans.IsReadyToRestartForAuth());
+
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+
+  TestCompletionCallback callback3;
+
+  // This would have sent the Type 3 message, but the replacement connection
+  // presents a different certificate, so the request is sent without an
+  // authorization header and the server challenges from scratch.
+  rv = trans.RestartWithAuth(AuthCredentials(), callback3.callback());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  rv = callback3.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  // The cached credentials are used to respond to the fresh challenge, so no
+  // credentials are requested from the caller again.
+  ASSERT_TRUE(trans.IsReadyToRestartForAuth());
+
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+
+  TestCompletionCallback callback4;
+
+  // The restarted handshake sends a new Type 1 message on the replacement
+  // connection.
+  rv = trans.RestartWithAuth(AuthCredentials(), callback4.callback());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  rv = callback4.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  ASSERT_TRUE(trans.IsReadyToRestartForAuth());
+
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+
+  EXPECT_TRUE(data1.AllReadDataConsumed());
+  EXPECT_TRUE(data1.AllWriteDataConsumed());
+  EXPECT_TRUE(data2.AllReadDataConsumed());
+  EXPECT_TRUE(data2.AllWriteDataConsumed());
+  EXPECT_TRUE(data3.AllReadDataConsumed());
+  EXPECT_TRUE(data3.AllWriteDataConsumed());
+}
+
+// Runs an NTLMv2 server auth handshake for an "http" origin through an HTTPS
+// GET proxy. The initial request and the NTLM handshake run on two separate
+// connections to the proxy. The first presents ok_cert.pem, and the second
+// presents `second_proxy_cert`.
+void RunNTLMAuthV2HttpServerOverHttpsProxy(
+    SpdySessionDependencies* session_deps,
+    std::string_view second_proxy_cert) {
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://server/kids/login.aspx");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+  request.load_flags = LOAD_DO_NOT_USE_EMBEDDED_IDENTITY;
+
+  session_deps->proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedForTest(
+          "https://proxy:70", TRAFFIC_ANNOTATION_FOR_TESTS);
+  session_deps->net_log = NetLog::Get();
+
+  HttpAuthNtlmMechanism::ScopedProcSetter proc_setter(
+      MockGetMSTime, MockGenerateRandom, MockGetHostName);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(session_deps));
+
+  // Generate the NTLM messages based on known test data.
+  std::string negotiate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kExpectedNegotiateMsg),
+      std::size(ntlm::test::kExpectedNegotiateMsg)));
+  std::string challenge_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kChallengeMsgFromSpecV2),
+      std::size(ntlm::test::kChallengeMsgFromSpecV2)));
+  std::string authenticate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(
+          ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2),
+      std::size(ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2)));
+
+  std::string request_write2_1 =
+      base::StrCat({"GET http://server/kids/login.aspx HTTP/1.1\r\n"
+                    "Host: server\r\n"
+                    "Proxy-Connection: keep-alive\r\n"
+                    "Authorization: NTLM ",
+                    negotiate_msg, "\r\n\r\n"});
+
+  std::string response_read2_1 =
+      base::StrCat({"HTTP/1.1 401 Access Denied\r\n"
+                    "WWW-Authenticate: NTLM ",
+                    challenge_msg,
+                    "\r\n"
+                    "Content-Length: 42\r\n"
+                    "Content-Type: text/html\r\n\r\n"
+                    "You are not authorized to view this page\r\n"});
+
+  std::string request_write2_2 =
+      base::StrCat({"GET http://server/kids/login.aspx HTTP/1.1\r\n"
+                    "Host: server\r\n"
+                    "Proxy-Connection: keep-alive\r\n"
+                    "Authorization: NTLM ",
+                    authenticate_msg, "\r\n\r\n"});
+
+  MockWrite data_writes1[] = {
+      MockWrite(ASYNC, 0,
+                "GET http://server/kids/login.aspx HTTP/1.1\r\n"
+                "Host: server\r\n"
+                "Proxy-Connection: keep-alive\r\n\r\n"),
+  };
+
+  MockRead data_reads1[] = {
+      MockRead(ASYNC, 1,
+               "HTTP/1.1 401 Access Denied\r\n"
+               "WWW-Authenticate: NTLM\r\n"
+               "Connection: close\r\n"
+               "Content-Length: 42\r\n"
+               "Content-Type: text/html\r\n\r\n"),
+  };
+
+  MockWrite data_writes2[] = {
+      MockWrite(ASYNC, 0, request_write2_1),
+      MockWrite(ASYNC, 2, request_write2_2),
+  };
+
+  MockRead data_reads2[] = {
+      MockRead(ASYNC, 1, response_read2_1),
+      MockRead(ASYNC, 3,
+               "HTTP/1.1 200 OK\r\n"
+               "Content-Type: text/html; charset=utf-8\r\n"
+               "Content-Length: 14\r\n\r\n"),
+      MockRead(ASYNC, 4, "Please Login\r\n"),
+  };
+
+  SequencedSocketData data1(data_reads1, data_writes1);
+  SequencedSocketData data2(data_reads2, data_writes2);
+  session_deps->socket_factory->AddSocketDataProvider(&data1);
+  session_deps->socket_factory->AddSocketDataProvider(&data2);
+
+  SSLSocketDataProvider ssl1(ASYNC, OK);
+  ssl1.ssl_info.cert =
+      ImportCertFromFile(GetTestCertsDirectory(), "ok_cert.pem");
+  ASSERT_TRUE(ssl1.ssl_info.cert);
+  session_deps->socket_factory->AddSSLSocketDataProvider(&ssl1);
+
+  SSLSocketDataProvider ssl2(ASYNC, OK);
+  ssl2.ssl_info.cert =
+      ImportCertFromFile(GetTestCertsDirectory(), second_proxy_cert);
+  ASSERT_TRUE(ssl2.ssl_info.cert);
+  session_deps->socket_factory->AddSSLSocketDataProvider(&ssl2);
+
+  TestCompletionCallback callback1;
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+
+  int rv = trans.Start(&request, callback1.callback(), NetLogWithSource());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+  rv = callback1.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  EXPECT_FALSE(trans.IsReadyToRestartForAuth());
+
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  ASSERT_TRUE(response->auth_challenge.has_value());
+  EXPECT_FALSE(response->auth_challenge->is_proxy);
+  EXPECT_EQ("http://server", response->auth_challenge->challenger.Serialize());
+  EXPECT_EQ(kNtlmAuthScheme, response->auth_challenge->scheme);
+
+  TestCompletionCallback callback2;
+  rv = trans.RestartWithAuth(
+      AuthCredentials(ntlm::test::kDomainUserCombined, ntlm::test::kPassword),
+      callback2.callback());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+  rv = callback2.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  ASSERT_TRUE(trans.IsReadyToRestartForAuth());
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+
+  TestCompletionCallback callback3;
+  rv = trans.RestartWithAuth(AuthCredentials(), callback3.callback());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+  rv = callback3.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_EQ(200, response->headers->response_code());
+  EXPECT_EQ(14u, response->headers->GetContentLength()->InBytes());
+
+  std::string response_data;
+  rv = ReadTransaction(&trans, &response_data);
+  EXPECT_THAT(rv, IsOk());
+  EXPECT_EQ("Please Login\r\n", response_data);
+
+  EXPECT_TRUE(data1.AllReadDataConsumed());
+  EXPECT_TRUE(data1.AllWriteDataConsumed());
+  EXPECT_TRUE(data2.AllReadDataConsumed());
+  EXPECT_TRUE(data2.AllWriteDataConsumed());
+}
+
+// An "http" request through an HTTPS proxy runs over TLS to the proxy, but the
+// proxy's certificate must not be attributed to the origin server. Here the
+// proxy presents the same certificate on both connections. If its certificate
+// were attributed to the origin, the NTLM server auth handler would derive
+// channel bindings from it, and the authenticate message would not match
+// kExpectedAuthenticateMsgEmptyChannelBindingsV2.
+TEST_P(HttpNetworkTransactionTest, NTLMAuthV2HttpServerOverHttpsProxy) {
+  RunNTLMAuthV2HttpServerOverHttpsProxy(&session_deps_, "ok_cert.pem");
+}
+
+// Same as above, but the proxy presents a different certificate on the second
+// connection. If the proxy's certificate were attributed to the origin, the
+// server auth handler created on the first connection would be invalidated by
+// the certificate change, and no NTLM negotiate message would be sent.
+TEST_P(HttpNetworkTransactionTest,
+       NTLMAuthV2HttpServerOverHttpsProxyCertChanges) {
+  RunNTLMAuthV2HttpServerOverHttpsProxy(&session_deps_, "spdy_pooling.pem");
+}
+
 // Server requests NTLM authentication, which is not supported over HTTP/2.
 // Subsequent request with authorization header should be sent over HTTP/1.1.
 TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
@@ -11826,6 +13739,13 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
 
   const char kUrl[] = "https://server/kids/login.aspx";
 
+  const SpdySessionKey kSpdySessionKey(
+      HostPortPair("server", 443), PRIVACY_MODE_DISABLED, ProxyChain::Direct(),
+      SessionUsage::kDestination, SocketTag(), NetworkAnonymizationKey(),
+      SecureDnsPolicy::kAllow,
+      /*disable_cert_verification_network_fetches=*/false,
+      handles::kInvalidNetworkHandle);
+
   HttpRequestInfo request;
   request.method = "GET";
   request.url = GURL(kUrl);
@@ -11847,6 +13767,12 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
   // Stream 1 is closed.
   spdy_util_.UpdateWithStreamDestruction(1);
 
+  // GOAWAY is sent.
+  spdy::SpdySerializedFrame go_away(spdy_util_.ConstructSpdyGoAway(
+      /*last_good_stream_id=*/0,
+      MapNetErrorToGoAwayStatus(ERR_HTTP_1_1_REQUIRED),
+      std::string(SpdySession::kHTTP11RequiredErrorMessage)));
+
   // Generate the NTLM messages based on known test data.
   std::string negotiate_msg = base::Base64Encode(std::string_view(
       reinterpret_cast<const char*>(ntlm::test::kExpectedNegotiateMsg),
@@ -11859,7 +13785,8 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
           ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2),
       std::size(ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2)));
 
-  MockWrite writes0[] = {CreateMockWrite(request0, 0)};
+  MockWrite writes0[] = {CreateMockWrite(request0, 0),
+                         CreateMockWrite(go_away, 3)};
   MockRead reads0[] = {CreateMockRead(resp, 1),
                        MockRead(SYNCHRONOUS, ERR_IO_PENDING, 2)};
 
@@ -11872,7 +13799,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(negotiate_msg.c_str()),
+      MockWrite(negotiate_msg),
       MockWrite("\r\n\r\n"),
 
       // After calling trans.RestartWithAuth(), we should send a Type 3 message
@@ -11882,7 +13809,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(authenticate_msg.c_str()),
+      MockWrite(authenticate_msg),
       MockWrite("\r\n\r\n"),
   };
 
@@ -11890,7 +13817,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
       // The origin server responds with a Type 2 message.
       MockRead("HTTP/1.1 401 Access Denied\r\n"),
       MockRead("WWW-Authenticate: NTLM "),
-      MockRead(challenge_msg.c_str()),
+      MockRead(challenge_msg),
       MockRead("\r\n"),
       MockRead("Content-Length: 42\r\n"),
       MockRead("Content-Type: text/html\r\n\r\n"),
@@ -11908,12 +13835,13 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
   session_deps_.socket_factory->AddSocketDataProvider(&data1);
 
   SSLSocketDataProvider ssl0(ASYNC, OK);
-  ssl0.next_proto = kProtoHTTP2;
+  ssl0.next_proto = NextProto::kProtoHTTP2;
   ssl0.next_protos_expected_in_ssl_config =
-      NextProtoVector{kProtoHTTP2, kProtoHTTP11};
+      NextProtoVector{NextProto::kProtoHTTP2, NextProto::kProtoHTTP11};
   SSLSocketDataProvider ssl1(ASYNC, OK);
   // When creating the second connection, only HTTP/1.1 should be allowed.
-  ssl1.next_protos_expected_in_ssl_config = NextProtoVector{kProtoHTTP11};
+  ssl1.next_protos_expected_in_ssl_config =
+      NextProtoVector{NextProto::kProtoHTTP11};
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl0);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
 
@@ -11926,6 +13854,9 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
 
   rv = callback1.WaitForResult();
   EXPECT_THAT(rv, IsOk());
+  EXPECT_TRUE(session->spdy_session_pool()->HasAvailableSession(
+      kSpdySessionKey,
+      /*enable_ip_based_pooling_for_h2=*/true, /*is_websocket=*/false));
 
   EXPECT_FALSE(trans.IsReadyToRestartForAuth());
 
@@ -11960,7 +13891,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(14, response->headers->GetContentLength());
+  EXPECT_EQ(14u, response->headers->GetContentLength()->InBytes());
 
   std::string response_data;
   rv = ReadTransaction(&trans, &response_data);
@@ -11974,18 +13905,30 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2) {
 
   EXPECT_TRUE(session->http_server_properties()->RequiresHTTP11(
       url::SchemeHostPort(request.url), NetworkAnonymizationKey()));
+  EXPECT_FALSE(session->spdy_session_pool()->HasAvailableSession(
+      kSpdySessionKey,
+      /*enable_ip_based_pooling_for_h2=*/true, /*is_websocket=*/false));
 }
 
-// Same as above, but with a host mapping in place. The mapped host is the one
-// that should be tagged as requiring HTTP11.
-TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithHostMapping) {
+// Same as NTLMOverHttp2, but with HTTP proxy.
+TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithHttpProxy) {
   HttpAuthNtlmMechanism::ScopedProcSetter proc_setter(
       MockGetMSTime, MockGenerateRandom, MockGetHostName);
 
+  const char kPacString[] = "PROXY myproxy:70";
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedFromPacResultForTest(
+          kPacString, TRAFFIC_ANNOTATION_FOR_TESTS);
+  session_deps_.net_log = NetLog::Get();
+
   const char kUrl[] = "https://server/kids/login.aspx";
-  const char kMappedUrl[] = "https://server2:12345/kids/login.aspx";
-  session_deps_.host_mapping_rules.AddRuleFromString(
-      "MAP server server2:12345");
+
+  const SpdySessionKey kSpdySessionKey(
+      HostPortPair("server", 443), PRIVACY_MODE_DISABLED,
+      PacResultElementToProxyChain(kPacString), SessionUsage::kDestination,
+      SocketTag(), NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
+      /*disable_cert_verification_network_fetches=*/false,
+      handles::kInvalidNetworkHandle);
 
   HttpRequestInfo request;
   request.method = "GET";
@@ -12008,6 +13951,12 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithHostMapping) {
   // Stream 1 is closed.
   spdy_util_.UpdateWithStreamDestruction(1);
 
+  // GOAWAY is sent.
+  spdy::SpdySerializedFrame go_away(spdy_util_.ConstructSpdyGoAway(
+      /*last_good_stream_id=*/0,
+      MapNetErrorToGoAwayStatus(ERR_HTTP_1_1_REQUIRED),
+      std::string(SpdySession::kHTTP11RequiredErrorMessage)));
+
   // Generate the NTLM messages based on known test data.
   std::string negotiate_msg = base::Base64Encode(std::string_view(
       reinterpret_cast<const char*>(ntlm::test::kExpectedNegotiateMsg),
@@ -12020,61 +13969,68 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithHostMapping) {
           ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2),
       std::size(ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2)));
 
-  MockWrite writes0[] = {CreateMockWrite(request0, 0)};
-  MockRead reads0[] = {CreateMockRead(resp, 1),
-                       MockRead(SYNCHRONOUS, ERR_IO_PENDING, 2)};
+  MockWrite writes0[] = {MockWrite(SYNCHRONOUS, 0,
+                                   "CONNECT server:443 HTTP/1.1\r\n"
+                                   "Host: server:443\r\n"
+                                   "Proxy-Connection: keep-alive\r\n"
+                                   "User-Agent: test-ua\r\n\r\n"),
+                         CreateMockWrite(request0, 2),
+                         CreateMockWrite(go_away, 5)};
+  MockRead reads0[] = {
+      MockRead(SYNCHRONOUS, 1, "HTTP/1.0 200 Connected\r\n\r\n"),
+      CreateMockRead(resp, 3), MockRead(SYNCHRONOUS, ERR_IO_PENDING, 4)};
 
   // Retry yet again using HTTP/1.1.
   MockWrite writes1[] = {
-      // After restarting with a null identity, this is the
-      // request we should be issuing -- the final header line contains a Type
-      // 1 message.
+      MockWrite("CONNECT server:443 HTTP/1.1\r\n"
+                "Host: server:443\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "User-Agent: test-ua\r\n\r\n"),
       MockWrite("GET /kids/login.aspx HTTP/1.1\r\n"
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(negotiate_msg.c_str()),
+      MockWrite(negotiate_msg),
       MockWrite("\r\n\r\n"),
 
-      // After calling trans.RestartWithAuth(), we should send a Type 3 message
-      // (the credentials for the origin server).  The second request continues
-      // on the same connection.
       MockWrite("GET /kids/login.aspx HTTP/1.1\r\n"
                 "Host: server\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: NTLM "),
-      MockWrite(authenticate_msg.c_str()),
+      MockWrite(authenticate_msg),
       MockWrite("\r\n\r\n"),
   };
 
   MockRead reads1[] = {
-      // The origin server responds with a Type 2 message.
+      MockRead("HTTP/1.0 200 Connected\r\n\r\n"),
       MockRead("HTTP/1.1 401 Access Denied\r\n"),
       MockRead("WWW-Authenticate: NTLM "),
-      MockRead(challenge_msg.c_str()),
+      MockRead(challenge_msg),
       MockRead("\r\n"),
       MockRead("Content-Length: 42\r\n"),
       MockRead("Content-Type: text/html\r\n\r\n"),
       MockRead("You are not authorized to view this page\r\n"),
 
-      // Lastly we get the desired content.
       MockRead("HTTP/1.1 200 OK\r\n"),
       MockRead("Content-Type: text/html; charset=utf-8\r\n"),
       MockRead("Content-Length: 14\r\n\r\n"),
       MockRead("Please Login\r\n"),
   };
+
   SequencedSocketData data0(reads0, writes0);
   StaticSocketDataProvider data1(reads1, writes1);
   session_deps_.socket_factory->AddSocketDataProvider(&data0);
   session_deps_.socket_factory->AddSocketDataProvider(&data1);
 
   SSLSocketDataProvider ssl0(ASYNC, OK);
-  ssl0.next_proto = kProtoHTTP2;
+  ssl0.next_proto = NextProto::kProtoHTTP2;
   ssl0.next_protos_expected_in_ssl_config =
-      NextProtoVector{kProtoHTTP2, kProtoHTTP11};
+      NextProtoVector{NextProto::kProtoHTTP2, NextProto::kProtoHTTP11};
+
   SSLSocketDataProvider ssl1(ASYNC, OK);
   // When creating the second connection, only HTTP/1.1 should be allowed.
-  ssl1.next_protos_expected_in_ssl_config = NextProtoVector{kProtoHTTP11};
+  ssl1.next_protos_expected_in_ssl_config =
+      NextProtoVector{NextProto::kProtoHTTP11};
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl0);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
 
@@ -12084,44 +14040,37 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithHostMapping) {
   TestCompletionCallback callback1;
   int rv = trans.Start(&request, callback1.callback(), NetLogWithSource());
   EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
   rv = callback1.WaitForResult();
   EXPECT_THAT(rv, IsOk());
-
-  EXPECT_FALSE(trans.IsReadyToRestartForAuth());
+  EXPECT_TRUE(session->spdy_session_pool()->HasAvailableSession(
+      kSpdySessionKey,
+      /*enable_ip_based_pooling_for_h2=*/true, /*is_websocket=*/false));
 
   const HttpResponseInfo* response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
+  ASSERT_EQ(1u, response->proxy_chain.length());
+  EXPECT_TRUE(response->proxy_chain.GetProxyServer(0).is_http());
   EXPECT_TRUE(CheckNTLMServerAuth(response->auth_challenge));
 
   TestCompletionCallback callback2;
-
   rv = trans.RestartWithAuth(
       AuthCredentials(ntlm::test::kDomainUserCombined, ntlm::test::kPassword),
       callback2.callback());
   EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
   rv = callback2.WaitForResult();
   EXPECT_THAT(rv, IsOk());
-
   EXPECT_TRUE(trans.IsReadyToRestartForAuth());
 
-  response = trans.GetResponseInfo();
-  ASSERT_TRUE(response);
-  EXPECT_FALSE(response->auth_challenge.has_value());
-
   TestCompletionCallback callback3;
-
   rv = trans.RestartWithAuth(AuthCredentials(), callback3.callback());
   EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
   rv = callback3.WaitForResult();
   EXPECT_THAT(rv, IsOk());
 
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(14, response->headers->GetContentLength());
+  EXPECT_EQ(14u, response->headers->GetContentLength()->InBytes());
 
   std::string response_data;
   rv = ReadTransaction(&trans, &response_data);
@@ -12133,10 +14082,210 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithHostMapping) {
   EXPECT_TRUE(data1.AllReadDataConsumed());
   EXPECT_TRUE(data1.AllWriteDataConsumed());
 
-  EXPECT_FALSE(session->http_server_properties()->RequiresHTTP11(
-      url::SchemeHostPort(request.url), NetworkAnonymizationKey()));
   EXPECT_TRUE(session->http_server_properties()->RequiresHTTP11(
-      url::SchemeHostPort(GURL(kMappedUrl)), NetworkAnonymizationKey()));
+      url::SchemeHostPort(request.url), NetworkAnonymizationKey()));
+  EXPECT_FALSE(session->spdy_session_pool()->HasAvailableSession(
+      kSpdySessionKey,
+      /*enable_ip_based_pooling_for_h2=*/true, /*is_websocket=*/false));
+}
+
+// This tests the unusual case where there's a live H2 session for a host with
+// HTTP/1.1 required set. The test specifically test the case where an H2
+// connection is made while another transaction to the same host is using
+// HTTP/1.x and is just starting NTLM authentication on a non-reusable socket.
+// In this case, the H2 session should not be used for completing the NTLM
+// authentication, in favor of making a new HTTP/1.x connections.
+//
+// Note that the NTLM bits were largely stolen from the NTLMAuthV2 test.
+TEST_P(HttpNetworkTransactionTest, Http11RequiredWithH2Session) {
+  const GURL kUrl1("https://server/1");
+  const GURL kUrl2("https://server/2");
+
+  HttpAuthNtlmMechanism::ScopedProcSetter proc_setter(
+      MockGetMSTime, MockGenerateRandom, MockGetHostName);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  // Generate the NTLM messages based on known test data.
+  std::string negotiate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kExpectedNegotiateMsg),
+      std::size(ntlm::test::kExpectedNegotiateMsg)));
+  std::string challenge_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kChallengeMsgFromSpecV2),
+      std::size(ntlm::test::kChallengeMsgFromSpecV2)));
+  std::string authenticate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(
+          ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2),
+      std::size(ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2)));
+
+  // Set up reads/writes for the initial NTLM challenge in response to the first
+  // request, over an HTTP/1.x socket. It closes the connection, so a new
+  // connection will be established after HTTP/1.1 required is set on the
+  // HttpServerProperties.
+  MockWrite http11_data_writes1[] = {
+      MockWrite("GET /1 HTTP/1.1\r\n"
+                "Host: server\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+
+  MockRead http11_data_reads1[] = {
+      MockRead("HTTP/1.1 401 Access Denied\r\n"),
+      // Negotiate and NTLM are often requested together.  However, we only want
+      // to test NTLM. Since Negotiate is preferred over NTLM, we have to skip
+      // the header that requests Negotiate for this test.
+      MockRead("WWW-Authenticate: NTLM\r\n"), MockRead("Connection: close\r\n"),
+      MockRead("Content-Length: 42\r\n"),
+      MockRead("Content-Type: text/html\r\n\r\n"),
+      // Missing content -- won't matter, as connection will be reset.
+  };
+
+  // Second set of HTTP/1.1 reads/writes for NTLM authentication.
+  MockWrite http11_data_writes2[] = {
+      // After restarting with a null identity, this is the
+      // request we should be issuing -- the final header line contains a Type
+      // 1 message.
+      MockWrite("GET /1 HTTP/1.1\r\n"
+                "Host: server\r\n"
+                "Connection: keep-alive\r\n"
+                "Authorization: NTLM "),
+      MockWrite(negotiate_msg),
+      MockWrite("\r\n\r\n"),
+
+      // After calling trans1.RestartWithAuth(), we should send a Type 3 message
+      // (using correct credentials).  The second request continues on the
+      // same connection.
+      MockWrite("GET /1 HTTP/1.1\r\n"
+                "Host: server\r\n"
+                "Connection: keep-alive\r\n"
+                "Authorization: NTLM "),
+      MockWrite(authenticate_msg),
+      MockWrite("\r\n\r\n"),
+  };
+
+  MockRead http11_data_reads2[] = {
+      // The origin server responds with a Type 2 message.
+      MockRead("HTTP/1.1 401 Access Denied\r\n"),
+      MockRead("WWW-Authenticate: NTLM "),
+      MockRead(challenge_msg),
+      MockRead("\r\n"),
+      MockRead("Content-Length: 42\r\n"),
+      MockRead("Content-Type: text/html\r\n\r\n"),
+      MockRead("You are not authorized to view this page\r\n"),
+
+      // Lastly we get the desired content.
+      MockRead("HTTP/1.1 200 OK\r\n"),
+      MockRead("Content-Type: text/html; charset=utf-8\r\n"),
+      MockRead("Connection: close\r\n"),
+      MockRead("Content-Length: 6\r\n\r\n"),
+      MockRead("Hello1"),
+  };
+
+  // Set up the reads/writes for the first HTTP/1.x socket. The second HTTP/1.x
+  // socket will actually be the third socket created, with an H2 session
+  // created on a different socket between establishment of the two HTTP/1.x
+  // connections.
+  StaticSocketDataProvider http11_data1(http11_data_reads1,
+                                        http11_data_writes1);
+  session_deps_.socket_factory->AddSocketDataProvider(&http11_data1);
+  SSLSocketDataProvider http11_ssl1(ASYNC, OK);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&http11_ssl1);
+
+  // Set up an H2 session with 2 sequential request/response pairs, for the
+  // second and third requests.
+  spdy::SpdySerializedFrame req2(spdy_util_.ConstructSpdyGet(
+      kUrl2.spec().c_str(), /*stream_id=*/1, LOWEST));
+  spdy::SpdySerializedFrame resp2(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), /*stream_id=*/1));
+  spdy::SpdySerializedFrame body2(
+      spdy_util_.ConstructSpdyDataFrame(1, "Hello2", /*fin=*/true));
+  MockWrite http2_writes[] = {
+      CreateMockWrite(req2, 0),
+  };
+  MockRead http2_reads[] = {CreateMockRead(resp2, 1), CreateMockRead(body2, 2),
+                            MockRead(SYNCHRONOUS, ERR_IO_PENDING, 3)};
+  SequencedSocketData http2_data(http2_reads, http2_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&http2_data);
+  AddSSLSocketData();
+
+  // Set up the second HTTP/1.1 connection, which is the one where NTLM
+  // authentication actually takes place.
+  StaticSocketDataProvider http11_data2(http11_data_reads2,
+                                        http11_data_writes2);
+  session_deps_.socket_factory->AddSocketDataProvider(&http11_data2);
+  SSLSocketDataProvider http11_ssl2(ASYNC, OK);
+  http11_ssl2.next_protos_expected_in_ssl_config = {NextProto::kProtoHTTP11};
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&http11_ssl2);
+
+  // Start the first request, and run through all data on the first socket. The
+  // second HTTP/1.1 socket won't be connected until the request is restarted
+  // with auth information.
+  HttpRequestInfo request1;
+  request1.method = "GET";
+  request1.url = kUrl1;
+  request1.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+  // Ensure load is not disrupted by flags which suppress behaviour specific
+  // to other auth schemes.
+  request1.load_flags = LOAD_DO_NOT_USE_EMBEDDED_IDENTITY;
+  TestCompletionCallback callback1;
+  HttpNetworkTransaction trans1(DEFAULT_PRIORITY, session.get());
+  int rv = trans1.Start(&request1, callback1.callback(), NetLogWithSource());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+  rv = callback1.WaitForResult();
+  EXPECT_THAT(rv, IsOk());
+  EXPECT_FALSE(trans1.IsReadyToRestartForAuth());
+  const HttpResponseInfo* response = trans1.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_TRUE(CheckNTLMServerAuth(response->auth_challenge));
+
+  // Start the second request, and run until completion. It should use H2.
+  HttpRequestInfo request2 = request1;
+  request2.url = kUrl2;
+  HttpNetworkTransaction trans2(DEFAULT_PRIORITY, session.get());
+  TestCompletionCallback callback2;
+  int rv2 = trans2.Start(&request2, callback2.callback(), NetLogWithSource());
+  ASSERT_THAT(callback2.GetResult(rv2), IsOk());
+  const HttpResponseInfo* response2 = trans2.GetResponseInfo();
+  ASSERT_TRUE(response2);
+  EXPECT_TRUE(response2->was_fetched_via_spdy);
+  EXPECT_TRUE(response2->was_alpn_negotiated);
+  std::string response_data2;
+  ASSERT_THAT(ReadTransaction(&trans2, &response_data2), IsOk());
+  EXPECT_EQ("Hello2", response_data2);
+
+  // Run `trans1` through the first round of auth, which should establish a new
+  // HTTP/1.1 connection, ignoring the H2 session.
+  TestCompletionCallback callback3;
+  rv = trans1.RestartWithAuth(
+      AuthCredentials(ntlm::test::kDomainUserCombined, ntlm::test::kPassword),
+      callback3.callback());
+  EXPECT_THAT(callback3.GetResult(rv), IsOk());
+  EXPECT_TRUE(trans1.IsReadyToRestartForAuth());
+  response = trans1.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+
+  // Perform the second round of auth, completing authentication and getting the
+  // final response. Check that the response was received over HTTP/1.1.
+  TestCompletionCallback callback4;
+  rv = trans1.RestartWithAuth(AuthCredentials(), callback4.callback());
+  EXPECT_THAT(callback4.GetResult(rv), IsOk());
+  response = trans1.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+  EXPECT_FALSE(response->was_fetched_via_spdy);
+  EXPECT_FALSE(response->was_alpn_negotiated);
+  std::string response_data;
+  rv = ReadTransaction(&trans1, &response_data);
+  EXPECT_THAT(rv, IsOk());
+  EXPECT_EQ("Hello1", response_data);
+
+  // Check that all data was read, indicating the requests ran as expected.
+  EXPECT_TRUE(http11_data1.AllReadDataConsumed());
+  EXPECT_TRUE(http11_data1.AllWriteDataConsumed());
+  EXPECT_TRUE(http2_data.AllReadDataConsumed());
+  EXPECT_TRUE(http2_data.AllWriteDataConsumed());
+  EXPECT_TRUE(http11_data2.AllReadDataConsumed());
+  EXPECT_TRUE(http11_data2.AllWriteDataConsumed());
 }
 
 #if BUILDFLAG(ENABLE_WEBSOCKETS)
@@ -12145,6 +14294,14 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithHostMapping) {
 TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
   const GURL kInitialUrl("https://server/");
   const GURL kWebSocketUrl("wss://server/");
+
+  const SpdySessionKey kSpdySessionKey(
+      HostPortPair("server", 443), PRIVACY_MODE_DISABLED, ProxyChain::Direct(),
+      SessionUsage::kDestination, SocketTag(), NetworkAnonymizationKey(),
+      SecureDnsPolicy::kAllow,
+      /*disable_cert_verification_network_fetches=*/false,
+      handles::kInvalidNetworkHandle);
+
   HttpAuthNtlmMechanism::ScopedProcSetter proc_setter(
       MockGetMSTime, MockGenerateRandom, MockGetHostName);
 
@@ -12165,8 +14322,8 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
 
   // Response headers for first request. Body is never received, but that
   // shouldn't matter for the purposes of this test.
-  spdy::SpdySerializedFrame initial_response(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame initial_response(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
 
   // First WebSocket request, which has no credentials.
   quiche::HttpHeaderBlock websocket_request_headers;
@@ -12190,10 +14347,15 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
       spdy_util_.ConstructSpdyResponseHeaders(
           3, std::move(auth_challenge_headers), true));
 
-  MockWrite writes0[] = {CreateMockWrite(initial_request, 0),
-                         CreateMockWrite(settings_ack, 2),
-                         CreateMockWrite(websocket_request, 4),
-                         MockWrite(SYNCHRONOUS, ERR_IO_PENDING, 7)};
+  // GOAWAY is sent.
+  spdy::SpdySerializedFrame go_away(spdy_util_.ConstructSpdyGoAway(
+      /*last_good_stream_id=*/0,
+      MapNetErrorToGoAwayStatus(ERR_HTTP_1_1_REQUIRED),
+      std::string(SpdySession::kHTTP11RequiredErrorMessage)));
+
+  MockWrite writes0[] = {
+      CreateMockWrite(initial_request, 0), CreateMockWrite(settings_ack, 2),
+      CreateMockWrite(websocket_request, 4), CreateMockWrite(go_away, 7)};
   MockRead reads0[] = {CreateMockRead(settings_frame, 1),
                        CreateMockRead(initial_response, 3),
                        CreateMockRead(websocket_auth_challenge, 5),
@@ -12220,7 +14382,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
                 "Host: server\r\n"
                 "Connection: Upgrade\r\n"
                 "Authorization: NTLM "),
-      MockWrite(negotiate_msg.c_str()),
+      MockWrite(negotiate_msg),
       MockWrite("\r\n"),
       MockWrite("Origin: http://server\r\n"
                 "Sec-WebSocket-Version: 13\r\n"
@@ -12236,7 +14398,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
                 "Host: server\r\n"
                 "Connection: Upgrade\r\n"
                 "Authorization: NTLM "),
-      MockWrite(authenticate_msg.c_str()),
+      MockWrite(authenticate_msg),
       MockWrite("\r\n"),
       MockWrite("Origin: http://server\r\n"
                 "Sec-WebSocket-Version: 13\r\n"
@@ -12250,7 +14412,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
       // The origin server responds with a Type 2 message.
       MockRead("HTTP/1.1 401 Access Denied\r\n"),
       MockRead("WWW-Authenticate: NTLM "),
-      MockRead(challenge_msg.c_str()),
+      MockRead(challenge_msg),
       MockRead("\r\n"),
       MockRead("Content-Length: 42\r\n"),
       MockRead("Content-Type: text/html\r\n\r\n"),
@@ -12265,16 +14427,17 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
   SequencedSocketData data0(reads0, writes0);
   session_deps_.socket_factory->AddSocketDataProvider(&data0);
   SSLSocketDataProvider ssl0(ASYNC, OK);
-  ssl0.next_proto = kProtoHTTP2;
+  ssl0.next_proto = NextProto::kProtoHTTP2;
   ssl0.next_protos_expected_in_ssl_config =
-      NextProtoVector{kProtoHTTP2, kProtoHTTP11};
+      NextProtoVector{NextProto::kProtoHTTP2, NextProto::kProtoHTTP11};
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl0);
 
   StaticSocketDataProvider data1(reads1, writes1);
   session_deps_.socket_factory->AddSocketDataProvider(&data1);
   SSLSocketDataProvider ssl1(ASYNC, OK);
   // When creating the second connection, only HTTP/1.1 should be allowed.
-  ssl1.next_protos_expected_in_ssl_config = NextProtoVector{kProtoHTTP11};
+  ssl1.next_protos_expected_in_ssl_config =
+      NextProtoVector{NextProto::kProtoHTTP11};
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
@@ -12298,8 +14461,8 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
   websocket_request_info.url = kWebSocketUrl;
   websocket_request_info.traffic_annotation =
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
-  EXPECT_TRUE(HostPortPair::FromURL(initial_request_info.url)
-                  .Equals(HostPortPair::FromURL(websocket_request_info.url)));
+  EXPECT_EQ(HostPortPair::FromURL(initial_request_info.url),
+            HostPortPair::FromURL(websocket_request_info.url));
   websocket_request_info.extra_headers.SetHeader("Origin", "http://server");
   websocket_request_info.extra_headers.SetHeader("Sec-WebSocket-Version", "13");
   // The following two headers must be removed by WebSocketHttp2HandshakeStream.
@@ -12316,6 +14479,9 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
   rv = websocket_trans.Start(&websocket_request_info,
                              websocket_callback.callback(), NetLogWithSource());
   EXPECT_THAT(websocket_callback.GetResult(rv), IsOk());
+  EXPECT_TRUE(session->spdy_session_pool()->HasAvailableSession(
+      kSpdySessionKey,
+      /*enable_ip_based_pooling_for_h2=*/true, /*is_websocket=*/true));
 
   EXPECT_FALSE(websocket_trans.IsReadyToRestartForAuth());
 
@@ -12343,6 +14509,9 @@ TEST_P(HttpNetworkTransactionTest, NTLMOverHttp2WithWebsockets) {
   // WSS.
   EXPECT_TRUE(session->http_server_properties()->RequiresHTTP11(
       url::SchemeHostPort(kInitialUrl), NetworkAnonymizationKey()));
+  EXPECT_FALSE(session->spdy_session_pool()->HasAvailableSession(
+      kSpdySessionKey,
+      /*enable_ip_based_pooling_for_h2=*/true, /*is_websocket=*/true));
 }
 
 #endif  // BUILDFLAG(ENABLE_WEBSOCKETS)
@@ -12403,7 +14572,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMProxyTLSHandshakeReset) {
                 "Proxy-Connection: keep-alive\r\n"
                 "User-Agent: test-ua\r\n"
                 "Proxy-Authorization: NTLM "),
-      MockWrite(negotiate_msg.c_str()),
+      MockWrite(negotiate_msg),
       // End headers.
       MockWrite("\r\n\r\n"),
 
@@ -12413,7 +14582,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMProxyTLSHandshakeReset) {
                 "Proxy-Connection: keep-alive\r\n"
                 "User-Agent: test-ua\r\n"
                 "Proxy-Authorization: NTLM "),
-      MockWrite(authenticate_msg.c_str()),
+      MockWrite(authenticate_msg),
       // End headers.
       MockWrite("\r\n\r\n"),
   };
@@ -12428,7 +14597,7 @@ TEST_P(HttpNetworkTransactionTest, NTLMProxyTLSHandshakeReset) {
       MockRead("HTTP/1.1 407 Access Denied\r\n"
                "Content-Length: 0\r\n"
                "Proxy-Authenticate: NTLM "),
-      MockRead(challenge_msg.c_str()),
+      MockRead(challenge_msg),
       // End headers.
       MockRead("\r\n\r\n"),
 
@@ -12498,6 +14667,184 @@ TEST_P(HttpNetworkTransactionTest, NTLMProxyTLSHandshakeReset) {
   EXPECT_THAT(rv, IsError(ERR_CONNECTION_RESET));
 }
 
+// Proxy authentication handlers are created with an empty SSLInfo. The CONNECT
+// proxy client sockets pass their HttpResponseInfo::ssl_info, which is
+// origin-scoped and never populated (HttpProxyClientSocket::GetSSLInfo()
+// deliberately reports on the tunneled connection to the origin rather than on
+// the proxy's TLS). HttpNetworkTransaction passes an explicit empty SSLInfo
+// for GET proxies. Since HttpAuthHandlerNTLM::Init() only derives channel
+// bindings when ssl_info.is_valid(), a proxy NTLM token carries no
+// tls-server-end-point binding even when the proxy presents a certificate.
+//
+// This test pins that behavior for CONNECT proxies. If it fails because proxy
+// channel bindings were added, that change MUST pass the proxy's certificate
+// to both HttpAuthController::HandleAuthChallenge() and
+// HttpAuthController::MaybeGenerateAuthToken(), so that the certificate
+// comparison in the latter covers it. The proxy auth handler deliberately
+// survives reconnects:
+// HttpProxyConnectJob::DoRestartWithAuthComplete() keeps the controller when
+// the proxy sends "Proxy-Connection: close", so that each leg of the handshake
+// may run on a separate connection. Adding bindings without that comparison
+// would therefore allow a token bound to one proxy certificate to be sent over
+// a connection presenting a different one, which is the server-auth
+// vulnerability fixed in https://crbug.com/557075191.
+TEST_P(HttpNetworkTransactionTest, NTLMProxyAuthHasNoChannelBindings) {
+  // The NTLM test data expects the authentication target to be named 'server'.
+  // An HTTPS proxy on the default port keeps the SPN "HTTP/server", matching
+  // the test vectors, while still giving the proxy connection a certificate.
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedFromPacResultForTest(
+          "HTTPS server", TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("https://origin/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+  // Ensure load is not disrupted by flags which suppress behaviour specific
+  // to other auth schemes.
+  request.load_flags = LOAD_DO_NOT_USE_EMBEDDED_IDENTITY;
+
+  HttpAuthNtlmMechanism::ScopedProcSetter proc_setter(
+      MockGetMSTime, MockGenerateRandom, MockGetHostName);
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+
+  // Generate the NTLM messages based on known test data. The authenticate
+  // message used here is the variant whose channel binding AvPair is all
+  // zeroes.
+  std::string negotiate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kExpectedNegotiateMsg),
+      std::size(ntlm::test::kExpectedNegotiateMsg)));
+  std::string challenge_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(ntlm::test::kChallengeMsgFromSpecV2),
+      std::size(ntlm::test::kChallengeMsgFromSpecV2)));
+  std::string authenticate_msg = base::Base64Encode(std::string_view(
+      reinterpret_cast<const char*>(
+          ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2),
+      std::size(ntlm::test::kExpectedAuthenticateMsgEmptyChannelBindingsV2)));
+
+  std::string connect_write_negotiate =
+      base::StrCat({"CONNECT origin:443 HTTP/1.1\r\n"
+                    "Host: origin:443\r\n"
+                    "Proxy-Connection: keep-alive\r\n"
+                    "User-Agent: test-ua\r\n"
+                    "Proxy-Authorization: NTLM ",
+                    negotiate_msg, "\r\n\r\n"});
+
+  std::string connect_write_authenticate =
+      base::StrCat({"CONNECT origin:443 HTTP/1.1\r\n"
+                    "Host: origin:443\r\n"
+                    "Proxy-Connection: keep-alive\r\n"
+                    "User-Agent: test-ua\r\n"
+                    "Proxy-Authorization: NTLM ",
+                    authenticate_msg, "\r\n\r\n"});
+
+  std::string challenge_read =
+      base::StrCat({"HTTP/1.1 407 Access Denied\r\n"
+                    "Content-Length: 0\r\n"
+                    "Proxy-Authenticate: NTLM ",
+                    challenge_msg, "\r\n\r\n"});
+
+  MockWrite data_writes[] = {
+      // The initial CONNECT request.
+      MockWrite(ASYNC, 0,
+                "CONNECT origin:443 HTTP/1.1\r\n"
+                "Host: origin:443\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "User-Agent: test-ua\r\n\r\n"),
+
+      // After restarting with an identity.
+      MockWrite(ASYNC, 2, connect_write_negotiate),
+
+      // The second restart, carrying the authenticate message.
+      MockWrite(ASYNC, 4, connect_write_authenticate),
+
+      // The tunneled request.
+      MockWrite(ASYNC, 6,
+                "GET / HTTP/1.1\r\n"
+                "Host: origin\r\n"
+                "Connection: keep-alive\r\n\r\n"),
+  };
+
+  MockRead data_reads[] = {
+      // The initial NTLM response.
+      MockRead(ASYNC, 1,
+               "HTTP/1.1 407 Access Denied\r\n"
+               "Content-Length: 0\r\n"
+               "Proxy-Authenticate: NTLM\r\n\r\n"),
+
+      // The NTLM challenge message.
+      MockRead(ASYNC, 3, challenge_read),
+
+      // The tunnel is established.
+      MockRead(ASYNC, 5, "HTTP/1.1 200 Connected\r\n\r\n"),
+
+      MockRead(ASYNC, 7,
+               "HTTP/1.1 200 OK\r\n"
+               "Content-Type: text/html; charset=utf-8\r\n"
+               "Content-Length: 13\r\n\r\n"),
+      MockRead(ASYNC, 8, "Hello World\r\n"),
+  };
+
+  SequencedSocketData data(data_reads, data_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  // The connection to the proxy presents a real certificate. Despite that, the
+  // NTLM proxy auth handler does not derive channel bindings from it.
+  SSLSocketDataProvider proxy_ssl(ASYNC, OK);
+  proxy_ssl.ssl_info.cert =
+      ImportCertFromFile(GetTestCertsDirectory(), "ok_cert.pem");
+  ASSERT_TRUE(proxy_ssl.ssl_info.cert);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&proxy_ssl);
+
+  // The tunneled connection to the origin.
+  SSLSocketDataProvider origin_ssl(ASYNC, OK);
+  session_deps_.socket_factory->AddSSLSocketDataProvider(&origin_ssl);
+
+  TestCompletionCallback callback;
+  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
+
+  // The proxy responds with an NTLM authentication request.
+  int rv = callback.GetResult(
+      trans.Start(&request, callback.callback(), NetLogWithSource()));
+  EXPECT_THAT(rv, IsOk());
+  EXPECT_FALSE(trans.IsReadyToRestartForAuth());
+  const HttpResponseInfo* response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_TRUE(CheckNTLMProxyAuth(response->auth_challenge, "https://server"));
+
+  // Supply credentials. The negotiate message is sent, and the proxy responds
+  // with the challenge message.
+  rv = callback.GetResult(trans.RestartWithAuth(
+      AuthCredentials(ntlm::test::kDomainUserCombined, ntlm::test::kPassword),
+      callback.callback()));
+  EXPECT_THAT(rv, IsOk());
+  EXPECT_TRUE(trans.IsReadyToRestartForAuth());
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  EXPECT_FALSE(response->auth_challenge.has_value());
+
+  // Send the authenticate message and establish the tunnel.
+  rv = callback.GetResult(
+      trans.RestartWithAuth(AuthCredentials(), callback.callback()));
+  EXPECT_THAT(rv, IsOk());
+  response = trans.GetResponseInfo();
+  ASSERT_TRUE(response);
+  ASSERT_TRUE(response->headers);
+  EXPECT_EQ(200, response->headers->response_code());
+
+  std::string response_data;
+  EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
+  EXPECT_EQ("Hello World\r\n", response_data);
+
+  // Consuming every write asserts that the token delivered to the proxy was
+  // kExpectedAuthenticateMsgEmptyChannelBindingsV2, whose channel binding
+  // AvPair is all zeroes, even though the proxy connection above presented a
+  // certificate.
+  EXPECT_TRUE(data.AllReadDataConsumed());
+  EXPECT_TRUE(data.AllWriteDataConsumed());
+}
+
 #endif  // NTLM_PORTABLE
 
 // Test reading a server response which has only headers, and no body.
@@ -12519,7 +14866,7 @@ TEST_P(HttpNetworkTransactionTest, LargeHeadersNoBody) {
 
   MockRead data_reads[] = {
       MockRead("HTTP/1.0 200 OK\r\n"),
-      MockRead(ASYNC, large_headers_string.data(), large_headers_string.size()),
+      MockRead(ASYNC, large_headers_string),
       MockRead("\r\nBODY"),
       MockRead(SYNCHRONOUS, OK),
   };
@@ -12901,223 +15248,6 @@ TEST_P(HttpNetworkTransactionTest, CloseConnectionOnDestruction) {
   }
 }
 
-// Grab a socket, use it, and put it back into the pool. Then, make
-// low memory notification and ensure the socket pool is flushed.
-TEST_P(HttpNetworkTransactionTest, FlushSocketPoolOnLowMemoryNotifications) {
-  HttpRequestInfo request;
-  request.method = "GET";
-  request.url = GURL("http://www.example.org/");
-  request.load_flags = 0;
-  request.traffic_annotation =
-      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
-
-  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
-
-  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
-
-  MockRead data_reads[] = {
-      // A part of the response body is received with the response headers.
-      MockRead("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhel"),
-      // The rest of the response body is received in two parts.
-      MockRead("lo"),
-      MockRead(" world"),
-      MockRead("junk"),  // Should not be read!!
-      MockRead(SYNCHRONOUS, OK),
-  };
-
-  StaticSocketDataProvider data(data_reads, base::span<MockWrite>());
-  session_deps_.socket_factory->AddSocketDataProvider(&data);
-
-  TestCompletionCallback callback;
-
-  int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
-  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
-  EXPECT_THAT(callback.GetResult(rv), IsOk());
-
-  const HttpResponseInfo* response = trans.GetResponseInfo();
-  ASSERT_TRUE(response);
-  EXPECT_TRUE(response->headers);
-  std::string status_line = response->headers->GetStatusLine();
-  EXPECT_EQ("HTTP/1.1 200 OK", status_line);
-
-  // Make memory critical notification and ensure the transaction still has been
-  // operating right.
-  base::MemoryPressureListener::NotifyMemoryPressure(
-      base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL);
-  base::RunLoop().RunUntilIdle();
-
-  // Socket should not be flushed as long as it is not idle.
-  EXPECT_EQ(0, GetIdleSocketCountInTransportSocketPool(session.get()));
-
-  std::string response_data;
-  rv = ReadTransaction(&trans, &response_data);
-  EXPECT_THAT(rv, IsOk());
-  EXPECT_EQ("hello world", response_data);
-
-  // Empty the current queue.  This is necessary because idle sockets are
-  // added to the connection pool asynchronously with a PostTask.
-  base::RunLoop().RunUntilIdle();
-
-  // We now check to make sure the socket was added back to the pool.
-  EXPECT_EQ(1, GetIdleSocketCountInTransportSocketPool(session.get()));
-
-  // Idle sockets should be flushed now.
-  base::MemoryPressureListener::NotifyMemoryPressure(
-      base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL);
-  base::RunLoop().RunUntilIdle();
-
-  EXPECT_EQ(0, GetIdleSocketCountInTransportSocketPool(session.get()));
-}
-
-// Disable idle socket closing on memory pressure.
-// Grab a socket, use it, and put it back into the pool. Then, make
-// low memory notification and ensure the socket pool is NOT flushed.
-TEST_P(HttpNetworkTransactionTest, NoFlushSocketPoolOnLowMemoryNotifications) {
-  HttpRequestInfo request;
-  request.method = "GET";
-  request.url = GURL("http://www.example.org/");
-  request.load_flags = 0;
-  request.traffic_annotation =
-      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
-
-  // Disable idle socket closing on memory pressure.
-  session_deps_.disable_idle_sockets_close_on_memory_pressure = true;
-  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
-
-  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
-
-  MockRead data_reads[] = {
-      // A part of the response body is received with the response headers.
-      MockRead("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhel"),
-      // The rest of the response body is received in two parts.
-      MockRead("lo"),
-      MockRead(" world"),
-      MockRead("junk"),  // Should not be read!!
-      MockRead(SYNCHRONOUS, OK),
-  };
-
-  StaticSocketDataProvider data(data_reads, base::span<MockWrite>());
-  session_deps_.socket_factory->AddSocketDataProvider(&data);
-
-  TestCompletionCallback callback;
-
-  int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
-  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
-  EXPECT_THAT(callback.GetResult(rv), IsOk());
-
-  const HttpResponseInfo* response = trans.GetResponseInfo();
-  ASSERT_TRUE(response);
-  EXPECT_TRUE(response->headers);
-  std::string status_line = response->headers->GetStatusLine();
-  EXPECT_EQ("HTTP/1.1 200 OK", status_line);
-
-  // Make memory critical notification and ensure the transaction still has been
-  // operating right.
-  base::MemoryPressureListener::NotifyMemoryPressure(
-      base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL);
-  base::RunLoop().RunUntilIdle();
-
-  // Socket should not be flushed as long as it is not idle.
-  EXPECT_EQ(0, GetIdleSocketCountInTransportSocketPool(session.get()));
-
-  std::string response_data;
-  rv = ReadTransaction(&trans, &response_data);
-  EXPECT_THAT(rv, IsOk());
-  EXPECT_EQ("hello world", response_data);
-
-  // Empty the current queue.  This is necessary because idle sockets are
-  // added to the connection pool asynchronously with a PostTask.
-  base::RunLoop().RunUntilIdle();
-
-  // We now check to make sure the socket was added back to the pool.
-  EXPECT_EQ(1, GetIdleSocketCountInTransportSocketPool(session.get()));
-
-  // Idle sockets should NOT be flushed on moderate memory pressure.
-  base::MemoryPressureListener::NotifyMemoryPressure(
-      base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_MODERATE);
-  base::RunLoop().RunUntilIdle();
-
-  EXPECT_EQ(1, GetIdleSocketCountInTransportSocketPool(session.get()));
-
-  // Idle sockets should NOT be flushed on critical memory pressure.
-  base::MemoryPressureListener::NotifyMemoryPressure(
-      base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL);
-  base::RunLoop().RunUntilIdle();
-
-  EXPECT_EQ(1, GetIdleSocketCountInTransportSocketPool(session.get()));
-}
-
-// Grab an SSL socket, use it, and put it back into the pool. Then, make
-// low memory notification and ensure the socket pool is flushed.
-TEST_P(HttpNetworkTransactionTest, FlushSSLSocketPoolOnLowMemoryNotifications) {
-  HttpRequestInfo request;
-  request.method = "GET";
-  request.url = GURL("https://www.example.org/");
-  request.load_flags = 0;
-  request.traffic_annotation =
-      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
-
-  MockWrite data_writes[] = {
-      MockWrite("GET / HTTP/1.1\r\n"
-                "Host: www.example.org\r\n"
-                "Connection: keep-alive\r\n\r\n"),
-  };
-
-  MockRead data_reads[] = {
-      MockRead("HTTP/1.1 200 OK\r\n"), MockRead("Content-Length: 11\r\n\r\n"),
-      MockRead("hello world"), MockRead(ASYNC, ERR_CONNECTION_CLOSED)};
-
-  SSLSocketDataProvider ssl(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
-
-  StaticSocketDataProvider data(data_reads, data_writes);
-  session_deps_.socket_factory->AddSocketDataProvider(&data);
-
-  TestCompletionCallback callback;
-
-  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
-  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
-
-  EXPECT_EQ(0, GetIdleSocketCountInTransportSocketPool(session.get()));
-  int rv = trans.Start(&request, callback.callback(), NetLogWithSource());
-
-  EXPECT_THAT(callback.GetResult(rv), IsOk());
-
-  const HttpResponseInfo* response = trans.GetResponseInfo();
-  ASSERT_TRUE(response);
-  ASSERT_TRUE(response->headers);
-  EXPECT_EQ("HTTP/1.1 200 OK", response->headers->GetStatusLine());
-
-  // Make memory critical notification and ensure the transaction still has been
-  // operating right.
-  base::MemoryPressureListener::NotifyMemoryPressure(
-      base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL);
-  base::RunLoop().RunUntilIdle();
-
-  EXPECT_EQ(0, GetIdleSocketCountInTransportSocketPool(session.get()));
-
-  std::string response_data;
-  rv = ReadTransaction(&trans, &response_data);
-  EXPECT_THAT(rv, IsOk());
-  EXPECT_EQ("hello world", response_data);
-
-  // Empty the current queue.  This is necessary because idle sockets are
-  // added to the connection pool asynchronously with a PostTask.
-  base::RunLoop().RunUntilIdle();
-
-  // We now check to make sure the socket was added back to the pool.
-  EXPECT_EQ(1, GetIdleSocketCountInTransportSocketPool(session.get()));
-
-  // Make memory notification once again and ensure idle socket is closed.
-  base::MemoryPressureListener::NotifyMemoryPressure(
-      base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL);
-  base::RunLoop().RunUntilIdle();
-
-  EXPECT_EQ(0, GetIdleSocketCountInTransportSocketPool(session.get()));
-}
-
 // Make sure that we recycle a socket after a zero-length response.
 // http://crbug.com/9880
 TEST_P(HttpNetworkTransactionTest, RecycleSocketAfterZeroContentLength) {
@@ -13184,7 +15314,7 @@ TEST_P(HttpNetworkTransactionTest, ResendRequestOnWriteBodyError) {
       base::byte_span_from_cstring("foo")));
   ElementsUploadDataStream upload_data_stream(std::move(element_readers), 0);
 
-  HttpRequestInfo request[2];
+  std::array<HttpRequestInfo, 2> request;
   // Transaction 1: a GET request that succeeds.  The socket is recycled
   // after use.
   request[0].method = "GET";
@@ -13241,7 +15371,8 @@ TEST_P(HttpNetworkTransactionTest, ResendRequestOnWriteBodyError) {
   session_deps_.socket_factory->AddSocketDataProvider(&data1);
   session_deps_.socket_factory->AddSocketDataProvider(&data2);
 
-  const char* const kExpectedResponseData[] = {"hello world", "welcome"};
+  const auto kExpectedResponseData =
+      std::to_array<const char*>({"hello world", "welcome"});
 
   for (int i = 0; i < 2; ++i) {
     HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
@@ -13265,6 +15396,11 @@ TEST_P(HttpNetworkTransactionTest, ResendRequestOnWriteBodyError) {
     EXPECT_THAT(rv, IsOk());
     EXPECT_EQ(kExpectedResponseData[i], response_data);
   }
+
+  // We expect 2 completions: 1 for transaction 1 (GET) and 1 for the first
+  // attempt of transaction 2 (POST). The second attempt of transaction 2
+  // (the retry) is skipped from metrics logging as it is a retry.
+  histogram_tester_.ExpectTotalCount(kStreamRequestH3SuccessHistogram, 2);
 }
 
 // Test the request-challenge-retry sequence for basic auth when there is
@@ -13283,7 +15419,7 @@ TEST_P(HttpNetworkTransactionTest, AuthIdentityInURL) {
 
   // The password contains an escaped character -- for this test to pass it
   // will need to be unescaped by HttpNetworkTransaction.
-  EXPECT_EQ("b%40r", request.url.password());
+  EXPECT_EQ("b%40r", request.url.GetPassword());
 
   MockWrite data_writes1[] = {
       MockWrite("GET / HTTP/1.1\r\n"
@@ -13338,7 +15474,7 @@ TEST_P(HttpNetworkTransactionTest, AuthIdentityInURL) {
   // There is no challenge info, since the identity in URL worked.
   EXPECT_FALSE(response->auth_challenge.has_value());
 
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 
   // Empty the current queue.
   base::RunLoop().RunUntilIdle();
@@ -13445,7 +15581,7 @@ TEST_P(HttpNetworkTransactionTest, WrongAuthIdentityInURL) {
   // There is no challenge info, since the identity worked.
   EXPECT_FALSE(response->auth_challenge.has_value());
 
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 
   // Empty the current queue.
   base::RunLoop().RunUntilIdle();
@@ -13522,7 +15658,7 @@ TEST_P(HttpNetworkTransactionTest, AuthIdentityInURLSuppressed) {
 
   // There is no challenge info, since the identity worked.
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 
   // Empty the current queue.
   base::RunLoop().RunUntilIdle();
@@ -13599,7 +15735,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthCacheAndPreauth) {
     response = trans.GetResponseInfo();
     ASSERT_TRUE(response);
     EXPECT_FALSE(response->auth_challenge.has_value());
-    EXPECT_EQ(100, response->headers->GetContentLength());
+    EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   }
 
   // ------------------------------------------------------------------------
@@ -13682,7 +15818,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthCacheAndPreauth) {
     response = trans.GetResponseInfo();
     ASSERT_TRUE(response);
     EXPECT_FALSE(response->auth_challenge.has_value());
-    EXPECT_EQ(100, response->headers->GetContentLength());
+    EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   }
 
   // ------------------------------------------------------------------------
@@ -13729,7 +15865,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthCacheAndPreauth) {
     ASSERT_TRUE(response);
 
     EXPECT_FALSE(response->auth_challenge.has_value());
-    EXPECT_EQ(100, response->headers->GetContentLength());
+    EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   }
 
   // ------------------------------------------------------------------------
@@ -13797,7 +15933,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthCacheAndPreauth) {
     const HttpResponseInfo* response = trans.GetResponseInfo();
     ASSERT_TRUE(response);
     EXPECT_FALSE(response->auth_challenge.has_value());
-    EXPECT_EQ(100, response->headers->GetContentLength());
+    EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   }
 
   // ------------------------------------------------------------------------
@@ -13897,7 +16033,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthCacheAndPreauth) {
     response = trans.GetResponseInfo();
     ASSERT_TRUE(response);
     EXPECT_FALSE(response->auth_challenge.has_value());
-    EXPECT_EQ(100, response->headers->GetContentLength());
+    EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   }
 }
 
@@ -13982,6 +16118,7 @@ TEST_P(HttpNetworkTransactionTest, DigestPreAuthNonceCount) {
 
     response = trans.GetResponseInfo();
     ASSERT_TRUE(response);
+    EXPECT_TRUE(response->did_use_server_http_auth);
     EXPECT_FALSE(response->auth_challenge.has_value());
   }
 
@@ -14118,7 +16255,7 @@ TEST_P(HttpNetworkTransactionTest, HTTPSBadCertificate) {
   const HttpResponseInfo* response = trans.GetResponseInfo();
 
   ASSERT_TRUE(response);
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 }
 
 // Test HTTPS connections to a site with a bad certificate, going through a
@@ -14195,7 +16332,7 @@ TEST_P(HttpNetworkTransactionTest, HTTPSBadCertificateViaProxy) {
     const HttpResponseInfo* response = trans.GetResponseInfo();
 
     ASSERT_TRUE(response);
-    EXPECT_EQ(100, response->headers->GetContentLength());
+    EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   }
 }
 
@@ -14256,7 +16393,7 @@ TEST_P(HttpNetworkTransactionTest, HTTPSViaHttpsProxy) {
   EXPECT_TRUE(response->proxy_chain.GetProxyServer(0).is_https());
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
 
   LoadTimingInfo load_timing_info;
@@ -14444,7 +16581,8 @@ TEST_P(HttpNetworkTransactionTest, RedirectOfHttpsConnectViaSpdyProxy) {
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
   spdy::SpdySerializedFrame conn(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
   spdy::SpdySerializedFrame goaway(
       spdy_util_.ConstructSpdyRstStream(1, spdy::ERROR_CODE_CANCEL));
@@ -14453,12 +16591,12 @@ TEST_P(HttpNetworkTransactionTest, RedirectOfHttpsConnectViaSpdyProxy) {
       CreateMockWrite(goaway, 3, SYNCHRONOUS),
   };
 
-  static const char* const kExtraHeaders[] = {
+  static const std::string_view kExtraHeaders[] = {
       "location",
       "http://login.example.com/",
   };
-  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyReplyError(
-      "302", kExtraHeaders, std::size(kExtraHeaders) / 2, 1));
+  spdy::SpdySerializedFrame resp(
+      spdy_util_.ConstructSpdyReplyError("302", kExtraHeaders, 1));
   MockRead data_reads[] = {
       // Pause on first read.
       MockRead(ASYNC, ERR_IO_PENDING, 1), CreateMockRead(resp, 2),
@@ -14467,7 +16605,7 @@ TEST_P(HttpNetworkTransactionTest, RedirectOfHttpsConnectViaSpdyProxy) {
 
   SequencedSocketData data(MockConnect(ASYNC, OK), data_reads, data_writes);
   SSLSocketDataProvider proxy_ssl(ASYNC, OK);  // SSL to the proxy
-  proxy_ssl.next_proto = kProtoHTTP2;
+  proxy_ssl.next_proto = NextProto::kProtoHTTP2;
 
   session_deps_.socket_factory->AddSocketDataProvider(&data);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&proxy_ssl);
@@ -14556,7 +16694,8 @@ TEST_P(HttpNetworkTransactionTest, ErrorResponseToHttpsConnectViaSpdyProxy) {
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
   spdy::SpdySerializedFrame conn(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
   spdy::SpdySerializedFrame rst(
       spdy_util_.ConstructSpdyRstStream(1, spdy::ERROR_CODE_CANCEL));
@@ -14565,12 +16704,12 @@ TEST_P(HttpNetworkTransactionTest, ErrorResponseToHttpsConnectViaSpdyProxy) {
       CreateMockWrite(rst, 3),
   };
 
-  static const char* const kExtraHeaders[] = {
+  static const std::string_view kExtraHeaders[] = {
       "location",
       "http://login.example.com/",
   };
-  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyReplyError(
-      "404", kExtraHeaders, std::size(kExtraHeaders) / 2, 1));
+  spdy::SpdySerializedFrame resp(
+      spdy_util_.ConstructSpdyReplyError("404", kExtraHeaders, 1));
   spdy::SpdySerializedFrame body(
       spdy_util_.ConstructSpdyDataFrame(1, "The host does not exist", true));
   MockRead data_reads[] = {
@@ -14580,7 +16719,7 @@ TEST_P(HttpNetworkTransactionTest, ErrorResponseToHttpsConnectViaSpdyProxy) {
 
   SequencedSocketData data(data_reads, data_writes);
   SSLSocketDataProvider proxy_ssl(ASYNC, OK);  // SSL to the proxy
-  proxy_ssl.next_proto = kProtoHTTP2;
+  proxy_ssl.next_proto = NextProto::kProtoHTTP2;
 
   session_deps_.socket_factory->AddSocketDataProvider(&data);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&proxy_ssl);
@@ -14620,7 +16759,8 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthSpdyProxy) {
 
   // Since we have proxy, should try to establish tunnel.
   spdy::SpdySerializedFrame req(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
   spdy::SpdySerializedFrame rst(
       spdy_util_.ConstructSpdyRstStream(1, spdy::ERROR_CODE_CANCEL));
@@ -14628,17 +16768,16 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthSpdyProxy) {
 
   // After calling trans.RestartWithAuth(), this is the request we should
   // be issuing -- the final header line contains the credentials.
-  const char* const kAuthCredentials[] = {
+  const std::string_view kAuthCredentials[] = {
       "user-agent",
       "test-ua",
       "proxy-authorization",
       "Basic Zm9vOmJhcg==",
   };
   spdy::SpdySerializedFrame connect2(spdy_util_.ConstructSpdyConnect(
-      kAuthCredentials, std::size(kAuthCredentials) / 2, 3,
-      HttpProxyConnectJob::kH2QuicTunnelPriority,
+      kAuthCredentials, 3, HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("www.example.org", 443)));
-  // fetch https://www.example.org/ via HTTP
+  // Fetch https://www.example.org/ via HTTP/1.x.
   const char kGet[] =
       "GET / HTTP/1.1\r\n"
       "Host: www.example.org\r\n"
@@ -14656,15 +16795,15 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthSpdyProxy) {
   // The proxy responds to the connect with a 407, using a persistent
   // connection.
   const char kAuthStatus[] = "407";
-  const char* const kAuthChallenge[] = {
+  const std::string_view kAuthChallenge[] = {
       "proxy-authenticate",
       "Basic realm=\"MyRealm1\"",
   };
-  spdy::SpdySerializedFrame conn_auth_resp(spdy_util_.ConstructSpdyReplyError(
-      kAuthStatus, kAuthChallenge, std::size(kAuthChallenge) / 2, 1));
+  spdy::SpdySerializedFrame conn_auth_resp(
+      spdy_util_.ConstructSpdyReplyError(kAuthStatus, kAuthChallenge, 1));
 
-  spdy::SpdySerializedFrame conn_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame conn_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   const char kResp[] =
       "HTTP/1.1 200 OK\r\n"
       "Content-Length: 5\r\n\r\n";
@@ -14685,7 +16824,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthSpdyProxy) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
   // Negotiate SPDY to the proxy
   SSLSocketDataProvider proxy(ASYNC, OK);
-  proxy.next_proto = kProtoHTTP2;
+  proxy.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&proxy);
   // Vanilla SSL to the server
   SSLSocketDataProvider server(ASYNC, OK);
@@ -14733,7 +16872,7 @@ TEST_P(HttpNetworkTransactionTest, BasicAuthSpdyProxy) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(5, response->headers->GetContentLength());
+  EXPECT_EQ(5u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
 
   // The password prompt info should not be set.
@@ -14826,7 +16965,7 @@ TEST_P(HttpNetworkTransactionTest, HTTPSBadCertificateViaHttpsProxy) {
   const HttpResponseInfo* response = trans.GetResponseInfo();
 
   ASSERT_TRUE(response);
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 }
 
 TEST_P(HttpNetworkTransactionTest, BuildRequest_UserAgent) {
@@ -14914,7 +17053,7 @@ TEST_P(HttpNetworkTransactionTest, BuildRequest_UserAgentOverTunnel) {
             setting_user_agent);
       }
       MockWrite data_writes[] = {
-          MockWrite(expected_request.c_str()),
+          MockWrite(expected_request),
       };
       MockRead data_reads[] = {
           // Return an error, so the transaction stops here (this test isn't
@@ -15206,7 +17345,8 @@ TEST_P(HttpNetworkTransactionTest, BuildRequest_ExtraHeadersStripped) {
   HttpRequestInfo request;
   request.method = "GET";
   request.url = GURL("http://www.example.org/");
-  request.extra_headers.SetHeader("referer", "www.foo.com");
+  request.extra_headers.SetHeader(net::HttpRequestHeaders::kReferer,
+                                  "www.foo.com");
   request.extra_headers.SetHeader("hEllo", "Kitty");
   request.extra_headers.SetHeader("FoO", "bar");
   request.traffic_annotation =
@@ -15219,7 +17359,7 @@ TEST_P(HttpNetworkTransactionTest, BuildRequest_ExtraHeadersStripped) {
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"
-                "referer: www.foo.com\r\n"
+                "Referer: www.foo.com\r\n"
                 "hEllo: Kitty\r\n"
                 "FoO: bar\r\n\r\n"),
   };
@@ -15262,14 +17402,13 @@ TEST_P(HttpNetworkTransactionTest, SOCKS4_HTTP_GET) {
   char write_buffer[] = {0x04, 0x01, 0x00, 0x50, 127, 0, 0, 1, 0};
   char read_buffer[] = {0x00, 0x5A, 0x00, 0x00, 0, 0, 0, 0};
 
-  MockWrite data_writes[] = {
-      MockWrite(ASYNC, write_buffer, std::size(write_buffer)),
-      MockWrite("GET / HTTP/1.1\r\n"
-                "Host: www.example.org\r\n"
-                "Connection: keep-alive\r\n\r\n")};
+  MockWrite data_writes[] = {MockWrite(ASYNC, base::as_byte_span(write_buffer)),
+                             MockWrite("GET / HTTP/1.1\r\n"
+                                       "Host: www.example.org\r\n"
+                                       "Connection: keep-alive\r\n\r\n")};
 
   MockRead data_reads[] = {
-      MockRead(ASYNC, read_buffer, std::size(read_buffer)),
+      MockRead(ASYNC, base::as_byte_span(read_buffer)),
       MockRead("HTTP/1.0 200 OK\r\n"),
       MockRead("Content-Type: text/html; charset=iso-8859-1\r\n\r\n"),
       MockRead("Payload"), MockRead(SYNCHRONOUS, OK)};
@@ -15317,20 +17456,17 @@ TEST_P(HttpNetworkTransactionTest, SOCKS4_SSL_GET) {
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
   HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
 
-  unsigned char write_buffer[] = {0x04, 0x01, 0x01, 0xBB, 127, 0, 0, 1, 0};
-  unsigned char read_buffer[] = {0x00, 0x5A, 0x00, 0x00, 0, 0, 0, 0};
+  const unsigned char write_buffer[] = {0x04, 0x01, 0x01, 0xBB, 127,
+                                        0,    0,    1,    0};
+  const unsigned char read_buffer[] = {0x00, 0x5A, 0x00, 0x00, 0, 0, 0, 0};
 
-  MockWrite data_writes[] = {
-      MockWrite(ASYNC, reinterpret_cast<char*>(write_buffer),
-                std::size(write_buffer)),
-      MockWrite("GET / HTTP/1.1\r\n"
-                "Host: www.example.org\r\n"
-                "Connection: keep-alive\r\n\r\n")};
+  MockWrite data_writes[] = {MockWrite(ASYNC, base::span(write_buffer)),
+                             MockWrite("GET / HTTP/1.1\r\n"
+                                       "Host: www.example.org\r\n"
+                                       "Connection: keep-alive\r\n\r\n")};
 
   MockRead data_reads[] = {
-      MockRead(ASYNC, reinterpret_cast<char*>(read_buffer),
-               std::size(read_buffer)),
-      MockRead("HTTP/1.0 200 OK\r\n"),
+      MockRead(ASYNC, base::span(read_buffer)), MockRead("HTTP/1.0 200 OK\r\n"),
       MockRead("Content-Type: text/html; charset=iso-8859-1\r\n\r\n"),
       MockRead("Payload"), MockRead(SYNCHRONOUS, OK)};
 
@@ -15380,18 +17516,16 @@ TEST_P(HttpNetworkTransactionTest, SOCKS4_HTTP_GET_no_PAC) {
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
   HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
 
-  char write_buffer[] = {0x04, 0x01, 0x00, 0x50, 127, 0, 0, 1, 0};
-  char read_buffer[] = {0x00, 0x5A, 0x00, 0x00, 0, 0, 0, 0};
+  const char write_buffer[] = {0x04, 0x01, 0x00, 0x50, 127, 0, 0, 1, 0};
+  const char read_buffer[] = {0x00, 0x5A, 0x00, 0x00, 0, 0, 0, 0};
 
-  MockWrite data_writes[] = {
-      MockWrite(ASYNC, write_buffer, std::size(write_buffer)),
-      MockWrite("GET / HTTP/1.1\r\n"
-                "Host: www.example.org\r\n"
-                "Connection: keep-alive\r\n\r\n")};
+  MockWrite data_writes[] = {MockWrite(ASYNC, base::span(write_buffer)),
+                             MockWrite("GET / HTTP/1.1\r\n"
+                                       "Host: www.example.org\r\n"
+                                       "Connection: keep-alive\r\n\r\n")};
 
   MockRead data_reads[] = {
-      MockRead(ASYNC, read_buffer, std::size(read_buffer)),
-      MockRead("HTTP/1.0 200 OK\r\n"),
+      MockRead(ASYNC, base::span(read_buffer)), MockRead("HTTP/1.0 200 OK\r\n"),
       MockRead("Content-Type: text/html; charset=iso-8859-1\r\n\r\n"),
       MockRead("Payload"), MockRead(SYNCHRONOUS, OK)};
 
@@ -15447,16 +17581,15 @@ TEST_P(HttpNetworkTransactionTest, SOCKS5_HTTP_GET) {
   };
 
   MockWrite data_writes[] = {
-      MockWrite(ASYNC, kSOCKS5GreetRequest, kSOCKS5GreetRequestLength),
-      MockWrite(ASYNC, kSOCKS5ExampleOkRequest,
-                std::size(kSOCKS5ExampleOkRequest)),
+      MockWrite(ASYNC, kSOCKS5GreetRequest),
+      MockWrite(ASYNC, base::as_byte_span(kSOCKS5ExampleOkRequest)),
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n\r\n")};
 
   MockRead data_reads[] = {
-      MockRead(ASYNC, kSOCKS5GreetResponse, kSOCKS5GreetResponseLength),
-      MockRead(ASYNC, kSOCKS5OkResponse, kSOCKS5OkResponseLength),
+      MockRead(ASYNC, kSOCKS5GreetResponse),
+      MockRead(ASYNC, kSOCKS5OkResponse),
       MockRead("HTTP/1.0 200 OK\r\n"),
       MockRead("Content-Type: text/html; charset=iso-8859-1\r\n\r\n"),
       MockRead("Payload"),
@@ -15520,16 +17653,15 @@ TEST_P(HttpNetworkTransactionTest, SOCKS5_SSL_GET) {
                                        0,    0,    0,    0x00, 0x00};
 
   MockWrite data_writes[] = {
-      MockWrite(ASYNC, kSOCKS5GreetRequest, kSOCKS5GreetRequestLength),
-      MockWrite(ASYNC, reinterpret_cast<const char*>(kSOCKS5ExampleOkRequest),
-                std::size(kSOCKS5ExampleOkRequest)),
+      MockWrite(ASYNC, kSOCKS5GreetRequest),
+      MockWrite(ASYNC, base::as_byte_span(kSOCKS5ExampleOkRequest)),
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n\r\n")};
 
   MockRead data_reads[] = {
-      MockRead(ASYNC, kSOCKS5GreetResponse, kSOCKS5GreetResponseLength),
-      MockRead(ASYNC, kSOCKS5SslOkResponse, std::size(kSOCKS5SslOkResponse)),
+      MockRead(ASYNC, kSOCKS5GreetResponse),
+      MockRead(ASYNC, base::as_byte_span(kSOCKS5SslOkResponse)),
       MockRead("HTTP/1.0 200 OK\r\n"),
       MockRead("Content-Type: text/html; charset=iso-8859-1\r\n\r\n"),
       MockRead("Payload"),
@@ -15584,7 +17716,7 @@ std::unique_ptr<HttpNetworkSession> SetupSessionForGroupIdTests(
 
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
-  AlternativeService alternative_service(kProtoHTTP2, "", 444);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2, "", 444);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort("https", "host.with.alternate", 443),
@@ -15639,12 +17771,14 @@ TEST_P(HttpNetworkTransactionTest, GroupIdOrHttpStreamKeyForDirectConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpScheme, "www.example.org", 80),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(
               url::SchemeHostPort(url::kHttpScheme, "www.example.org", 80),
               PrivacyMode::PRIVACY_MODE_DISABLED, SocketTag(),
               NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
-              /*disable_cert_network_fetches=*/false),
+              /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           false,
       },
       {
@@ -15653,12 +17787,14 @@ TEST_P(HttpNetworkTransactionTest, GroupIdOrHttpStreamKeyForDirectConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpScheme, "[2001:1418:13:1::25]", 80),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(
               url::SchemeHostPort(url::kHttpScheme, "[2001:1418:13:1::25]", 80),
               PrivacyMode::PRIVACY_MODE_DISABLED, SocketTag(),
               NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
-              /*disable_cert_network_fetches=*/false),
+              /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           false,
       },
 
@@ -15669,12 +17805,14 @@ TEST_P(HttpNetworkTransactionTest, GroupIdOrHttpStreamKeyForDirectConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpsScheme, "www.example.org", 443),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(
               url::SchemeHostPort(url::kHttpsScheme, "www.example.org", 443),
               PrivacyMode::PRIVACY_MODE_DISABLED, SocketTag(),
               NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
-              /*disable_cert_network_fetches=*/false),
+              /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           true,
       },
       {
@@ -15684,12 +17822,14 @@ TEST_P(HttpNetworkTransactionTest, GroupIdOrHttpStreamKeyForDirectConnections) {
               url::SchemeHostPort(url::kHttpsScheme, "[2001:1418:13:1::25]",
                                   443),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(url::SchemeHostPort(url::kHttpsScheme,
                                             "[2001:1418:13:1::25]", 443),
                         PrivacyMode::PRIVACY_MODE_DISABLED, SocketTag(),
                         NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
-                        /*disable_cert_network_fetches=*/false),
+                        /*disable_cert_network_fetches=*/false,
+                        handles::kInvalidNetworkHandle),
           true,
       },
       {
@@ -15699,12 +17839,14 @@ TEST_P(HttpNetworkTransactionTest, GroupIdOrHttpStreamKeyForDirectConnections) {
               url::SchemeHostPort(url::kHttpsScheme, "host.with.alternate",
                                   443),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(url::SchemeHostPort(url::kHttpsScheme,
                                             "host.with.alternate", 443),
                         PrivacyMode::PRIVACY_MODE_DISABLED, SocketTag(),
                         NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
-                        /*disable_cert_network_fetches=*/false),
+                        /*disable_cert_network_fetches=*/false,
+                        handles::kInvalidNetworkHandle),
           true,
       },
   };
@@ -15766,7 +17908,8 @@ TEST_P(HttpNetworkTransactionTest, GroupIdForHTTPProxyConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpScheme, "www.example.org", 80),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(),  // unused
           false,
       },
@@ -15778,7 +17921,8 @@ TEST_P(HttpNetworkTransactionTest, GroupIdForHTTPProxyConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpsScheme, "www.example.org", 443),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(),  // unused
           true,
       },
@@ -15790,7 +17934,8 @@ TEST_P(HttpNetworkTransactionTest, GroupIdForHTTPProxyConnections) {
               url::SchemeHostPort(url::kHttpsScheme, "host.with.alternate",
                                   443),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(),  // unused
           true,
       },
@@ -15829,7 +17974,8 @@ TEST_P(HttpNetworkTransactionTest, GroupIdForSOCKSConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpScheme, "www.example.org", 80),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(),  // unused
           false,
       },
@@ -15839,7 +17985,8 @@ TEST_P(HttpNetworkTransactionTest, GroupIdForSOCKSConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpScheme, "www.example.org", 80),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(),  // unused
           false,
       },
@@ -15851,7 +17998,8 @@ TEST_P(HttpNetworkTransactionTest, GroupIdForSOCKSConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpsScheme, "www.example.org", 443),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(),  // unused
           true,
       },
@@ -15861,7 +18009,8 @@ TEST_P(HttpNetworkTransactionTest, GroupIdForSOCKSConnections) {
           ClientSocketPool::GroupId(
               url::SchemeHostPort(url::kHttpsScheme, "www.example.org", 443),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(),  // unused
           true,
       },
@@ -15873,7 +18022,8 @@ TEST_P(HttpNetworkTransactionTest, GroupIdForSOCKSConnections) {
               url::SchemeHostPort(url::kHttpsScheme, "host.with.alternate",
                                   443),
               PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false),
+              SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+              handles::kInvalidNetworkHandle),
           HttpStreamKey(),  // unused
           true,
       },
@@ -16080,7 +18230,7 @@ TEST_P(HttpNetworkTransactionTest, DrainResetOK) {
   response = trans.GetResponseInfo();
   ASSERT_TRUE(response);
   EXPECT_FALSE(response->auth_challenge.has_value());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
 }
 
 // Test HTTPS connections going through a proxy that sends extra data.
@@ -16565,15 +18715,15 @@ TEST_P(HttpNetworkTransactionTest, HonorAlternativeServiceHeader) {
       http_server_properties->GetAlternativeServiceInfos(
           test_server, NetworkAnonymizationKey());
   ASSERT_EQ(1u, alternative_service_info_vector.size());
-  AlternativeService alternative_service(kProtoHTTP2, "mail.example.org", 443);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2,
+                                         "mail.example.org", 443);
   EXPECT_EQ(alternative_service,
             alternative_service_info_vector[0].alternative_service());
 }
 
 TEST_P(HttpNetworkTransactionTest,
        HonorAlternativeServiceHeaderWithNetworkAnonymizationKey) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(
+  AddScopedFeatureList().InitAndEnableFeature(
       features::kPartitionConnectionsByNetworkIsolationKey);
   // Since HttpServerProperties caches the feature value, have to create a new
   // one.
@@ -16647,7 +18797,8 @@ TEST_P(HttpNetworkTransactionTest,
       http_server_properties->GetAlternativeServiceInfos(
           test_server, kNetworkAnonymizationKey1);
   ASSERT_EQ(1u, alternative_service_info_vector.size());
-  AlternativeService alternative_service(kProtoHTTP2, "mail.example.org", 443);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2,
+                                         "mail.example.org", 443);
   EXPECT_EQ(alternative_service,
             alternative_service_info_vector[0].alternative_service());
 
@@ -16736,7 +18887,7 @@ TEST_P(HttpNetworkTransactionTest,
   first_data.set_connect_data(mock_connect);
   session_deps_.socket_factory->AddSocketDataProvider(&first_data);
   SSLSocketDataProvider ssl_http11(ASYNC, OK);
-  ssl_http11.next_proto = kProtoHTTP11;
+  ssl_http11.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl_http11);
 
   MockRead data_reads[] = {
@@ -16751,8 +18902,8 @@ TEST_P(HttpNetworkTransactionTest,
 
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
-  AlternativeService alternative_service(kProtoHTTP2, "different.example.org",
-                                         444);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2,
+                                         "different.example.org", 444);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort(request.url), NetworkAnonymizationKey(),
@@ -16794,7 +18945,7 @@ TEST_P(HttpNetworkTransactionTest,
 
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
-  AlternativeService alternative_service(kProtoHTTP2, "", 444);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2, "", 444);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort(request.url), NetworkAnonymizationKey(),
@@ -16814,7 +18965,7 @@ TEST_P(HttpNetworkTransactionTest, ClearAlternativeServices) {
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
   url::SchemeHostPort test_server("https", "www.example.org", 443);
-  AlternativeService alternative_service(kProtoQUIC, "", 80);
+  AlternativeService alternative_service(NextProto::kProtoQUIC, "", 80);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetQuicAlternativeService(
       test_server, NetworkAnonymizationKey(), alternative_service, expiration,
@@ -16929,11 +19080,12 @@ TEST_P(HttpNetworkTransactionTest, HonorMultipleAlternativeServiceHeaders) {
           test_server, NetworkAnonymizationKey());
   ASSERT_EQ(2u, alternative_service_info_vector.size());
 
-  AlternativeService alternative_service(kProtoHTTP2, "www.example.com", 443);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2,
+                                         "www.example.com", 443);
   EXPECT_EQ(alternative_service,
             alternative_service_info_vector[0].alternative_service());
-  AlternativeService alternative_service_2(kProtoHTTP2, "www.example.org",
-                                           1234);
+  AlternativeService alternative_service_2(NextProto::kProtoHTTP2,
+                                           "www.example.org", 1234);
   EXPECT_EQ(alternative_service_2,
             alternative_service_info_vector[1].alternative_service());
 }
@@ -16942,11 +19094,10 @@ TEST_P(HttpNetworkTransactionTest, IdentifyQuicBroken) {
   url::SchemeHostPort server("https", "origin.example.org", 443);
   HostPortPair alternative("alternative.example.org", 443);
   std::string origin_url = "https://origin.example.org:443";
-  std::string alternative_url = "https://alternative.example.org:443";
 
   // Negotiate HTTP/1.1 with alternative.example.org.
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP11;
+  ssl.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   // HTTP/1.1 data for request.
@@ -16973,7 +19124,7 @@ TEST_P(HttpNetworkTransactionTest, IdentifyQuicBroken) {
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
-  AlternativeService alternative_service(kProtoQUIC, alternative);
+  AlternativeService alternative_service(NextProto::kProtoQUIC, alternative);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetQuicAlternativeService(
       server, NetworkAnonymizationKey(), alternative_service, expiration,
@@ -17003,12 +19154,10 @@ TEST_P(HttpNetworkTransactionTest, IdentifyQuicNotBroken) {
   HostPortPair alternative1("alternative1.example.org", 443);
   HostPortPair alternative2("alternative2.example.org", 443);
   std::string origin_url = "https://origin.example.org:443";
-  std::string alternative_url1 = "https://alternative1.example.org:443";
-  std::string alternative_url2 = "https://alternative2.example.org:443";
 
   // Negotiate HTTP/1.1 with alternative1.example.org.
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP11;
+  ssl.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   // HTTP/1.1 data for request.
@@ -17039,12 +19188,12 @@ TEST_P(HttpNetworkTransactionTest, IdentifyQuicNotBroken) {
   AlternativeServiceInfoVector alternative_service_info_vector;
   base::Time expiration = base::Time::Now() + base::Days(1);
 
-  AlternativeService alternative_service1(kProtoQUIC, alternative1);
+  AlternativeService alternative_service1(NextProto::kProtoQUIC, alternative1);
   alternative_service_info_vector.push_back(
       AlternativeServiceInfo::CreateQuicAlternativeServiceInfo(
           alternative_service1, expiration,
           session->context().quic_context->params()->supported_versions));
-  AlternativeService alternative_service2(kProtoQUIC, alternative2);
+  AlternativeService alternative_service2(NextProto::kProtoQUIC, alternative2);
   alternative_service_info_vector.push_back(
       AlternativeServiceInfo::CreateQuicAlternativeServiceInfo(
           alternative_service2, expiration,
@@ -17089,7 +19238,7 @@ TEST_P(HttpNetworkTransactionTest, MarkBrokenAlternateProtocolAndFallback) {
   first_data.set_connect_data(mock_connect);
   session_deps_.socket_factory->AddSocketDataProvider(&first_data);
   SSLSocketDataProvider ssl_http11(ASYNC, OK);
-  ssl_http11.next_proto = kProtoHTTP11;
+  ssl_http11.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl_http11);
 
   MockRead data_reads[] = {
@@ -17108,8 +19257,8 @@ TEST_P(HttpNetworkTransactionTest, MarkBrokenAlternateProtocolAndFallback) {
   // Port must be < 1024, or the header will be ignored (since initial port was
   // port 80 (another restricted port).
   // Port is ignored by MockConnect anyway.
-  const AlternativeService alternative_service(kProtoHTTP2, "www.example.org",
-                                               666);
+  const AlternativeService alternative_service(NextProto::kProtoHTTP2,
+                                               "www.example.org", 666);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       server, NetworkAnonymizationKey(), alternative_service, expiration);
@@ -17165,7 +19314,7 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolPortRestrictedBlocked) {
   StaticSocketDataProvider second_data(data_reads, base::span<MockWrite>());
   session_deps_.socket_factory->AddSocketDataProvider(&second_data);
   SSLSocketDataProvider ssl_http11(ASYNC, OK);
-  ssl_http11.next_proto = kProtoHTTP11;
+  ssl_http11.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl_http11);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
@@ -17173,8 +19322,8 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolPortRestrictedBlocked) {
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
   const int kUnrestrictedAlternatePort = 1024;
-  AlternativeService alternative_service(kProtoHTTP2, "www.example.org",
-                                         kUnrestrictedAlternatePort);
+  AlternativeService alternative_service(
+      NextProto::kProtoHTTP2, "www.example.org", kUnrestrictedAlternatePort);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort(restricted_port_request.url),
@@ -17216,7 +19365,7 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolPortRestrictedPermitted) {
   StaticSocketDataProvider second_data(data_reads, base::span<MockWrite>());
   session_deps_.socket_factory->AddSocketDataProvider(&second_data);
   SSLSocketDataProvider ssl_http11(ASYNC, OK);
-  ssl_http11.next_proto = kProtoHTTP11;
+  ssl_http11.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl_http11);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
@@ -17224,8 +19373,8 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolPortRestrictedPermitted) {
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
   const int kUnrestrictedAlternatePort = 1024;
-  AlternativeService alternative_service(kProtoHTTP2, "www.example.org",
-                                         kUnrestrictedAlternatePort);
+  AlternativeService alternative_service(
+      NextProto::kProtoHTTP2, "www.example.org", kUnrestrictedAlternatePort);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort(restricted_port_request.url),
@@ -17274,8 +19423,8 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolPortRestrictedAllowed) {
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
   const int kRestrictedAlternatePort = 80;
-  AlternativeService alternative_service(kProtoHTTP2, "www.example.org",
-                                         kRestrictedAlternatePort);
+  AlternativeService alternative_service(
+      NextProto::kProtoHTTP2, "www.example.org", kRestrictedAlternatePort);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort(restricted_port_request.url),
@@ -17316,7 +19465,7 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolPortUnrestrictedAllowed1) {
   StaticSocketDataProvider second_data(data_reads, base::span<MockWrite>());
   session_deps_.socket_factory->AddSocketDataProvider(&second_data);
   SSLSocketDataProvider ssl_http11(ASYNC, OK);
-  ssl_http11.next_proto = kProtoHTTP11;
+  ssl_http11.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl_http11);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
@@ -17324,8 +19473,8 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolPortUnrestrictedAllowed1) {
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
   const int kRestrictedAlternatePort = 80;
-  AlternativeService alternative_service(kProtoHTTP2, "www.example.org",
-                                         kRestrictedAlternatePort);
+  AlternativeService alternative_service(
+      NextProto::kProtoHTTP2, "www.example.org", kRestrictedAlternatePort);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort(unrestricted_port_request.url),
@@ -17374,8 +19523,8 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolPortUnrestrictedAllowed2) {
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
   const int kUnrestrictedAlternatePort = 1025;
-  AlternativeService alternative_service(kProtoHTTP2, "www.example.org",
-                                         kUnrestrictedAlternatePort);
+  AlternativeService alternative_service(
+      NextProto::kProtoHTTP2, "www.example.org", kUnrestrictedAlternatePort);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort(unrestricted_port_request.url),
@@ -17416,8 +19565,8 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolUnsafeBlocked) {
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
   const int kUnsafePort = 7;
-  AlternativeService alternative_service(kProtoHTTP2, "www.example.org",
-                                         kUnsafePort);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2,
+                                         "www.example.org", kUnsafePort);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       url::SchemeHostPort(request.url), NetworkAnonymizationKey(),
@@ -17460,7 +19609,7 @@ TEST_P(HttpNetworkTransactionTest, UseAlternateProtocolForNpnSpdy) {
                                              base::span<MockWrite>());
   session_deps_.socket_factory->AddSocketDataProvider(&first_transaction);
   SSLSocketDataProvider ssl_http11(ASYNC, OK);
-  ssl_http11.next_proto = kProtoHTTP11;
+  ssl_http11.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl_http11);
 
   AddSSLSocketData();
@@ -17469,8 +19618,8 @@ TEST_P(HttpNetworkTransactionTest, UseAlternateProtocolForNpnSpdy) {
       spdy_util_.ConstructSpdyGet("https://www.example.org/", 1, LOWEST));
   MockWrite spdy_writes[] = {CreateMockWrite(req, 0)};
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads[] = {
       CreateMockRead(resp, 1),
@@ -17573,11 +19722,11 @@ TEST_P(HttpNetworkTransactionTest, AlternateProtocolWithSpdyLateBinding) {
       CreateMockWrite(req1, 0),
       CreateMockWrite(req2, 1),
   };
-  spdy::SpdySerializedFrame resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data1(spdy_util_.ConstructSpdyDataFrame(1, true));
-  spdy::SpdySerializedFrame resp2(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame resp2(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   spdy::SpdySerializedFrame data2(spdy_util_.ConstructSpdyDataFrame(3, true));
   MockRead spdy_reads[] = {
       CreateMockRead(resp1, 2), CreateMockRead(data1, 3),
@@ -17737,7 +19886,8 @@ TEST_P(HttpNetworkTransactionTest, UseOriginNotAlternativeForProxy) {
   session_deps_.proxy_resolution_service =
       std::make_unique<ConfiguredProxyResolutionService>(
           std::move(proxy_config_service), std::move(proxy_resolver_factory),
-          NetLog::Get(), /*quick_check_enabled=*/true);
+          /*host_resolver_for_override_rules=*/nullptr, NetLog::Get(),
+          /*quick_check_enabled=*/true);
 
   session_deps_.net_log = NetLog::Get();
 
@@ -17748,7 +19898,7 @@ TEST_P(HttpNetworkTransactionTest, UseOriginNotAlternativeForProxy) {
       session->http_server_properties();
   url::SchemeHostPort server("https", "www.example.org", 443);
   HostPortPair alternative("www.example.com", 443);
-  AlternativeService alternative_service(kProtoHTTP2, alternative);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2, alternative);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       server, NetworkAnonymizationKey(), alternative_service, expiration);
@@ -17774,8 +19924,8 @@ TEST_P(HttpNetworkTransactionTest, UseOriginNotAlternativeForProxy) {
 
   MockWrite spdy_writes[] = {CreateMockWrite(req, 0)};
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads[] = {
       CreateMockRead(resp, 1),
@@ -17820,7 +19970,8 @@ TEST_P(HttpNetworkTransactionTest, UseAlternativeServiceForTunneledNpnSpdy) {
               proxy_config, TRAFFIC_ANNOTATION_FOR_TESTS)),
           std::make_unique<CapturingProxyResolverFactory>(
               &capturing_proxy_resolver),
-          nullptr, /*quick_check_enabled=*/true);
+          /*host_resolver_for_override_rules=*/nullptr, nullptr,
+          /*quick_check_enabled=*/true);
   session_deps_.net_log = NetLog::Get();
 
   HttpRequestInfo request;
@@ -17842,7 +19993,7 @@ TEST_P(HttpNetworkTransactionTest, UseAlternativeServiceForTunneledNpnSpdy) {
                                              base::span<MockWrite>());
   session_deps_.socket_factory->AddSocketDataProvider(&first_transaction);
   SSLSocketDataProvider ssl_http11(ASYNC, OK);
-  ssl_http11.next_proto = kProtoHTTP11;
+  ssl_http11.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl_http11);
 
   AddSSLSocketData();
@@ -17858,10 +20009,10 @@ TEST_P(HttpNetworkTransactionTest, UseAlternativeServiceForTunneledNpnSpdy) {
       CreateMockWrite(req, 2),
   };
 
-  const char kCONNECTResponse[] = "HTTP/1.1 200 Connected\r\n\r\n";
+  std::string_view kCONNECTResponse = "HTTP/1.1 200 Connected\r\n\r\n";
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads[] = {
       MockRead(ASYNC, 1, kCONNECTResponse),
@@ -17949,7 +20100,7 @@ TEST_P(HttpNetworkTransactionTest,
                                              base::span<MockWrite>());
   session_deps_.socket_factory->AddSocketDataProvider(&first_transaction);
   SSLSocketDataProvider ssl_http11(ASYNC, OK);
-  ssl_http11.next_proto = kProtoHTTP11;
+  ssl_http11.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl_http11);
 
   AddSSLSocketData();
@@ -17958,8 +20109,8 @@ TEST_P(HttpNetworkTransactionTest,
       spdy_util_.ConstructSpdyGet("https://www.example.org/", 1, LOWEST));
   MockWrite spdy_writes[] = {CreateMockWrite(req, 0)};
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads[] = {
       CreateMockRead(resp, 1),
@@ -17996,7 +20147,8 @@ TEST_P(HttpNetworkTransactionTest,
                      ProxyChain::Direct(), SessionUsage::kDestination,
                      SocketTag(), NetworkAnonymizationKey(),
                      SecureDnsPolicy::kAllow,
-                     /*disable_cert_verification_network_fetches=*/false);
+                     /*disable_cert_verification_network_fetches=*/false,
+                     handles::kInvalidNetworkHandle);
   base::WeakPtr<SpdySession> spdy_session =
       CreateSpdySession(session.get(), key, NetLogWithSource());
 
@@ -18013,7 +20165,7 @@ TEST_P(HttpNetworkTransactionTest,
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kDirect;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 443);
-  expected_transport.negotiated_protocol = kProtoHTTP2;
+  expected_transport.negotiated_protocol = NextProto::kProtoHTTP2;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   response = trans->GetResponseInfo();
@@ -18162,7 +20314,7 @@ TEST_P(HttpNetworkTransactionTest, GenerateAuthToken) {
     int first_generate_server_token_rv;
     int num_auth_rounds;
     int first_ssl_round;
-    TestRound rounds[4];
+    std::array<TestRound, 4> rounds;
   } test_configs[] = {
       // Non-authenticating HTTP server with a direct connection.
       {__LINE__,
@@ -19078,7 +21230,8 @@ TEST_P(HttpNetworkTransactionTest, MultiRoundAuth) {
   const ClientSocketPool::GroupId kSocketGroup(
       url::SchemeHostPort(url::kHttpScheme, "www.example.com", 80),
       PrivacyMode::PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
-      SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false);
+      SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
+      handles::kInvalidNetworkHandle);
   const HttpStreamKey kHttpStreamKey(GroupIdToHttpStreamKey(kSocketGroup));
 
   auto IdleSocketCountInGroup = [&] {
@@ -19218,7 +21371,7 @@ TEST_P(HttpNetworkTransactionTest, NpnWithHttpOverSSL) {
   };
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP11;
+  ssl.next_proto = NextProto::kProtoHTTP11;
 
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
@@ -19259,11 +21412,11 @@ TEST_P(HttpNetworkTransactionTest, SpdyPostALPNServerHangup) {
       MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
-  spdy::SpdySerializedFrame req(
-      spdy_util_.ConstructSpdyGet(nullptr, 0, 1, LOWEST));
+  spdy::SpdySerializedFrame req(spdy_util_.ConstructSpdyGet(
+      base::span<const std::string_view>(), 1, LOWEST));
   MockWrite spdy_writes[] = {CreateMockWrite(req, 1)};
 
   MockRead spdy_reads[] = {
@@ -19443,9 +21596,8 @@ TEST_P(HttpNetworkTransactionTest, ProxyGet) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(response->WasFetchedViaProxy());
-  EXPECT_FALSE(response->proxy_chain.is_for_ip_protection());
   EXPECT_EQ(ProxyChain(ProxyServer::SCHEME_HTTP,
                        HostPortPair::FromString("myproxy:70")),
             response->proxy_chain);
@@ -19454,7 +21606,7 @@ TEST_P(HttpNetworkTransactionTest, ProxyGet) {
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kProxied;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 70);
-  expected_transport.negotiated_protocol = kProtoUnknown;
+  expected_transport.negotiated_protocol = NextProto::kProtoUnknown;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   LoadTimingInfo load_timing_info;
@@ -19530,7 +21682,7 @@ TEST_P(HttpNetworkTransactionTest, ProxyTunnelGet) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
   EXPECT_TRUE(response->WasFetchedViaProxy());
   EXPECT_EQ(ProxyChain(ProxyServer::SCHEME_HTTP,
@@ -19540,7 +21692,7 @@ TEST_P(HttpNetworkTransactionTest, ProxyTunnelGet) {
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kProxied;
   expected_transport.endpoint = IPEndPoint(IPAddress::IPv4Localhost(), 70);
-  expected_transport.negotiated_protocol = kProtoUnknown;
+  expected_transport.negotiated_protocol = NextProto::kProtoUnknown;
   EXPECT_THAT(connected_handler.transports(), ElementsAre(expected_transport));
 
   LoadTimingInfo load_timing_info;
@@ -19615,7 +21767,7 @@ TEST_P(HttpNetworkTransactionTest, ProxyTunnelGetIPv6) {
 
   EXPECT_TRUE(response->headers->IsKeepAlive());
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(100, response->headers->GetContentLength());
+  EXPECT_EQ(100u, response->headers->GetContentLength()->InBytes());
   EXPECT_TRUE(HttpVersion(1, 1) == response->headers->GetHttpVersion());
   EXPECT_TRUE(response->WasFetchedViaProxy());
   EXPECT_EQ(ProxyChain(ProxyServer::SCHEME_HTTP,
@@ -19692,8 +21844,8 @@ TEST_P(HttpNetworkTransactionTest, PreconnectWithExistingSpdySession) {
       spdy_util_.ConstructSpdyGet("https://www.example.org", 1, LOWEST));
   MockWrite spdy_writes[] = {CreateMockWrite(req, 0)};
 
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead spdy_reads[] = {
       CreateMockRead(resp, 1),
@@ -19705,7 +21857,7 @@ TEST_P(HttpNetworkTransactionTest, PreconnectWithExistingSpdySession) {
   session_deps_.socket_factory->AddSocketDataProvider(&spdy_data);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
@@ -19716,7 +21868,8 @@ TEST_P(HttpNetworkTransactionTest, PreconnectWithExistingSpdySession) {
                      ProxyChain::Direct(), SessionUsage::kDestination,
                      SocketTag(), NetworkAnonymizationKey(),
                      SecureDnsPolicy::kAllow,
-                     /*disable_cert_verification_network_fetches=*/false);
+                     /*disable_cert_verification_network_fetches=*/false,
+                     handles::kInvalidNetworkHandle);
   base::WeakPtr<SpdySession> spdy_session =
       CreateSpdySession(session.get(), key, NetLogWithSource());
 
@@ -20003,7 +22156,7 @@ TEST_P(HttpNetworkTransactionTest, ClientAuthCertCache_Proxy_Fail) {
 
   // Repeat the test for connecting to an HTTPS endpoint, then for connecting to
   // an HTTP endpoint.
-  HttpRequestInfo requests[2];
+  std::array<HttpRequestInfo, 2> requests;
   requests[0].url = GURL("https://www.example.com/");
   requests[0].method = "GET";
   requests[0].load_flags = LOAD_NORMAL;
@@ -20246,12 +22399,12 @@ TEST_P(HttpNetworkTransactionTest, UseIPConnectionPooling) {
       CreateMockWrite(host1_req, 0),
       CreateMockWrite(host2_req, 3),
   };
-  spdy::SpdySerializedFrame host1_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame host1_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame host1_resp_body(
       spdy_util_.ConstructSpdyDataFrame(1, true));
-  spdy::SpdySerializedFrame host2_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame host2_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   spdy::SpdySerializedFrame host2_resp_body(
       spdy_util_.ConstructSpdyDataFrame(3, true));
   MockRead spdy_reads[] = {
@@ -20283,6 +22436,11 @@ TEST_P(HttpNetworkTransactionTest, UseIPConnectionPooling) {
   ASSERT_TRUE(response->headers);
   EXPECT_EQ("HTTP/1.1 200", response->headers->GetStatusLine());
 
+  LoadTimingInternalInfo load_timing_internal1;
+  trans1.PopulateLoadTimingInternalInfo(&load_timing_internal1);
+  EXPECT_THAT(load_timing_internal1.session_source,
+              ::testing::Optional(SessionSource::kNew));
+
   std::string response_data;
   ASSERT_THAT(ReadTransaction(&trans1, &response_data), IsOk());
   EXPECT_EQ("hello!", response_data);
@@ -20311,8 +22469,13 @@ TEST_P(HttpNetworkTransactionTest, UseIPConnectionPooling) {
   TransportInfo expected_transport;
   expected_transport.type = TransportType::kDirect;
   expected_transport.endpoint = IPEndPoint(IPAddress(1, 2, 3, 4), 443);
-  expected_transport.negotiated_protocol = kProtoHTTP2;
+  expected_transport.negotiated_protocol = NextProto::kProtoHTTP2;
   EXPECT_THAT(connected_handler2.transports(), ElementsAre(expected_transport));
+
+  LoadTimingInternalInfo load_timing_internal2;
+  trans2.PopulateLoadTimingInternalInfo(&load_timing_internal2);
+  EXPECT_THAT(load_timing_internal2.session_source,
+              ::testing::Optional(SessionSource::kExisting));
 
   response = trans2.GetResponseInfo();
   ASSERT_TRUE(response);
@@ -20342,12 +22505,12 @@ TEST_P(HttpNetworkTransactionTest, UseIPConnectionPoolingAfterResolution) {
       CreateMockWrite(host1_req, 0),
       CreateMockWrite(host2_req, 3),
   };
-  spdy::SpdySerializedFrame host1_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame host1_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame host1_resp_body(
       spdy_util_.ConstructSpdyDataFrame(1, true));
-  spdy::SpdySerializedFrame host2_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame host2_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   spdy::SpdySerializedFrame host2_resp_body(
       spdy_util_.ConstructSpdyDataFrame(3, true));
   MockRead spdy_reads[] = {
@@ -20415,16 +22578,10 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForProxyAndHostSpdy) {
   session_deps_.host_resolver->rules()->AddRule("www.example.org", "1.2.3.4");
   session_deps_.host_resolver->rules()->AddRule("mail.example.com", "1.2.3.4");
 
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("www.example.org", 443)};
-  const ProxyChain kProxyServer1Chain{{
-      kProxyServer1,
-  }};
-
   session_deps_.proxy_delegate = std::make_unique<TestProxyDelegate>();
   auto* proxy_delegate =
       static_cast<TestProxyDelegate*>(session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kProxyServer1Chain);
+  proxy_delegate->set_proxy_chain(example_proxy_server_chain_);
 
   session_deps_.proxy_resolution_service =
       ConfiguredProxyResolutionService::CreateFixedForTest(
@@ -20435,19 +22592,20 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForProxyAndHostSpdy) {
 
   // CONNECT to request1.test:443 via SPDY.
   spdy::SpdySerializedFrame connect1(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("request1.test", 443)));
-  spdy::SpdySerializedFrame conn_resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
 
-  // Fetch https://www.example.org/ via SPDY.
+  // Fetch https://request1.test/ via SPDY.
   SpdyTestUtil req1_spdy_util(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame get1(
       req1_spdy_util.ConstructSpdyGet("https://request1.test/", 1, LOWEST));
   spdy::SpdySerializedFrame wrapped_get1(
       spdy_util_.ConstructWrappedSpdyFrame(get1, 1));
-  spdy::SpdySerializedFrame get_resp1(
-      req1_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame get_resp1(req1_spdy_util.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame wrapped_get_resp1(
       spdy_util_.ConstructWrappedSpdyFrame(get_resp1, 1));
 
@@ -20517,8 +22675,8 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForProxyAndHostSpdy) {
   spdy::SpdySerializedFrame req2(
       req2_spdy_util.ConstructSpdyGet("https://mail.example.com/", 1, LOWEST));
 
-  spdy::SpdySerializedFrame resp2(
-      req2_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp2(req2_spdy_util.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data2(
       req2_spdy_util.ConstructSpdyDataFrame(1, true));
 
@@ -20568,16 +22726,10 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForProxyAndHostHttp) {
   session_deps_.host_resolver->rules()->AddRule("www.example.org", "1.2.3.4");
   session_deps_.host_resolver->rules()->AddRule("mail.example.com", "1.2.3.4");
 
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("www.example.org", 443)};
-  const ProxyChain kProxyServer1Chain{{
-      kProxyServer1,
-  }};
-
   session_deps_.proxy_delegate = std::make_unique<TestProxyDelegate>();
   auto* proxy_delegate =
       static_cast<TestProxyDelegate*>(session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kProxyServer1Chain);
+  proxy_delegate->set_proxy_chain(example_proxy_server_chain_);
 
   session_deps_.proxy_resolution_service =
       ConfiguredProxyResolutionService::CreateFixedForTest(
@@ -20589,8 +22741,8 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForProxyAndHostHttp) {
 
   spdy::SpdySerializedFrame req(
       spdy_util_.ConstructSpdyGet("http://request1.test/", 1, LOWEST));
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
 
   MockWrite spdy_writes[] = {CreateMockWrite(req, 0)};
@@ -20640,8 +22792,8 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForProxyAndHostHttp) {
   spdy::SpdySerializedFrame req2(
       req2_spdy_util.ConstructSpdyGet("https://mail.example.com/", 1, LOWEST));
 
-  spdy::SpdySerializedFrame resp2(
-      req2_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp2(req2_spdy_util.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data2(
       req2_spdy_util.ConstructSpdyDataFrame(1, true));
 
@@ -20691,22 +22843,16 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForTwoProxiesSpdy) {
   session_deps_.host_resolver->rules()->AddRule("www.example.org", "1.2.3.4");
   session_deps_.host_resolver->rules()->AddRule("mail.example.com", "1.2.3.4");
 
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("www.example.org", 443)};
-  const ProxyChain kProxyServer1Chain{{
-      kProxyServer1,
-  }};
-
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("mail.example.com", 443)};
-  const ProxyChain kProxyServer2Chain{{
-      kProxyServer2,
+  const ProxyServer kExampleProxyServer2{ProxyServer::SCHEME_HTTPS,
+                                         HostPortPair("mail.example.com", 443)};
+  const ProxyChain kExampleProxyServer2Chain{{
+      kExampleProxyServer2,
   }};
 
   session_deps_.proxy_delegate = std::make_unique<TestProxyDelegate>();
   auto* proxy_delegate =
       static_cast<TestProxyDelegate*>(session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kProxyServer1Chain);
+  proxy_delegate->set_proxy_chain(example_proxy_server_chain_);
 
   session_deps_.proxy_resolution_service =
       ConfiguredProxyResolutionService::CreateFixedForTest(
@@ -20718,19 +22864,20 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForTwoProxiesSpdy) {
 
   // CONNECT to request1.test:443 via SPDY.
   spdy::SpdySerializedFrame connect1(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("request1.test", 443)));
-  spdy::SpdySerializedFrame conn_resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
 
-  // Fetch https://www.example.org/ via SPDY.
+  // Fetch https://request1.test/ via SPDY.
   SpdyTestUtil req1_spdy_util(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame get1(
       req1_spdy_util.ConstructSpdyGet("https://request1.test/", 1, LOWEST));
   spdy::SpdySerializedFrame wrapped_get1(
       spdy_util_.ConstructWrappedSpdyFrame(get1, 1));
-  spdy::SpdySerializedFrame get_resp1(
-      req1_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame get_resp1(req1_spdy_util.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame wrapped_get_resp1(
       spdy_util_.ConstructWrappedSpdyFrame(get_resp1, 1));
 
@@ -20794,24 +22941,26 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForTwoProxiesSpdy) {
   ASSERT_THAT(ReadTransaction(&trans1, &response_data), IsOk());
   EXPECT_EQ(kUploadData, response_data);
 
-  proxy_delegate->set_proxy_chain(kProxyServer2Chain);
+  proxy_delegate->set_proxy_chain(kExampleProxyServer2Chain);
 
   // CONNECT to request2.test:443 via SPDY.
   SpdyTestUtil req2_spdy_util(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame connect2(req2_spdy_util.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority,
       HostPortPair("request2.test", 443)));
-  spdy::SpdySerializedFrame conn_resp2(
-      req2_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp2(req2_spdy_util.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
 
-  // Fetch https://www.example.org/ via SPDY.
+  // Fetch https://request2.test/ via SPDY.
   SpdyTestUtil wrapped_req2_spdy_util(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame get2(wrapped_req2_spdy_util.ConstructSpdyGet(
       "https://request2.test/", 1, LOWEST));
   spdy::SpdySerializedFrame wrapped_get2(
       req2_spdy_util.ConstructWrappedSpdyFrame(get2, 1));
   spdy::SpdySerializedFrame get_resp2(
-      wrapped_req2_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+      wrapped_req2_spdy_util.ConstructSpdyGetReply(
+          base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame wrapped_get_resp2(
       req2_spdy_util.ConstructWrappedSpdyFrame(get_resp2, 1));
 
@@ -20880,22 +23029,16 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForTwoProxiesHttp) {
   session_deps_.host_resolver->rules()->AddRule("www.example.org", "1.2.3.4");
   session_deps_.host_resolver->rules()->AddRule("mail.example.com", "1.2.3.4");
 
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("www.example.org", 443)};
-  const ProxyChain kProxyServer1Chain{{
-      kProxyServer1,
-  }};
-
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("mail.example.com", 443)};
-  const ProxyChain kProxyServer2Chain{{
-      kProxyServer2,
+  const ProxyServer kExampleProxyServer2{ProxyServer::SCHEME_HTTPS,
+                                         HostPortPair("mail.example.com", 443)};
+  const ProxyChain kExampleProxyServer2Chain{{
+      kExampleProxyServer2,
   }};
 
   session_deps_.proxy_delegate = std::make_unique<TestProxyDelegate>();
   auto* proxy_delegate =
       static_cast<TestProxyDelegate*>(session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kProxyServer1Chain);
+  proxy_delegate->set_proxy_chain(example_proxy_server_chain_);
 
   session_deps_.proxy_resolution_service =
       ConfiguredProxyResolutionService::CreateFixedForTest(
@@ -20906,8 +23049,8 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForTwoProxiesHttp) {
 
   spdy::SpdySerializedFrame req(
       spdy_util_.ConstructSpdyGet("http://request1.test/", 1, LOWEST));
-  spdy::SpdySerializedFrame resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data(spdy_util_.ConstructSpdyDataFrame(1, true));
 
   MockWrite spdy_writes[] = {CreateMockWrite(req, 0)};
@@ -20951,14 +23094,14 @@ TEST_P(HttpNetworkTransactionTest, NoIPConnectionPoolingForTwoProxiesHttp) {
   ASSERT_THAT(ReadTransaction(&trans1, &response_data), IsOk());
   EXPECT_EQ(kUploadData, response_data);
 
-  proxy_delegate->set_proxy_chain(kProxyServer2Chain);
+  proxy_delegate->set_proxy_chain(kExampleProxyServer2Chain);
 
   SpdyTestUtil req2_spdy_util(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame req2(
       req2_spdy_util.ConstructSpdyGet("http://request2.test/", 1, LOWEST));
 
-  spdy::SpdySerializedFrame resp2(
-      req2_spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp2(req2_spdy_util.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame data2(
       req2_spdy_util.ConstructSpdyDataFrame(1, true));
 
@@ -21015,7 +23158,7 @@ TEST_P(HttpNetworkTransactionTest, RetryWithoutConnectionPooling) {
 
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
-  // Two requests on the first connection.
+  // Two requests on the first H2 connection.
   spdy::SpdySerializedFrame req1(
       spdy_util_.ConstructSpdyGet("https://www.example.org", 1, LOWEST));
   spdy_util_.UpdateWithStreamDestruction(1);
@@ -21029,16 +23172,19 @@ TEST_P(HttpNetworkTransactionTest, RetryWithoutConnectionPooling) {
       CreateMockWrite(rst, 6),
   };
 
-  // The first one succeeds, the second gets error 421 Misdirected Request.
-  spdy::SpdySerializedFrame resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  // The first request succeeds, the second request gets error 421 Misdirected
+  // Request. The first H2 connection remains available after getting 421.
+  spdy::SpdySerializedFrame resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body1(spdy_util_.ConstructSpdyDataFrame(1, true));
   quiche::HttpHeaderBlock response_headers;
   response_headers[spdy::kHttp2StatusHeader] = "421";
   spdy::SpdySerializedFrame resp2(
       spdy_util_.ConstructSpdyReply(3, std::move(response_headers)));
-  MockRead reads1[] = {CreateMockRead(resp1, 1), CreateMockRead(body1, 2),
-                       CreateMockRead(resp2, 4), MockRead(ASYNC, 0, 5)};
+  MockRead reads1[] = {
+      CreateMockRead(resp1, 1), CreateMockRead(body1, 2),
+      CreateMockRead(resp2, 4),
+      MockRead(SYNCHRONOUS, ERR_IO_PENDING, 5) /* stalls forever */};
 
   MockConnect connect1(ASYNC, OK, peer_addr);
   SequencedSocketData data1(connect1, reads1, writes1);
@@ -21046,7 +23192,7 @@ TEST_P(HttpNetworkTransactionTest, RetryWithoutConnectionPooling) {
 
   AddSSLSocketData();
 
-  // Retry the second request on a second connection.
+  // Retry the second request on the second H2 connection.
   SpdyTestUtil spdy_util2(/*use_priority_header=*/true);
   spdy::SpdySerializedFrame req3(
       spdy_util2.ConstructSpdyGet("https://mail.example.org", 1, LOWEST));
@@ -21054,8 +23200,8 @@ TEST_P(HttpNetworkTransactionTest, RetryWithoutConnectionPooling) {
       CreateMockWrite(req3, 0),
   };
 
-  spdy::SpdySerializedFrame resp3(
-      spdy_util2.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp3(spdy_util2.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body3(spdy_util2.ConstructSpdyDataFrame(1, true));
   MockRead reads2[] = {CreateMockRead(resp3, 1), CreateMockRead(body3, 2),
                        MockRead(ASYNC, 0, 3)};
@@ -21081,7 +23227,8 @@ TEST_P(HttpNetworkTransactionTest, RetryWithoutConnectionPooling) {
   HttpNetworkTransaction trans1(DEFAULT_PRIORITY, session.get());
 
   TestCompletionCallback callback;
-  rv = trans1.Start(&request1, callback.callback(), NetLogWithSource());
+  rv = trans1.Start(&request1, callback.callback(),
+                    NetLogWithSource::Make(NetLogSourceType::URL_REQUEST));
   EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
   rv = callback.WaitForResult();
   EXPECT_THAT(rv, IsOk());
@@ -21106,7 +23253,7 @@ TEST_P(HttpNetworkTransactionTest, RetryWithoutConnectionPooling) {
 
   RecordingNetLogObserver net_log_observer;
   rv = trans2.Start(&request2, callback.callback(),
-                    NetLogWithSource::Make(NetLogSourceType::NONE));
+                    NetLogWithSource::Make(NetLogSourceType::URL_REQUEST));
   EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
   rv = callback.WaitForResult();
   EXPECT_THAT(rv, IsOk());
@@ -21157,8 +23304,8 @@ TEST_P(HttpNetworkTransactionTest, ReturnHTTP421OnRetry) {
   };
 
   // The first one succeeds, the second gets error 421 Misdirected Request.
-  spdy::SpdySerializedFrame resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body1(spdy_util_.ConstructSpdyDataFrame(1, true));
   quiche::HttpHeaderBlock response_headers;
   response_headers[spdy::kHttp2StatusHeader] = "421";
@@ -21263,7 +23410,8 @@ TEST_P(HttpNetworkTransactionTest,
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
   const std::string request_body = "hello";
-  spdy::SpdySerializedFrame req1 = spdy_util_.ConstructChunkedSpdyPost({}, 0);
+  spdy::SpdySerializedFrame req1 =
+      spdy_util_.ConstructChunkedSpdyPost(base::span<const std::string_view>());
   spdy::SpdySerializedFrame req1_body =
       spdy_util_.ConstructSpdyDataFrame(1, request_body, /*fin=*/true);
   spdy::SpdySerializedFrame rst =
@@ -21287,7 +23435,8 @@ TEST_P(HttpNetworkTransactionTest,
   AddSSLSocketData();
 
   SpdyTestUtil spdy_util2(/*use_priority_header=*/true);
-  spdy::SpdySerializedFrame req2 = spdy_util2.ConstructChunkedSpdyPost({}, 0);
+  spdy::SpdySerializedFrame req2 =
+      spdy_util2.ConstructChunkedSpdyPost(base::span<const std::string_view>());
   spdy::SpdySerializedFrame req2_body =
       spdy_util2.ConstructSpdyDataFrame(1, request_body, /*fin=*/true);
   MockWrite writes2[] = {
@@ -21352,7 +23501,8 @@ TEST_P(HttpNetworkTransactionTest, Response421WithStreamingBodyWithNullSource) {
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
   const std::string request_body = "hello";
-  spdy::SpdySerializedFrame req1 = spdy_util_.ConstructChunkedSpdyPost({}, 0);
+  spdy::SpdySerializedFrame req1 =
+      spdy_util_.ConstructChunkedSpdyPost(base::span<const std::string_view>());
   spdy::SpdySerializedFrame req1_body =
       spdy_util_.ConstructSpdyDataFrame(1, request_body, /*fin=*/true);
   spdy::SpdySerializedFrame rst =
@@ -21429,12 +23579,12 @@ TEST_P(HttpNetworkTransactionTest,
       CreateMockWrite(host1_req, 0),
       CreateMockWrite(host2_req, 3),
   };
-  spdy::SpdySerializedFrame host1_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame host1_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame host1_resp_body(
       spdy_util_.ConstructSpdyDataFrame(1, true));
-  spdy::SpdySerializedFrame host2_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame host2_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   spdy::SpdySerializedFrame host2_resp_body(
       spdy_util_.ConstructSpdyDataFrame(3, true));
   MockRead spdy_reads[] = {
@@ -21510,8 +23660,8 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionForHttp) {
       CreateMockWrite(req1, 0),
   };
 
-  spdy::SpdySerializedFrame resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body1(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead reads1[] = {CreateMockRead(resp1, 1), CreateMockRead(body1, 2),
                        MockRead(SYNCHRONOUS, ERR_IO_PENDING, 3)};
@@ -21537,7 +23687,7 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionForHttp) {
   SequencedSocketData data2(reads2, writes2);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP2;
+  ssl.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
   session_deps_.socket_factory->AddSocketDataProvider(&data1);
   session_deps_.socket_factory->AddSocketDataProvider(&data2);
@@ -21585,7 +23735,7 @@ TEST_P(HttpNetworkTransactionTest, AlternativeServiceNotOnHttp11) {
 
   // Negotiate HTTP/1.1 with alternative.
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP11;
+  ssl.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   // No data should be read from the alternative, because HTTP/1.1 is
@@ -21604,7 +23754,7 @@ TEST_P(HttpNetworkTransactionTest, AlternativeServiceNotOnHttp11) {
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
-  AlternativeService alternative_service(kProtoHTTP2, alternative);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2, alternative);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       server, NetworkAnonymizationKey(), alternative_service, expiration);
@@ -21633,7 +23783,7 @@ TEST_P(HttpNetworkTransactionTest, FailedAlternativeServiceIsNotUserVisible) {
 
   // Negotiate HTTP/1.1 with alternative.
   SSLSocketDataProvider alternative_ssl(ASYNC, OK);
-  alternative_ssl.next_proto = kProtoHTTP11;
+  alternative_ssl.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&alternative_ssl);
 
   // No data should be read from the alternative, because HTTP/1.1 is
@@ -21643,7 +23793,7 @@ TEST_P(HttpNetworkTransactionTest, FailedAlternativeServiceIsNotUserVisible) {
 
   // Negotiate HTTP/1.1 with server.
   SSLSocketDataProvider origin_ssl(ASYNC, OK);
-  origin_ssl.next_proto = kProtoHTTP11;
+  origin_ssl.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&origin_ssl);
 
   MockWrite http_writes[] = {
@@ -21672,7 +23822,7 @@ TEST_P(HttpNetworkTransactionTest, FailedAlternativeServiceIsNotUserVisible) {
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
-  AlternativeService alternative_service(kProtoHTTP2, alternative);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2, alternative);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       server, NetworkAnonymizationKey(), alternative_service, expiration);
@@ -21734,6 +23884,14 @@ TEST_P(HttpNetworkTransactionTest, FailedAlternativeServiceIsNotUserVisible) {
 // HTTP/1.1 socket open to the alternative server.  That socket should not be
 // used.
 TEST_P(HttpNetworkTransactionTest, AlternativeServiceShouldNotPoolToHttp11) {
+  // HEv3 won't use HTTP/1.x to service the request, but it does currently not
+  // merge its connection attempts with the non-alt-service requests, so will
+  // ignore the existence of HTTP/1.1 sockets and try to establish a new H2
+  // connection.
+  if (HappyEyeballsV3Enabled()) {
+    GTEST_SKIP();
+  }
+
   url::SchemeHostPort server("https", "origin.example.org", 443);
   HostPortPair alternative("alternative.example.org", 443);
   std::string origin_url = "https://origin.example.org:443";
@@ -21741,7 +23899,7 @@ TEST_P(HttpNetworkTransactionTest, AlternativeServiceShouldNotPoolToHttp11) {
 
   // Negotiate HTTP/1.1 with alternative.example.org.
   SSLSocketDataProvider ssl(ASYNC, OK);
-  ssl.next_proto = kProtoHTTP11;
+  ssl.next_proto = NextProto::kProtoHTTP11;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
   // HTTP/1.1 data for |request1| and |request2|.
@@ -21778,7 +23936,7 @@ TEST_P(HttpNetworkTransactionTest, AlternativeServiceShouldNotPoolToHttp11) {
   std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
   HttpServerProperties* http_server_properties =
       session->http_server_properties();
-  AlternativeService alternative_service(kProtoHTTP2, alternative);
+  AlternativeService alternative_service(NextProto::kProtoHTTP2, alternative);
   base::Time expiration = base::Time::Now() + base::Days(1);
   http_server_properties->SetHttp2AlternativeService(
       server, NetworkAnonymizationKey(), alternative_service, expiration);
@@ -21856,8 +24014,8 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionForHttpOverTunnel) {
   // SPDY GET for HTTPS URL (through CONNECT tunnel)
   const HostPortPair host_port_pair("www.example.org", 8080);
   spdy::SpdySerializedFrame connect(spdy_util_.ConstructSpdyConnect(
-      nullptr, 0, 1, HttpProxyConnectJob::kH2QuicTunnelPriority,
-      host_port_pair));
+      base::span<const std::string_view>(), 1,
+      HttpProxyConnectJob::kH2QuicTunnelPriority, host_port_pair));
   spdy::SpdySerializedFrame req1(
       spdy_util_wrapped.ConstructSpdyGet(https_url.c_str(), 1, LOWEST));
   spdy::SpdySerializedFrame wrapped_req1(
@@ -21878,18 +24036,18 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionForHttpOverTunnel) {
       CreateMockWrite(req2, 6),
   };
 
-  spdy::SpdySerializedFrame conn_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
-  spdy::SpdySerializedFrame resp1(
-      spdy_util_wrapped.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame conn_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
+  spdy::SpdySerializedFrame resp1(spdy_util_wrapped.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body1(
       spdy_util_wrapped.ConstructSpdyDataFrame(1, true));
   spdy::SpdySerializedFrame wrapped_resp1(
       spdy_util_wrapped.ConstructWrappedSpdyFrame(resp1, 1));
   spdy::SpdySerializedFrame wrapped_body1(
       spdy_util_wrapped.ConstructWrappedSpdyFrame(body1, 1));
-  spdy::SpdySerializedFrame resp2(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 3));
+  spdy::SpdySerializedFrame resp2(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 3));
   spdy::SpdySerializedFrame body2(spdy_util_.ConstructSpdyDataFrame(3, true));
   MockRead reads1[] = {
       CreateMockRead(conn_resp, 1),
@@ -21911,10 +24069,10 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionForHttpOverTunnel) {
           "HTTPS proxy:70", TRAFFIC_ANNOTATION_FOR_TESTS);
   session_deps_.net_log = NetLog::Get();
   SSLSocketDataProvider ssl1(ASYNC, OK);  // to the proxy
-  ssl1.next_proto = kProtoHTTP2;
+  ssl1.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
   SSLSocketDataProvider ssl2(ASYNC, OK);  // to the server
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   session_deps_.socket_factory->AddSocketDataProvider(&data1);
 
@@ -21993,8 +24151,8 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionIfCertDoesNotMatch) {
       CreateMockWrite(req1, 0),
   };
 
-  spdy::SpdySerializedFrame resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body1(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead reads1[] = {
       MockRead(ASYNC, ERR_IO_PENDING, 1), CreateMockRead(resp1, 2),
@@ -22016,8 +24174,8 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionIfCertDoesNotMatch) {
       CreateMockWrite(req2, 0),
   };
 
-  spdy::SpdySerializedFrame resp2(
-      spdy_util_secure.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp2(spdy_util_secure.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body2(
       spdy_util_secure.ConstructSpdyDataFrame(1, true));
   MockRead reads2[] = {CreateMockRead(resp2, 1), CreateMockRead(body2, 2),
@@ -22037,7 +24195,7 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionIfCertDoesNotMatch) {
                                     TRAFFIC_ANNOTATION_FOR_TESTS));
 
   SSLSocketDataProvider ssl1(ASYNC, OK);  // to the proxy
-  ssl1.next_proto = kProtoHTTP2;
+  ssl1.next_proto = NextProto::kProtoHTTP2;
   // Load a valid cert.  Note, that this does not need to
   // be valid for proxy because the MockSSLClientSocket does
   // not actually verify it.  But SpdySession will use this
@@ -22049,7 +24207,7 @@ TEST_P(HttpNetworkTransactionTest, DoNotUseSpdySessionIfCertDoesNotMatch) {
   session_deps_.socket_factory->AddSocketDataProvider(&data1);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);  // to the server
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   session_deps_.socket_factory->AddSocketDataProvider(&data2);
 
@@ -22113,8 +24271,8 @@ TEST_P(HttpNetworkTransactionTest, ErrorSocketNotConnected) {
       CreateMockWrite(req2, 0),
   };
 
-  spdy::SpdySerializedFrame resp2(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp2(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body2(spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead reads2[] = {
       CreateMockRead(resp2, 1), CreateMockRead(body2, 2),
@@ -22124,12 +24282,12 @@ TEST_P(HttpNetworkTransactionTest, ErrorSocketNotConnected) {
   SequencedSocketData data2(reads2, writes2);
 
   SSLSocketDataProvider ssl1(ASYNC, OK);
-  ssl1.next_proto = kProtoHTTP2;
+  ssl1.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
   session_deps_.socket_factory->AddSocketDataProvider(&data1);
 
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
   session_deps_.socket_factory->AddSocketDataProvider(&data2);
 
@@ -22167,10 +24325,10 @@ TEST_P(HttpNetworkTransactionTest, ErrorSocketNotConnected) {
 }
 
 TEST_P(HttpNetworkTransactionTest, CloseIdleSpdySessionToOpenNewOne) {
-  ClientSocketPoolManager::set_max_sockets_per_group(
-      HttpNetworkSession::NORMAL_SOCKET_POOL, 1);
-  ClientSocketPoolManager::set_max_sockets_per_pool(
-      HttpNetworkSession::NORMAL_SOCKET_POOL, 1);
+  ClientSocketPoolManager::set_max_sockets_per_group_for_test(
+      HttpNetworkSession::SocketPoolType::kNormal, 1);
+  ClientSocketPoolManager::set_socket_soft_cap_per_pool_for_test(
+      HttpNetworkSession::SocketPoolType::kNormal, 1);
 
   // Use two different hosts with different IPs so they don't get pooled.
   session_deps_.host_resolver->rules()->AddRule("www.a.com", "10.0.0.1");
@@ -22184,9 +24342,9 @@ TEST_P(HttpNetworkTransactionTest, CloseIdleSpdySessionToOpenNewOne) {
   }
 
   SSLSocketDataProvider ssl1(ASYNC, OK);
-  ssl1.next_proto = kProtoHTTP2;
+  ssl1.next_proto = NextProto::kProtoHTTP2;
   SSLSocketDataProvider ssl2(ASYNC, OK);
-  ssl2.next_proto = kProtoHTTP2;
+  ssl2.next_proto = NextProto::kProtoHTTP2;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
 
@@ -22195,8 +24353,8 @@ TEST_P(HttpNetworkTransactionTest, CloseIdleSpdySessionToOpenNewOne) {
   MockWrite spdy1_writes[] = {
       CreateMockWrite(host1_req, 0),
   };
-  spdy::SpdySerializedFrame host1_resp(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame host1_resp(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame host1_resp_body(
       spdy_util_.ConstructSpdyDataFrame(1, true));
   MockRead spdy1_reads[] = {
@@ -22216,8 +24374,8 @@ TEST_P(HttpNetworkTransactionTest, CloseIdleSpdySessionToOpenNewOne) {
   MockWrite spdy2_writes[] = {
       CreateMockWrite(host2_req, 0),
   };
-  spdy::SpdySerializedFrame host2_resp(
-      spdy_util_2.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame host2_resp(spdy_util_2.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame host2_resp_body(
       spdy_util_2.ConstructSpdyDataFrame(1, true));
   MockRead spdy2_reads[] = {
@@ -22249,7 +24407,8 @@ TEST_P(HttpNetworkTransactionTest, CloseIdleSpdySessionToOpenNewOne) {
       host_port_pair_a, PRIVACY_MODE_DISABLED, ProxyChain::Direct(),
       SessionUsage::kDestination, SocketTag(), NetworkAnonymizationKey(),
       SecureDnsPolicy::kAllow,
-      /*disable_cert_verification_network_fetches=*/false);
+      /*disable_cert_verification_network_fetches=*/false,
+      handles::kInvalidNetworkHandle);
   EXPECT_FALSE(
       HasSpdySession(session->spdy_session_pool(), spdy_session_key_a));
 
@@ -22285,7 +24444,8 @@ TEST_P(HttpNetworkTransactionTest, CloseIdleSpdySessionToOpenNewOne) {
       host_port_pair_b, PRIVACY_MODE_DISABLED, ProxyChain::Direct(),
       SessionUsage::kDestination, SocketTag(), NetworkAnonymizationKey(),
       SecureDnsPolicy::kAllow,
-      /*disable_cert_verification_network_fetches=*/false);
+      /*disable_cert_verification_network_fetches=*/false,
+      handles::kInvalidNetworkHandle);
   EXPECT_FALSE(
       HasSpdySession(session->spdy_session_pool(), spdy_session_key_b));
   HttpRequestInfo request2;
@@ -22318,7 +24478,8 @@ TEST_P(HttpNetworkTransactionTest, CloseIdleSpdySessionToOpenNewOne) {
       host_port_pair_a1, PRIVACY_MODE_DISABLED, ProxyChain::Direct(),
       SessionUsage::kDestination, SocketTag(), NetworkAnonymizationKey(),
       SecureDnsPolicy::kAllow,
-      /*disable_cert_verification_network_fetches=*/false);
+      /*disable_cert_verification_network_fetches=*/false,
+      handles::kInvalidNetworkHandle);
   EXPECT_FALSE(
       HasSpdySession(session->spdy_session_pool(), spdy_session_key_a1));
   HttpRequestInfo request3;
@@ -22535,10 +24696,10 @@ TEST_P(HttpNetworkTransactionTest, HttpAsyncReadError) {
 // Tests that when a used socket is returned to the SSL socket pool, it's closed
 // if the transport socket pool is stalled on the global socket limit.
 TEST_P(HttpNetworkTransactionTest, CloseSSLSocketOnIdleForHttpRequest) {
-  ClientSocketPoolManager::set_max_sockets_per_group(
-      HttpNetworkSession::NORMAL_SOCKET_POOL, 1);
-  ClientSocketPoolManager::set_max_sockets_per_pool(
-      HttpNetworkSession::NORMAL_SOCKET_POOL, 1);
+  ClientSocketPoolManager::set_max_sockets_per_group_for_test(
+      HttpNetworkSession::SocketPoolType::kNormal, 1);
+  ClientSocketPoolManager::set_socket_soft_cap_per_pool_for_test(
+      HttpNetworkSession::SocketPoolType::kNormal, 1);
 
   // Set up SSL request.
 
@@ -22633,10 +24794,10 @@ TEST_P(HttpNetworkTransactionTest, CloseSSLSocketOnIdleForHttpRequest) {
 // request that needs it, the new socket is closed if the transport socket pool
 // is stalled on the global socket limit.
 TEST_P(HttpNetworkTransactionTest, CloseSSLSocketOnIdleForHttpRequest2) {
-  ClientSocketPoolManager::set_max_sockets_per_group(
-      HttpNetworkSession::NORMAL_SOCKET_POOL, 1);
-  ClientSocketPoolManager::set_max_sockets_per_pool(
-      HttpNetworkSession::NORMAL_SOCKET_POOL, 1);
+  ClientSocketPoolManager::set_max_sockets_per_group_for_test(
+      HttpNetworkSession::SocketPoolType::kNormal, 1);
+  ClientSocketPoolManager::set_socket_soft_cap_per_pool_for_test(
+      HttpNetworkSession::SocketPoolType::kNormal, 1);
 
   // Set up an ssl request.
 
@@ -22694,7 +24855,7 @@ TEST_P(HttpNetworkTransactionTest, CloseSSLSocketOnIdleForHttpRequest2) {
   // Preconnect an SSL socket.  A preconnect is needed because connect jobs are
   // cancelled when a normal transaction is cancelled.
   HttpStreamFactory* http_stream_factory = session->http_stream_factory();
-  http_stream_factory->PreconnectStreams(1, ssl_request);
+  http_stream_factory->PreconnectStreams(1, ssl_request, base::OnceClosure());
   EXPECT_EQ(0, GetIdleSocketCountInTransportSocketPool(session.get()));
 
   // Start the HTTP request.  Pool should stall.
@@ -23263,6 +25424,42 @@ TEST_P(HttpNetworkTransactionTest, CreateWebSocketHandshakeStream) {
   }
 }
 
+TEST_P(HttpNetworkTransactionTest,
+       WebSocketFallbackResultUsesHttp3ConnectionInfo) {
+  base::HistogramTester histogram_tester;
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("ws://www.example.org/");
+  AddWebSocketHeaders(&request.extra_headers);
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestWebSocketHandshakeStreamCreateHelper
+      websocket_handshake_stream_create_helper;
+
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+  HttpNetworkTransaction trans(LOW, session.get());
+  trans.SetWebSocketHandshakeStreamCreateHelper(
+      &websocket_handshake_stream_create_helper);
+
+  trans.request_ = &request;
+  quiche::HttpHeaderBlock h3_response_headers;
+  // HTTP/3 uses the same ":status" pseudo-header as HTTP/2.
+  h3_response_headers[spdy::kHttp2StatusHeader] = "200";
+  EXPECT_THAT(SpdyHeadersToHttpResponse(h3_response_headers, &trans.response_),
+              IsOk());
+  trans.response_.connection_info = HttpConnectionInfo::kQUIC_RFC_V1;
+
+  EXPECT_THAT(trans.DoReadHeadersComplete(OK), IsOk());
+
+  // A completed WebSocket handshake response with QUIC connection info is
+  // recorded as WebSocketFallbackResult::kSuccessHttp3 (5).
+  histogram_tester.ExpectUniqueSample("Net.WebSocket.FallbackResult",
+                                      /*sample=*/5,
+                                      /*expected_bucket_count=*/1);
+}
+
 // Verify that proxy headers are not sent to the destination server when
 // establishing a tunnel for a secure WebSocket connection.
 TEST_P(HttpNetworkTransactionTest, ProxyHeadersNotSentOverWssTunnel) {
@@ -23531,8 +25728,8 @@ TEST_P(HttpNetworkTransactionTest, TotalNetworkBytesPost) {
   std::string response_data;
   EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
 
-  EXPECT_EQ(CountWriteBytes(data_writes), trans.GetTotalSentBytes());
-  EXPECT_EQ(CountReadBytes(data_reads), trans.GetTotalReceivedBytes());
+  EXPECT_EQ(CountWriteByteSize(data_writes), trans.GetTotalSentBytes());
+  EXPECT_EQ(CountReadByteSize(data_reads), trans.GetTotalReceivedBytes());
 }
 
 TEST_P(HttpNetworkTransactionTest, TotalNetworkBytesPost100Continue) {
@@ -23576,8 +25773,8 @@ TEST_P(HttpNetworkTransactionTest, TotalNetworkBytesPost100Continue) {
   std::string response_data;
   EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
 
-  EXPECT_EQ(CountWriteBytes(data_writes), trans.GetTotalSentBytes());
-  EXPECT_EQ(CountReadBytes(data_reads), trans.GetTotalReceivedBytes());
+  EXPECT_EQ(CountWriteByteSize(data_writes), trans.GetTotalSentBytes());
+  EXPECT_EQ(CountReadByteSize(data_reads), trans.GetTotalReceivedBytes());
 }
 
 TEST_P(HttpNetworkTransactionTest, TotalNetworkBytesChunkedPost) {
@@ -23627,8 +25824,8 @@ TEST_P(HttpNetworkTransactionTest, TotalNetworkBytesChunkedPost) {
   std::string response_data;
   EXPECT_THAT(ReadTransaction(&trans, &response_data), IsOk());
 
-  EXPECT_EQ(CountWriteBytes(data_writes), trans.GetTotalSentBytes());
-  EXPECT_EQ(CountReadBytes(data_reads), trans.GetTotalReceivedBytes());
+  EXPECT_EQ(CountWriteByteSize(data_writes), trans.GetTotalSentBytes());
+  EXPECT_EQ(CountReadByteSize(data_reads), trans.GetTotalReceivedBytes());
 }
 
 void CheckContentEncodingMatching(SpdySessionDependencies* session_deps,
@@ -23652,12 +25849,11 @@ void CheckContentEncodingMatching(SpdySessionDependencies* session_deps,
                 "Host: www.foo.com\r\n"
                 "Connection: keep-alive\r\n"
                 "Accept-Encoding: "),
-      MockWrite(accept_encoding.data()),
+      MockWrite(accept_encoding),
       MockWrite("\r\n\r\n"),
   };
 
   std::string response_code = "200 OK";
-  std::string extra;
   if (!location.empty()) {
     response_code = "301 Redirect\r\nLocation: ";
     response_code.append(location);
@@ -23665,9 +25861,9 @@ void CheckContentEncodingMatching(SpdySessionDependencies* session_deps,
 
   MockRead data_reads[] = {
       MockRead("HTTP/1.0 "),
-      MockRead(response_code.data()),
+      MockRead(response_code),
       MockRead("\r\nContent-Encoding: "),
-      MockRead(content_encoding.data()),
+      MockRead(content_encoding),
       MockRead("\r\n\r\n"),
       MockRead(SYNCHRONOUS, OK),
   };
@@ -23713,10 +25909,10 @@ TEST_P(HttpNetworkTransactionTest, ProxyResolutionFailsSync) {
   MockAsyncProxyResolver resolver;
   session_deps_.proxy_resolution_service =
       std::make_unique<ConfiguredProxyResolutionService>(
-
           std::make_unique<ProxyConfigServiceFixed>(ProxyConfigWithAnnotation(
               proxy_config, TRAFFIC_ANNOTATION_FOR_TESTS)),
-          std::make_unique<FailingProxyResolverFactory>(), nullptr,
+          std::make_unique<FailingProxyResolverFactory>(),
+          /*host_resolver_for_override_rules=*/nullptr, nullptr,
           /*quick_check_enabled=*/true);
 
   HttpRequestInfo request;
@@ -23746,10 +25942,10 @@ TEST_P(HttpNetworkTransactionTest, ProxyResolutionFailsAsync) {
   MockAsyncProxyResolver resolver;
   session_deps_.proxy_resolution_service =
       std::make_unique<ConfiguredProxyResolutionService>(
-
           std::make_unique<ProxyConfigServiceFixed>(ProxyConfigWithAnnotation(
               proxy_config, TRAFFIC_ANNOTATION_FOR_TESTS)),
-          std::move(proxy_resolver_factory), nullptr,
+          std::move(proxy_resolver_factory),
+          /*host_resolver_for_override_rules=*/nullptr, nullptr,
           /*quick_check_enabled=*/true);
   HttpRequestInfo request;
   request.method = "GET";
@@ -23804,10 +26000,7 @@ class HttpNetworkTransactionReportingTest
   HttpNetworkTransactionReportingTest() {
     std::vector<base::test::FeatureRef> required_features = {
         features::kPartitionConnectionsByNetworkIsolationKey};
-    if (UseDocumentReporting()) {
-      required_features.push_back(features::kDocumentReporting);
-    }
-    feature_list_.InitWithFeatures(required_features, {});
+    AddScopedFeatureList().InitWithFeatures(required_features, {});
   }
 
   void SetUp() override {
@@ -23885,7 +26078,6 @@ class HttpNetworkTransactionReportingTest
   std::string url_ = "https://www.example.org/";
 
  private:
-  base::test::ScopedFeatureList feature_list_;
   raw_ptr<TestReportingContext> test_reporting_context_ = nullptr;
 };
 
@@ -23950,10 +26142,10 @@ class HttpNetworkTransactionNetworkErrorLoggingTest
     session_deps_.network_error_logging_service =
         std::move(network_error_logging_service);
 
-    extra_headers_.SetHeader("User-Agent", kUserAgent);
-    extra_headers_.SetHeader("Referer", kReferrer);
+    extra_headers_.SetHeader(HttpRequestHeaders::kUserAgent, kUserAgent);
+    extra_headers_.SetHeader(HttpRequestHeaders::kReferer, kReferrer);
 
-    request_.method = "GET";
+    request_.method = HttpRequestHeaders::kGetMethod;
     request_.url = GURL(url_);
     request_.network_isolation_key = kNetworkIsolationKey;
     request_.network_anonymization_key = kNetworkAnonymizationKey;
@@ -23984,8 +26176,7 @@ class HttpNetworkTransactionNetworkErrorLoggingTest
         MockWrite("GET / HTTP/1.1\r\n"
                   "Host: www.example.org\r\n"
                   "Connection: keep-alive\r\n"),
-        MockWrite(ASYNC, extra_header_string.data(),
-                  extra_header_string.size()),
+        MockWrite(ASYNC, extra_header_string),
     };
     MockRead data_reads[] = {
         MockRead("HTTP/1.0 200 OK\r\n"),
@@ -24165,7 +26356,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
 
   session_deps_.host_resolver->set_synchronous_mode(true);
-  session_deps_.host_resolver->rules()->AddRule(GURL(url_).host(),
+  session_deps_.host_resolver->rules()->AddRule(GURL(url_).GetHost(),
                                                 ERR_NAME_NOT_RESOLVED);
   TestCompletionCallback callback;
 
@@ -24186,7 +26377,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
 
   session_deps_.host_resolver->set_synchronous_mode(false);
-  session_deps_.host_resolver->rules()->AddRule(GURL(url_).host(),
+  session_deps_.host_resolver->rules()->AddRule(GURL(url_).GetHost(),
                                                 ERR_NAME_NOT_RESOLVED);
   TestCompletionCallback callback;
 
@@ -24248,13 +26439,51 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
 }
 
 TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
+       CreateReportErrorAfterStartMultipleAddresses) {
+  const IPAddress kFirstAddress(1, 2, 3, 4);
+  const IPAddress kSecondAddress(5, 6, 7, 8);
+  session_deps_.host_resolver->rules()->AddRule(GURL(url_).GetHost(),
+                                                "1.2.3.4,5.6.7.8");
+
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+
+  StaticSocketDataProvider data1;
+  data1.set_connect_data(MockConnect(SYNCHRONOUS, ERR_CONNECTION_REFUSED));
+  session_deps_.socket_factory->AddSocketDataProvider(&data1);
+  StaticSocketDataProvider data2;
+  data2.set_connect_data(MockConnect(SYNCHRONOUS, ERR_CONNECTION_REFUSED));
+  session_deps_.socket_factory->AddSocketDataProvider(&data2);
+
+  TestCompletionCallback callback;
+
+  int rv = trans->Start(&request_, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsError(ERR_CONNECTION_REFUSED));
+
+  trans.reset();
+
+  ASSERT_EQ(1u, network_error_logging_service()->errors().size());
+  const NetworkErrorLoggingService::RequestDetails& error =
+      network_error_logging_service()->errors()[0];
+  EXPECT_EQ(0, error.status_code);
+  EXPECT_EQ(ERR_CONNECTION_REFUSED, error.type);
+  // Both resolved addresses were attempted, so both should be reported: one as
+  // `server_ip` and the other in `other_server_ips`.
+  std::vector<IPAddress> all_ips = error.other_server_ips;
+  all_ips.push_back(error.server_ip);
+  EXPECT_THAT(all_ips,
+              testing::UnorderedElementsAre(kFirstAddress, kSecondAddress));
+}
+
+TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
        CreateReportReadBodyError) {
   std::string extra_header_string = extra_headers_.ToString();
   MockWrite data_writes[] = {
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
   MockRead data_reads[] = {
       MockRead("HTTP/1.0 200 OK\r\n"),
@@ -24308,7 +26537,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
   MockRead data_reads[] = {
       MockRead("HTTP/1.0 200 OK\r\n"),
@@ -24363,7 +26592,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
 
   MockRead data_reads1[] = {
@@ -24386,7 +26615,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: Basic Zm9vOmJhcg==\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
 
   // Lastly, the server responds with the actual content.
@@ -24466,7 +26695,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
 
   MockRead data_reads1[] = {
@@ -24489,7 +26718,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"
                 "Authorization: Basic Zm9vOmJhcg==\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
 
   // Lastly, the server responds with the actual content.
@@ -24565,11 +26794,11 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
 
   MockRead data_reads1[] = {
@@ -24642,11 +26871,11 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
 
   MockRead data_reads1[] = {
@@ -24745,8 +26974,8 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
   };
 
   // The first one succeeds, the second gets error 421 Misdirected Request.
-  spdy::SpdySerializedFrame resp1(
-      spdy_util_.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp1(spdy_util_.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body1(spdy_util_.ConstructSpdyDataFrame(1, true));
   quiche::HttpHeaderBlock response_headers;
   response_headers[spdy::kHttp2StatusHeader] = "421";
@@ -24769,8 +26998,8 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       CreateMockWrite(req3, 0),
   };
 
-  spdy::SpdySerializedFrame resp3(
-      spdy_util2.ConstructSpdyGetReply(nullptr, 0, 1));
+  spdy::SpdySerializedFrame resp3(spdy_util2.ConstructSpdyGetReply(
+      base::span<const std::string_view>(), 1));
   spdy::SpdySerializedFrame body3(spdy_util2.ConstructSpdyDataFrame(1, true));
   MockRead reads2[] = {CreateMockRead(resp3, 1), CreateMockRead(body3, 2),
                        MockRead(ASYNC, 0, 3)};
@@ -24908,7 +27137,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest,
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
   MockRead data_reads[] = {
       MockRead("HTTP/1.0 200 OK\r\n"),
@@ -24957,7 +27186,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest, DontCreateReportHttp) {
       MockWrite("GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, extra_header_string.data(), extra_header_string.size()),
+      MockWrite(ASYNC, extra_header_string),
   };
 
   StaticSocketDataProvider data(data_reads, data_writes);
@@ -25131,7 +27360,7 @@ TEST_P(HttpNetworkTransactionNetworkErrorLoggingTest, ReportElapsedTime) {
                 "GET / HTTP/1.1\r\n"
                 "Host: www.example.org\r\n"
                 "Connection: keep-alive\r\n"),
-      MockWrite(ASYNC, 1, extra_header_string.data()),
+      MockWrite(ASYNC, 1, extra_header_string),
   };
 
   std::vector<MockRead> data_reads = {
@@ -25246,7 +27475,7 @@ TEST_P(HttpNetworkTransactionTest, ZeroRTTDoesntConfirm) {
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(1, response->headers->GetContentLength());
+  EXPECT_EQ(1u, response->headers->GetContentLength()->InBytes());
 
   // Check that ConfirmHandshake wasn't called.
   ASSERT_FALSE(ssl.ConfirmDataConsumed());
@@ -25314,7 +27543,7 @@ TEST_P(HttpNetworkTransactionTest, ZeroRTTSyncConfirmSyncWrite) {
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(1, response->headers->GetContentLength());
+  EXPECT_EQ(1u, response->headers->GetContentLength()->InBytes());
 
   // Check that the Write didn't get called before ConfirmHandshake completed.
   ASSERT_FALSE(ssl.WriteBeforeConfirm());
@@ -25379,7 +27608,7 @@ TEST_P(HttpNetworkTransactionTest, ZeroRTTSyncConfirmAsyncWrite) {
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(1, response->headers->GetContentLength());
+  EXPECT_EQ(1u, response->headers->GetContentLength()->InBytes());
 
   // Check that the Write didn't get called before ConfirmHandshake completed.
   ASSERT_FALSE(ssl.WriteBeforeConfirm());
@@ -25437,7 +27666,7 @@ TEST_P(HttpNetworkTransactionTest, ZeroRTTAsyncConfirmSyncWrite) {
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(1, response->headers->GetContentLength());
+  EXPECT_EQ(1u, response->headers->GetContentLength()->InBytes());
 
   // Check that the Write didn't get called before ConfirmHandshake completed.
   ASSERT_FALSE(ssl.WriteBeforeConfirm());
@@ -25501,7 +27730,7 @@ TEST_P(HttpNetworkTransactionTest, ZeroRTTAsyncConfirmAsyncWrite) {
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->headers);
   EXPECT_EQ(200, response->headers->response_code());
-  EXPECT_EQ(1, response->headers->GetContentLength());
+  EXPECT_EQ(1u, response->headers->GetContentLength()->InBytes());
 
   // Check that the Write didn't get called before ConfirmHandshake completed.
   ASSERT_FALSE(ssl.WriteBeforeConfirm());
@@ -25607,7 +27836,7 @@ TEST_P(HttpNetworkTransactionTest, ZeroRTTReject) {
       ASSERT_TRUE(response);
       ASSERT_TRUE(response->headers);
       EXPECT_EQ(200, response->headers->response_code());
-      EXPECT_EQ(1, response->headers->GetContentLength());
+      EXPECT_EQ(1u, response->headers->GetContentLength()->InBytes());
     }
   }
 }
@@ -26358,12 +28587,11 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolation) {
   for (bool partition_connections : {false, true}) {
     SCOPED_TRACE(partition_connections);
 
-    base::test::ScopedFeatureList feature_list;
     if (partition_connections) {
-      feature_list.InitAndEnableFeature(
+      AddScopedFeatureList().InitAndEnableFeature(
           features::kPartitionConnectionsByNetworkIsolationKey);
     } else {
-      feature_list.InitAndDisableFeature(
+      AddScopedFeatureList().InitAndDisableFeature(
           features::kPartitionConnectionsByNetworkIsolationKey);
     }
 
@@ -26540,12 +28768,11 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
     for (bool partition_connections : {false, true}) {
       SCOPED_TRACE(partition_connections);
 
-      base::test::ScopedFeatureList feature_list;
       if (partition_connections) {
-        feature_list.InitAndEnableFeature(
+        AddScopedFeatureList().InitAndEnableFeature(
             features::kPartitionConnectionsByNetworkIsolationKey);
       } else {
-        feature_list.InitAndDisableFeature(
+        AddScopedFeatureList().InitAndDisableFeature(
             features::kPartitionConnectionsByNetworkIsolationKey);
       }
 
@@ -26559,7 +28786,8 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
       spdy::SpdySerializedFrame unpartitioned_req1(
           spdy_util.ConstructSpdyGet(url1, 1, LOWEST));
       spdy::SpdySerializedFrame unpartitioned_response1(
-          spdy_util.ConstructSpdyGetReply(nullptr, 0, 1));
+          spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          1));
       spdy::SpdySerializedFrame unpartitioned_body1(
           spdy_util.ConstructSpdyDataFrame(1, "1", true));
       spdy_util.UpdateWithStreamDestruction(1);
@@ -26567,7 +28795,8 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
       spdy::SpdySerializedFrame unpartitioned_req2(
           spdy_util.ConstructSpdyGet(url2, 3, LOWEST));
       spdy::SpdySerializedFrame unpartitioned_response2(
-          spdy_util.ConstructSpdyGetReply(nullptr, 0, 3));
+          spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          3));
       spdy::SpdySerializedFrame unpartitioned_body2(
           spdy_util.ConstructSpdyDataFrame(3, "2", true));
       spdy_util.UpdateWithStreamDestruction(3);
@@ -26575,7 +28804,8 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
       spdy::SpdySerializedFrame unpartitioned_req3(
           spdy_util.ConstructSpdyGet(url3, 5, LOWEST));
       spdy::SpdySerializedFrame unpartitioned_response3(
-          spdy_util.ConstructSpdyGetReply(nullptr, 0, 5));
+          spdy_util.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                          5));
       spdy::SpdySerializedFrame unpartitioned_body3(
           spdy_util.ConstructSpdyDataFrame(5, "3", true));
 
@@ -26604,7 +28834,8 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
       spdy::SpdySerializedFrame partitioned_req1(
           spdy_util2.ConstructSpdyGet(url1, 1, LOWEST));
       spdy::SpdySerializedFrame partitioned_response1(
-          spdy_util2.ConstructSpdyGetReply(nullptr, 0, 1));
+          spdy_util2.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                           1));
       spdy::SpdySerializedFrame partitioned_body1(
           spdy_util2.ConstructSpdyDataFrame(1, "1", true));
       spdy_util2.UpdateWithStreamDestruction(1);
@@ -26612,7 +28843,8 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
       spdy::SpdySerializedFrame partitioned_req3(
           spdy_util2.ConstructSpdyGet(url3, 3, LOWEST));
       spdy::SpdySerializedFrame partitioned_response3(
-          spdy_util2.ConstructSpdyGetReply(nullptr, 0, 3));
+          spdy_util2.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                           3));
       spdy::SpdySerializedFrame partitioned_body3(
           spdy_util2.ConstructSpdyDataFrame(3, "3", true));
 
@@ -26633,7 +28865,8 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
       spdy::SpdySerializedFrame partitioned_req2(
           spdy_util3.ConstructSpdyGet(url2, 1, LOWEST));
       spdy::SpdySerializedFrame partitioned_response2(
-          spdy_util3.ConstructSpdyGetReply(nullptr, 0, 1));
+          spdy_util3.ConstructSpdyGetReply(base::span<const std::string_view>(),
+                                           1));
       spdy::SpdySerializedFrame partitioned_body2(
           spdy_util3.ConstructSpdyDataFrame(1, "2", true));
 
@@ -26655,9 +28888,9 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
       // No need to segment SSLDataProviders by whether or not partitioning is
       // enabled.
       SSLSocketDataProvider ssl_data1(ASYNC, OK);
-      ssl_data1.next_proto = kProtoHTTP2;
+      ssl_data1.next_proto = NextProto::kProtoHTTP2;
       SSLSocketDataProvider ssl_data2(ASYNC, OK);
-      ssl_data2.next_proto = kProtoHTTP2;
+      ssl_data2.next_proto = NextProto::kProtoHTTP2;
 
       if (partition_connections) {
         session_deps_.socket_factory->AddSocketDataProvider(&partitioned_data1);
@@ -26730,8 +28963,7 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationH2) {
 // issue a request and make sure the correct socket is used. Loops three times,
 // expecting to use the first preconnect, second preconnect, and neither.
 TEST_P(HttpNetworkTransactionTest, NetworkIsolationPreconnect) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(
+  AddScopedFeatureList().InitAndEnableFeature(
       features::kPartitionConnectionsByNetworkIsolationKey);
 
   enum class TestCase {
@@ -26824,11 +29056,13 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationPreconnect) {
 
     request.network_isolation_key = preconnect1_isolation_key;
     request.network_anonymization_key = preconnect1_anonymization_key;
-    session->http_stream_factory()->PreconnectStreams(1, request);
+    session->http_stream_factory()->PreconnectStreams(1, request,
+                                                      base::OnceClosure());
 
     request.network_isolation_key = preconnect2_isolation_key;
     request.network_anonymization_key = preconnect2_anonymization_key;
-    session->http_stream_factory()->PreconnectStreams(1, request);
+    session->http_stream_factory()->PreconnectStreams(1, request,
+                                                      base::OnceClosure());
 
     request.network_isolation_key = network_isolation_key_for_request;
     request.network_anonymization_key = network_anonymization_key_for_request;
@@ -26869,8 +29103,7 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationPreconnect) {
 // Test that the NetworkAnonymizationKey is passed down to SSLConfig so the
 // session cache is isolated.
 TEST_P(HttpNetworkTransactionTest, NetworkIsolationSSL) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(
+  AddScopedFeatureList().InitAndEnableFeature(
       features::kPartitionConnectionsByNetworkIsolationKey);
 
   const SchemefulSite kSite1(GURL("http://origin1/"));
@@ -26993,8 +29226,7 @@ TEST_P(HttpNetworkTransactionTest, NetworkIsolationSSL) {
 // Test that the NetworkAnonymizationKey is passed down to SSLConfig so the
 // session cache is isolated, for both origins and proxies.
 TEST_P(HttpNetworkTransactionTest, NetworkIsolationSSLProxy) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(
+  AddScopedFeatureList().InitAndEnableFeature(
       features::kPartitionConnectionsByNetworkIsolationKey);
 
   session_deps_.proxy_resolution_service =
@@ -27770,7 +30002,6 @@ TEST_P(HttpNetworkTransactionTest, SetProxyInfoInResponse_Direct) {
   HttpResponseInfo response_info;
   HttpNetworkTransaction::SetProxyInfoInResponse(proxy_info, &response_info);
   EXPECT_EQ(response_info.WasFetchedViaProxy(), false);
-  EXPECT_EQ(response_info.proxy_chain.is_for_ip_protection(), false);
   EXPECT_EQ(response_info.proxy_chain, ProxyChain::Direct());
 }
 
@@ -27783,7 +30014,6 @@ TEST_P(HttpNetworkTransactionTest, SetProxyInfoInResponse_Proxied) {
   HttpResponseInfo response_info;
   HttpNetworkTransaction::SetProxyInfoInResponse(proxy_info, &response_info);
   EXPECT_EQ(response_info.WasFetchedViaProxy(), true);
-  EXPECT_EQ(response_info.proxy_chain.is_for_ip_protection(), false);
   EXPECT_EQ(response_info.proxy_chain, proxy_chain);
 }
 
@@ -27794,197 +30024,19 @@ TEST_P(HttpNetworkTransactionTest, SetProxyInfoInResponse_Empty) {
   HttpNetworkTransaction::SetProxyInfoInResponse(empty_proxy_info,
                                                  &response_info);
   EXPECT_EQ(response_info.WasFetchedViaProxy(), false);
-  EXPECT_EQ(response_info.proxy_chain.is_for_ip_protection(), false);
   EXPECT_FALSE(response_info.proxy_chain.IsValid());
 }
 
-// Test behavior of SetProxyInfoInResponse with a proxied connection for IP
-// protection.
-TEST_P(HttpNetworkTransactionTest, SetProxyInfoInResponse_IpProtectionProxied) {
-  ProxyInfo proxy_info;
-  ProxyChain ip_protection_proxy_chain =
-      ProxyChain::ForIpProtection({ProxyServer::FromSchemeHostAndPort(
-          ProxyServer::SCHEME_HTTPS, "prx", 443)});
-  proxy_info.UseProxyChain(ip_protection_proxy_chain);
-  HttpResponseInfo response_info;
-  HttpNetworkTransaction::SetProxyInfoInResponse(proxy_info, &response_info);
-  EXPECT_EQ(response_info.WasFetchedViaProxy(), true);
-  EXPECT_EQ(response_info.proxy_chain.is_for_ip_protection(), true);
-  EXPECT_EQ(response_info.proxy_chain, ip_protection_proxy_chain);
-}
+TEST_P(HttpNetworkTransactionTest, EarlyHintsWithAltSvcHeader) {
+  AddScopedFeatureList().InitWithFeatures(
+      // enabled features
+      {features::kEnableEarlyHintsOnHttp11},  // Enable Early Hints on HTTP/1.1
+      // disabled features
+      {});
 
-// Test behavior of SetProxyInfoInResponse with a direct connection for IP
-// protection.
-TEST_P(HttpNetworkTransactionTest, SetProxyInfoInResponse_IpProtectionDirect) {
-  ProxyInfo proxy_info;
-  const ProxyChain kIpProtectionDirectChain = ProxyChain::ForIpProtection({});
-  proxy_info.UseProxyChain(kIpProtectionDirectChain);
-  HttpResponseInfo response_info;
-  HttpNetworkTransaction::SetProxyInfoInResponse(proxy_info, &response_info);
-  EXPECT_EQ(response_info.WasFetchedViaProxy(), false);
-  EXPECT_EQ(response_info.proxy_chain.is_for_ip_protection(), true);
-  EXPECT_EQ(response_info.proxy_chain, kIpProtectionDirectChain);
-}
-
-class IpProtectionProxyDelegate : public TestProxyDelegate {
- public:
-  IpProtectionProxyDelegate() {
-    set_extra_header_name(HttpRequestHeaders::kAuthorization);
-  }
-
-  // ProxyDelegate implementation:
-  void OnResolveProxy(const GURL& url,
-                      const NetworkAnonymizationKey& network_anonymization_key,
-                      const std::string& method,
-                      const ProxyRetryInfoMap& proxy_retry_info,
-                      ProxyInfo* result) override {
-    ProxyList proxy_list;
-    proxy_list.AddProxyChain(proxy_chain());
-
-    // For IP Protection we always want to fallback to direct, so emulate the
-    // behavior of NetworkServiceProxyDelegate where a direct chain will always
-    // be added as the last ProxyList entry.
-    if (!proxy_chain().is_direct()) {
-      proxy_list.AddProxyChain(ProxyChain::Direct());
-    }
-
-    result->UseProxyList(proxy_list);
-  }
-
-  static std::string GetAuthorizationHeaderValue(
-      const ProxyServer& proxy_server) {
-    return GetExtraHeaderValue(proxy_server);
-  }
-};
-
-// Test that for requests sent through an IP Protection proxy, the
-// 'IP-Protection' header is sent as expected when the feature is enabled.
-TEST_P(HttpNetworkTransactionTest,
-       HttpsNestedProxyIpProtectionRequestHeaderAddedWhenEnabled) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeatureWithParameters(
-      features::kEnableIpProtectionProxy,
-      {{features::kIpPrivacyAddHeaderToProxiedRequests.name, "true"}});
-
-  HttpRequestInfo request;
-  request.method = "GET";
-  request.url = GURL("https://www.example.org/");
-  request.traffic_annotation =
-      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
-
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({kProxyServer1, kProxyServer2});
-
-  session_deps_.proxy_resolution_service =
-      ConfiguredProxyResolutionService::CreateFixedForTest(
-          "https://not-used:70", TRAFFIC_ANNOTATION_FOR_TESTS);
-  session_deps_.proxy_delegate = std::make_unique<IpProtectionProxyDelegate>();
-  auto* proxy_delegate = static_cast<IpProtectionProxyDelegate*>(
-      session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kNestedProxyChain);
-  session_deps_.proxy_resolution_service->SetProxyDelegate(proxy_delegate);
-  session_deps_.net_log = NetLog::Get();
-  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
-
-  const std::string kProxyServer1AuthHeaderValue =
-      IpProtectionProxyDelegate::GetAuthorizationHeaderValue(kProxyServer1);
-  const std::string kProxyServer2AuthHeaderValue =
-      IpProtectionProxyDelegate::GetAuthorizationHeaderValue(kProxyServer2);
-
-  const std::string kProxyServer2Connect = base::StringPrintf(
-      "CONNECT proxy2.test:71 HTTP/1.1\r\n"
-      "Host: proxy2.test:71\r\n"
-      "Proxy-Connection: keep-alive\r\n"
-      "User-Agent: test-ua\r\n"
-      "Authorization: %s\r\n\r\n",
-      kProxyServer1AuthHeaderValue.c_str());
-  const std::string kEndpointConnect = base::StringPrintf(
-      "CONNECT www.example.org:443 HTTP/1.1\r\n"
-      "Host: www.example.org:443\r\n"
-      "Proxy-Connection: keep-alive\r\n"
-      "User-Agent: test-ua\r\n"
-      "Authorization: %s\r\n\r\n",
-      kProxyServer2AuthHeaderValue.c_str());
-
-  MockWrite data_writes[] = {
-      MockWrite(kProxyServer2Connect.c_str()),
-      MockWrite(kEndpointConnect.c_str()),
-      MockWrite("GET / HTTP/1.1\r\n"
-                "Host: www.example.org\r\n"
-                "Connection: keep-alive\r\n"
-                "IP-Protection: 1\r\n\r\n"),
-  };
-
-  MockRead data_reads[] = {
-      MockRead("HTTP/1.1 200 Connection Established\r\n\r\n"),
-      MockRead("HTTP/1.1 200 Connection Established\r\n\r\n"),
-      MockRead("HTTP/1.1 200\r\n\r\n"),
-      MockRead(SYNCHRONOUS, OK),
-  };
-
-  StaticSocketDataProvider data(data_reads, data_writes);
-  session_deps_.socket_factory->AddSocketDataProvider(&data);
-
-  SSLSocketDataProvider ssl(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
-
-  SSLSocketDataProvider ssl2(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
-
-  SSLSocketDataProvider ssl3(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
-
-  TestCompletionCallback callback;
-
-  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
-
-  int rv = trans.Start(&request, callback.callback(),
-                       NetLogWithSource::Make(NetLogSourceType::NONE));
-  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
-  rv = callback.WaitForResult();
-  EXPECT_THAT(rv, IsOk());
-
-  const HttpResponseInfo* response = trans.GetResponseInfo();
-  ASSERT_TRUE(response);
-  ASSERT_TRUE(response->headers);
-  EXPECT_EQ("HTTP/1.1 200", response->headers->GetStatusLine());
-}
-
-// Test that for direct requests that are marked as being for IP Protection, the
-// 'IP-Protection' header is not sent even when the feature is enabled. This
-// test should be removed once `kIpPrivacyDirectOnly` is.
-TEST_P(HttpNetworkTransactionTest,
-       HttpsNestedProxyIpProtectionRequestHeaderNotAddedForIpProtectionDirect) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeatureWithParameters(
-      features::kEnableIpProtectionProxy,
-      {{features::kIpPrivacyAddHeaderToProxiedRequests.name, "true"},
-       {features::kIpPrivacyDirectOnly.name, "true"}});
-
-  HttpRequestInfo request;
-  request.method = "GET";
-  request.url = GURL("https://www.example.org/");
-  request.traffic_annotation =
-      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
-
-  const auto kIpProtectionDirectChain =
-      ProxyChain::ForIpProtection(std::vector<ProxyServer>());
-
-  session_deps_.proxy_resolution_service =
-      ConfiguredProxyResolutionService::CreateFixedForTest(
-          "https://not-used:70", TRAFFIC_ANNOTATION_FOR_TESTS);
-  session_deps_.proxy_delegate = std::make_unique<IpProtectionProxyDelegate>();
-  auto* proxy_delegate = static_cast<IpProtectionProxyDelegate*>(
-      session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kIpProtectionDirectChain);
-  session_deps_.proxy_resolution_service->SetProxyDelegate(proxy_delegate);
-  session_deps_.net_log = NetLog::Get();
-  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
+  // Enable QUIC
+  session_deps_.enable_quic = true;
+  session_deps_.enable_http2_alternative_service = true;
 
   MockWrite data_writes[] = {
       MockWrite("GET / HTTP/1.1\r\n"
@@ -27993,258 +30045,458 @@ TEST_P(HttpNetworkTransactionTest,
   };
 
   MockRead data_reads[] = {
-      MockRead("HTTP/1.1 200\r\n\r\n"),
-      MockRead(SYNCHRONOUS, OK),
+      MockRead("HTTP/1.1 103 Early Hints\r\n"
+               "alt-svc: h3=\":443\"; ma=86400\r\n"
+               "\r\n"),
+      MockRead("HTTP/1.1 200 OK\r\n"
+               "Content-Type: text/html\r\n"
+               "Content-Length: 5\r\n"
+               "\r\n"
+               "Hello"),
   };
 
-  StaticSocketDataProvider data(data_reads, data_writes);
-  session_deps_.socket_factory->AddSocketDataProvider(&data);
+  StaticSocketDataProvider reads(data_reads, data_writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&reads);
 
   SSLSocketDataProvider ssl(ASYNC, OK);
+  // Add certificate to make SSL info valid
+  scoped_refptr<X509Certificate> cert(
+      ImportCertFromFile(GetTestCertsDirectory(), "ok_cert.pem"));
+  ASSERT_TRUE(cert);
+  ssl.ssl_info.cert = cert;
+  ssl.ssl_info.cert_status = 0;
   session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
 
-  TestCompletionCallback callback;
-
-  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
-
-  int rv = trans.Start(&request, callback.callback(),
-                       NetLogWithSource::Make(NetLogSourceType::NONE));
-  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
-  rv = callback.WaitForResult();
-  EXPECT_THAT(rv, IsOk());
-
-  const HttpResponseInfo* response = trans.GetResponseInfo();
-  ASSERT_TRUE(response);
-  ASSERT_TRUE(response->headers);
-  EXPECT_EQ("HTTP/1.1 200", response->headers->GetStatusLine());
-}
-
-// Test that for requests sent through an IP Protection proxy, the
-// 'IP-Protection' header is not sent if the feature is disabled.
-TEST_P(HttpNetworkTransactionTest,
-       HttpsNestedProxyIpProtectionRequestHeaderNotAddedIfFeatureDisabled) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeatureWithParameters(
-      features::kEnableIpProtectionProxy,
-      {{features::kIpPrivacyAddHeaderToProxiedRequests.name, "false"}});
+  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
 
   HttpRequestInfo request;
   request.method = "GET";
   request.url = GURL("https://www.example.org/");
   request.traffic_annotation =
-      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+      net::MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
 
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({kProxyServer1, kProxyServer2});
+  std::unique_ptr<HttpNetworkTransaction> trans(
+      new HttpNetworkTransaction(DEFAULT_PRIORITY, session.get()));
 
-  session_deps_.proxy_resolution_service =
-      ConfiguredProxyResolutionService::CreateFixedForTest(
-          "https://not-used:70", TRAFFIC_ANNOTATION_FOR_TESTS);
-  session_deps_.proxy_delegate = std::make_unique<IpProtectionProxyDelegate>();
-  auto* proxy_delegate = static_cast<IpProtectionProxyDelegate*>(
-      session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kNestedProxyChain);
-  session_deps_.proxy_resolution_service->SetProxyDelegate(proxy_delegate);
-  session_deps_.net_log = NetLog::Get();
-  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
-
-  const std::string kProxyServer1AuthHeaderValue =
-      IpProtectionProxyDelegate::GetAuthorizationHeaderValue(kProxyServer1);
-  const std::string kProxyServer2AuthHeaderValue =
-      IpProtectionProxyDelegate::GetAuthorizationHeaderValue(kProxyServer2);
-
-  const std::string kProxyServer2Connect = base::StringPrintf(
-      "CONNECT proxy2.test:71 HTTP/1.1\r\n"
-      "Host: proxy2.test:71\r\n"
-      "Proxy-Connection: keep-alive\r\n"
-      "User-Agent: test-ua\r\n"
-      "Authorization: %s\r\n\r\n",
-      kProxyServer1AuthHeaderValue.c_str());
-  const std::string kEndpointConnect = base::StringPrintf(
-      "CONNECT www.example.org:443 HTTP/1.1\r\n"
-      "Host: www.example.org:443\r\n"
-      "Proxy-Connection: keep-alive\r\n"
-      "User-Agent: test-ua\r\n"
-      "Authorization: %s\r\n\r\n",
-      kProxyServer2AuthHeaderValue.c_str());
-
-  MockWrite data_writes[] = {
-      MockWrite(kProxyServer2Connect.c_str()),
-      MockWrite(kEndpointConnect.c_str()),
-      MockWrite("GET / HTTP/1.1\r\n"
-                "Host: www.example.org\r\n"
-                "Connection: keep-alive\r\n\r\n"),
-  };
-
-  MockRead data_reads[] = {
-      MockRead("HTTP/1.1 200 Connection Established\r\n\r\n"),
-      MockRead("HTTP/1.1 200 Connection Established\r\n\r\n"),
-      MockRead("HTTP/1.1 200\r\n\r\n"),
-      MockRead(SYNCHRONOUS, OK),
-  };
-
-  StaticSocketDataProvider data(data_reads, data_writes);
-  session_deps_.socket_factory->AddSocketDataProvider(&data);
-
-  SSLSocketDataProvider ssl(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl);
-
-  SSLSocketDataProvider ssl2(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
-
-  SSLSocketDataProvider ssl3(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
+  // Add early response headers callback to ensure 103 response is processed
+  bool early_hints_received = false;
+  trans->SetEarlyResponseHeadersCallback(base::BindLambdaForTesting(
+      [&early_hints_received](
+          scoped_refptr<const HttpResponseHeaders> headers) {
+        EXPECT_EQ(103, headers->response_code());
+        early_hints_received = true;
+      }));
 
   TestCompletionCallback callback;
-
-  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
-
-  int rv = trans.Start(&request, callback.callback(),
-                       NetLogWithSource::Make(NetLogSourceType::NONE));
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
   EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
   rv = callback.WaitForResult();
   EXPECT_THAT(rv, IsOk());
 
-  const HttpResponseInfo* response = trans.GetResponseInfo();
+  // Verify early hints were received
+  EXPECT_TRUE(early_hints_received);
+
+  // Verify final response
+  const HttpResponseInfo* response = trans->GetResponseInfo();
   ASSERT_TRUE(response);
-  ASSERT_TRUE(response->headers);
-  EXPECT_EQ("HTTP/1.1 200", response->headers->GetStatusLine());
-}
+  EXPECT_EQ(200, response->headers->response_code());
+  ASSERT_TRUE(response->ssl_info.is_valid());  // Verify SSL info is valid
 
-// Test that for a request that fails to be sent through an IP Protection proxy,
-// after we fallback to direct the 'IP-Protection' header is not added to the
-// request headers.
-TEST_P(HttpNetworkTransactionTest,
-       HttpsNestedProxyIpProtectionRequestHeaderNotAddedAfterFallback) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeatureWithParameters(
-      features::kEnableIpProtectionProxy,
-      {{features::kIpPrivacyAddHeaderToProxiedRequests.name, "true"}});
-  HttpRequestInfo request;
-  request.method = "GET";
-  request.url = GURL("https://www.example.org/");
-  request.traffic_annotation =
-      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
-
-  const ProxyServer kProxyServer1{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy1.test", 70)};
-  const ProxyServer kProxyServer2{ProxyServer::SCHEME_HTTPS,
-                                  HostPortPair("proxy2.test", 71)};
-  ProxyChain kNestedProxyChain =
-      ProxyChain::ForIpProtection({kProxyServer1, kProxyServer2});
-
-  session_deps_.proxy_resolution_service =
-      ConfiguredProxyResolutionService::CreateFixedForTest(
-          "https://not-used:70", TRAFFIC_ANNOTATION_FOR_TESTS);
-  session_deps_.proxy_delegate = std::make_unique<IpProtectionProxyDelegate>();
-  auto* proxy_delegate = static_cast<IpProtectionProxyDelegate*>(
-      session_deps_.proxy_delegate.get());
-  proxy_delegate->set_proxy_chain(kNestedProxyChain);
-  session_deps_.proxy_resolution_service->SetProxyDelegate(proxy_delegate);
-  session_deps_.net_log = NetLog::Get();
-  std::unique_ptr<HttpNetworkSession> session(CreateSession(&session_deps_));
-
-  const std::string kProxyServer1AuthHeaderValue =
-      IpProtectionProxyDelegate::GetAuthorizationHeaderValue(kProxyServer1);
-
-  const std::string kProxyServer2Connect = base::StringPrintf(
-      "CONNECT proxy2.test:71 HTTP/1.1\r\n"
-      "Host: proxy2.test:71\r\n"
-      "Proxy-Connection: keep-alive\r\n"
-      "User-Agent: test-ua\r\n"
-      "Authorization: %s\r\n\r\n",
-      kProxyServer1AuthHeaderValue.c_str());
-
-  MockWrite data_writes1[] = {
-      MockWrite(kProxyServer2Connect.c_str()),
-  };
-
-  MockRead data_reads1[] = {
-      MockRead("HTTP/1.1 401 Not Authorized\r\n\r\n"),
-      MockRead(SYNCHRONOUS, OK),
-  };
-
-  StaticSocketDataProvider data1(data_reads1, data_writes1);
-  session_deps_.socket_factory->AddSocketDataProvider(&data1);
-
-  SSLSocketDataProvider ssl1(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl1);
-
-  // The proxy delegate should implement falling back to direct after an error,
-  // and we don't expect any proxying or an IP Protection request header on the
-  // GET.
-  MockWrite data_writes2[] = {
-      MockWrite("GET / HTTP/1.1\r\n"
-                "Host: www.example.org\r\n"
-                "Connection: keep-alive\r\n\r\n"),
-  };
-
-  MockRead data_reads2[] = {
-      MockRead("HTTP/1.1 200\r\n\r\n"),
-      MockRead(SYNCHRONOUS, OK),
-  };
-
-  StaticSocketDataProvider data2(data_reads2, data_writes2);
-  session_deps_.socket_factory->AddSocketDataProvider(&data2);
-
-  SSLSocketDataProvider ssl2(ASYNC, OK);
-  session_deps_.socket_factory->AddSSLSocketDataProvider(&ssl2);
-
-  TestCompletionCallback callback;
-
-  HttpNetworkTransaction trans(DEFAULT_PRIORITY, session.get());
-
-  int rv = trans.Start(&request, callback.callback(),
-                       NetLogWithSource::Make(NetLogSourceType::NONE));
-  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
-
-  rv = callback.WaitForResult();
+  std::string response_data;
+  rv = ReadTransaction(trans.get(), &response_data);
   EXPECT_THAT(rv, IsOk());
+  EXPECT_EQ("Hello", response_data);
 
-  const HttpResponseInfo* response = trans.GetResponseInfo();
-  ASSERT_TRUE(response);
-  ASSERT_TRUE(response->headers);
-  EXPECT_EQ("HTTP/1.1 200", response->headers->GetStatusLine());
+  // Verify Alt-Svc was processed
+  HttpServerProperties* http_server_properties =
+      session->http_server_properties();
+  url::SchemeHostPort server(request.url);
+  const AlternativeServiceInfoVector alternative_service_info_vector =
+      http_server_properties->GetAlternativeServiceInfos(
+          server, NetworkAnonymizationKey());
+
+  ASSERT_EQ(1u, alternative_service_info_vector.size());
+  EXPECT_EQ(NextProto::kProtoQUIC,
+            alternative_service_info_vector[0].protocol());
+  EXPECT_EQ(443, alternative_service_info_vector[0].alternative_service().port);
+  EXPECT_EQ("www.example.org",
+            alternative_service_info_vector[0].alternative_service().host);
 }
 
-// Tests specific to the HappyEyeballsV3 feature.
-// TODO(crbug.com/346835898): Find ways to run more tests with the
-// HappyEyeballsV3 feature enabled.
-class HttpNetworkTransactionPoolTest : public HttpNetworkTransactionTest {
- public:
-  HttpNetworkTransactionPoolTest() {
-    feature_list_.InitAndEnableFeature(features::kHappyEyeballsV3);
+// Verify the expected values for normal/websocket pools that are
+// direct/proxied.
+TEST_P(HttpNetworkTransactionTest, ProxyAdditionalCapacity) {
+  ClientSocketPoolManager::set_socket_soft_cap_per_pool_for_test(
+      HttpNetworkSession::SocketPoolType::kNormal, 256);
+  ClientSocketPoolManager::set_socket_soft_cap_per_pool_for_test(
+      HttpNetworkSession::SocketPoolType::kWebSocket, 256);
+  AddScopedFeatureList().InitAndEnableFeatureWithParameters(
+      features::kTcpSocketPoolLimitRandomization,
+      {
+          {
+              "TcpSocketPoolLimitRandomizationBase",
+              "0.1",
+          },
+          {
+              "TcpSocketPoolLimitRandomizationMinimum",
+              "0.3",
+          },
+          {
+              "TcpSocketPoolLimitRandomizationNoise",
+              "0.4",
+          },
+      });
+  SocketPoolAdditionalCapacity empty_pool =
+      SocketPoolAdditionalCapacity::CreateEmpty();
+  SocketPoolAdditionalCapacity real_poll_256 =
+      SocketPoolAdditionalCapacity::CreateForTest(
+          /*base=*/0.1, /*capacity=*/256, /*minimum=*/0.3, /*noise=*/0.4);
+  SocketPoolAdditionalCapacity real_poll_128 =
+      SocketPoolAdditionalCapacity::CreateForTest(
+          /*base=*/0.1, /*capacity=*/128, /*minimum=*/0.3, /*noise=*/0.4);
+  for (bool allow_proxy_pool_randomization : {true, false}) {
+    ClientSocketPoolManager::set_allow_size_randomization_for_proxy(
+        allow_proxy_pool_randomization);
+    std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+    EXPECT_EQ(session
+                  ->GetSocketPool(HttpNetworkSession::SocketPoolType::kNormal,
+                                  ProxyChain::Direct())
+                  ->AdditionalCapacityForTest(),
+              real_poll_256);
+    EXPECT_EQ(
+        session
+            ->GetSocketPool(HttpNetworkSession::SocketPoolType::kWebSocket,
+                            ProxyChain::Direct())
+            ->AdditionalCapacityForTest(),
+        real_poll_256);
+    EXPECT_EQ(session
+                  ->GetSocketPool(
+                      HttpNetworkSession::SocketPoolType::kNormal,
+                      ProxyChain(ProxyServer::SCHEME_HTTPS,
+                                 SameProxyWithDifferentSchemesProxyResolver::
+                                     ProxyHostPortPair()))
+                  ->AdditionalCapacityForTest(),
+              allow_proxy_pool_randomization ? real_poll_128 : empty_pool);
+    EXPECT_EQ(session
+                  ->GetSocketPool(
+                      HttpNetworkSession::SocketPoolType::kWebSocket,
+                      ProxyChain(ProxyServer::SCHEME_HTTPS,
+                                 SameProxyWithDifferentSchemesProxyResolver::
+                                     ProxyHostPortPair()))
+                  ->AdditionalCapacityForTest(),
+              allow_proxy_pool_randomization ? real_poll_128 : empty_pool);
   }
+}
 
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
+TEST_P(HttpNetworkTransactionTest, TerminalStateAborted) {
+  StaticSocketDataProvider data;
+  data.set_connect_data(MockConnect(SYNCHRONOUS, ERR_IO_PENDING));
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
 
-INSTANTIATE_TEST_SUITE_P(All,
-                         HttpNetworkTransactionPoolTest,
-                         ::testing::ValuesIn(GetTestParams()));
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
 
-TEST_P(HttpNetworkTransactionPoolTest, SwitchToHttpStreamPool) {
-  MockRead data_reads[] = {
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(rv, IsError(ERR_IO_PENDING));
+
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample(
+      "Net.NetworkTransaction.TerminalState",
+      HttpNetworkTransaction::TerminalState::kAborted, 1);
+}
+
+TEST_P(HttpNetworkTransactionTest,
+       TerminalStateNetworkChangedBeforeSendingRequest) {
+  StaticSocketDataProvider data;
+  data.set_connect_data(MockConnect(ASYNC, ERR_NETWORK_CHANGED));
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsError(ERR_NETWORK_CHANGED));
+
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample("Net.NetworkTransaction.TerminalState",
+                                       HttpNetworkTransaction::TerminalState::
+                                           kNetworkChangedBeforeSendingRequest,
+                                       1);
+}
+
+TEST_P(HttpNetworkTransactionTest,
+       TerminalStateOtherErrorBeforeSendingRequest) {
+  StaticSocketDataProvider data;
+  data.set_connect_data(MockConnect(ASYNC, ERR_CONNECTION_REFUSED));
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsError(ERR_CONNECTION_REFUSED));
+
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample(
+      "Net.NetworkTransaction.TerminalState",
+      HttpNetworkTransaction::TerminalState::kOtherErrorBeforeSendingRequest,
+      1);
+}
+
+TEST_P(HttpNetworkTransactionTest,
+       TerminalStateNetworkChangedAfterSendingRequest) {
+  MockWrite writes[] = {
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n\r\n")};
+  MockRead reads[] = {MockRead(ASYNC, ERR_NETWORK_CHANGED)};
+
+  StaticSocketDataProvider data(reads, writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsError(ERR_NETWORK_CHANGED));
+
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample(
+      "Net.NetworkTransaction.TerminalState",
+      HttpNetworkTransaction::TerminalState::kNetworkChangedAfterSendingRequest,
+      1);
+}
+
+TEST_P(HttpNetworkTransactionTest, TerminalStateOtherErrorAfterSendingRequest) {
+  MockWrite writes[] = {
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n\r\n")};
+  MockRead reads[] = {MockRead(ASYNC, ERR_CONNECTION_RESET)};
+
+  StaticSocketDataProvider data(reads, writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsError(ERR_CONNECTION_RESET));
+
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample(
+      "Net.NetworkTransaction.TerminalState",
+      HttpNetworkTransaction::TerminalState::kOtherErrorAfterSendingRequest, 1);
+}
+
+TEST_P(HttpNetworkTransactionTest, TerminalStateOtherErrorWhileReadingBody) {
+  MockWrite writes[] = {
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n\r\n")};
+  MockRead reads[] = {
+      MockRead("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"),
+      MockRead(ASYNC, ERR_CONNECTION_RESET),
+  };
+
+  StaticSocketDataProvider data(reads, writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsOk());
+
+  std::string response_data;
+  EXPECT_THAT(ReadTransaction(trans.get(), &response_data),
+              IsError(ERR_CONNECTION_RESET));
+
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample(
+      "Net.NetworkTransaction.TerminalState",
+      HttpNetworkTransaction::TerminalState::kOtherErrorAfterSendingRequest, 1);
+}
+
+TEST_P(HttpNetworkTransactionTest, TerminalStateTunnelConnectionFailedInRead) {
+  session_deps_.proxy_resolution_service =
+      ConfiguredProxyResolutionService::CreateFixedForTest(
+          "myproxy:70", TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  MockWrite writes[] = {
+      MockWrite("CONNECT www.example.org:443 HTTP/1.1\r\n"
+                "Host: www.example.org:443\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "User-Agent: test-ua\r\n\r\n"),
+  };
+  MockRead reads[] = {
+      MockRead("HTTP/1.1 407 Proxy Authentication Required\r\n"),
+      MockRead("Proxy-Authenticate: Basic realm=\"MyRealm1\"\r\n"),
+      MockRead("Content-Length: 10\r\n\r\n"),
+      MockRead("0123456789"),
+      MockRead(SYNCHRONOUS, ERR_UNEXPECTED),
+  };
+
+  StaticSocketDataProvider data(reads, writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("https://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsOk());
+
+  std::string response_data;
+  EXPECT_THAT(ReadTransaction(trans.get(), &response_data),
+              IsError(ERR_TUNNEL_CONNECTION_FAILED));
+
+  session->CloseAllConnections(ERR_FAILED, "Very good reason");
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample(
+      "Net.NetworkTransaction.TerminalState",
+      HttpNetworkTransaction::TerminalState::kOtherErrorAfterSendingRequest, 1);
+}
+
+TEST_P(HttpNetworkTransactionTest, TerminalStateResponseOk) {
+  MockWrite writes[] = {
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n\r\n")};
+  MockRead reads[] = {MockRead("HTTP/1.1 200 OK\r\n\r\n")};
+
+  StaticSocketDataProvider data(reads, writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsOk());
+
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample(
+      "Net.NetworkTransaction.TerminalState",
+      HttpNetworkTransaction::TerminalState::kResponseOk, 1);
+  histogram_tester_.ExpectTotalCount(
+      "Net.NetworkTransaction.CreateHttpStreamTime4.H1", 1);
+  histogram_tester_.ExpectTotalCount(
+      "Net.NetworkTransaction.CreateHttpStreamTime4.H1.IPv4", 1);
+  histogram_tester_.ExpectTotalCount(
+      "Net.NetworkTransaction.CreateHttpStreamTime5.H1", 1);
+  histogram_tester_.ExpectTotalCount(
+      "Net.NetworkTransaction.CreateHttpStreamTime5.H1.IPv4", 1);
+}
+
+TEST_P(HttpNetworkTransactionTest, TerminalStateSuccessMultiChunkBody) {
+  MockWrite writes[] = {
+      MockWrite("GET / HTTP/1.1\r\n"
+                "Host: www.example.org\r\n"
+                "Connection: keep-alive\r\n\r\n")};
+  MockRead reads[] = {
       MockRead("HTTP/1.1 200 OK\r\n\r\n"),
-      MockRead("hello world"),
+      MockRead("hello "),
+      MockRead("world"),
       MockRead(SYNCHRONOUS, OK),
   };
-  SimpleGetHelperResult out = SimpleGetHelper(data_reads);
-  EXPECT_THAT(out.rv, IsOk());
-  EXPECT_EQ("HTTP/1.1 200 OK", out.status_line);
-  EXPECT_EQ("hello world", out.response_data);
-  int64_t reads_size = CountReadBytes(data_reads);
-  EXPECT_EQ(reads_size, out.total_received_bytes);
-  EXPECT_EQ(0u, out.connection_attempts.size());
 
-  EXPECT_FALSE(out.remote_endpoint_after_start.address().empty());
+  StaticSocketDataProvider data(reads, writes);
+  session_deps_.socket_factory->AddSocketDataProvider(&data);
+
+  std::unique_ptr<HttpNetworkSession> session = CreateSession(&session_deps_);
+
+  HttpRequestInfo request;
+  request.method = "GET";
+  request.url = GURL("http://www.example.org/");
+  request.traffic_annotation =
+      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
+
+  TestCompletionCallback callback;
+  auto trans =
+      std::make_unique<HttpNetworkTransaction>(DEFAULT_PRIORITY, session.get());
+  int rv = trans->Start(&request, callback.callback(), NetLogWithSource());
+  EXPECT_THAT(callback.GetResult(rv), IsOk());
+
+  std::string response_data;
+  EXPECT_THAT(ReadTransaction(trans.get(), &response_data), IsOk());
+  EXPECT_EQ("hello world", response_data);
+
+  trans.reset();
+
+  histogram_tester_.ExpectUniqueSample(
+      "Net.NetworkTransaction.TerminalState",
+      HttpNetworkTransaction::TerminalState::kSuccess, 1);
 }
 
 }  // namespace net

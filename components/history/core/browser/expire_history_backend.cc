@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -15,19 +16,19 @@
 #include "base/check.h"
 #include "base/compiler_specific.h"
 #include "base/containers/flat_set.h"
-#include "base/files/file_util.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
-#include "base/metrics/histogram_macros.h"
 #include "base/numerics/safe_conversions.h"
-#include "base/ranges/algorithm.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/favicon/core/favicon_database.h"
 #include "components/history/core/browser/features.h"
 #include "components/history/core/browser/history_backend_client.h"
 #include "components/history/core/browser/history_backend_notifier.h"
 #include "components/history/core/browser/history_database.h"
+#include "components/history/core/browser/history_types.h"
 
 namespace history {
 
@@ -91,16 +92,17 @@ class AutoSubframeVisitsReader : public ExpiringVisitsReader {
     // We don't want to set the early expiration threshold to a time in the
     // future.
     base::Time now = base::Time::Now();
-    if (early_end_time > now)
+    if (early_end_time > now) {
       early_end_time = now;
+    }
 
-    db->GetVisitsInRangeForTransition(begin_time, early_end_time,
-                                      max_visits,
+    db->GetVisitsInRangeForTransition(begin_time, early_end_time, max_visits,
                                       ui::PAGE_TRANSITION_AUTO_SUBFRAME,
                                       visits);
     bool more = static_cast<int>(visits->size()) == max_visits;
-    if (!more)
+    if (!more) {
       db->UpdateEarlyExpirationThreshold(early_end_time);
+    }
 
     return more;
   }
@@ -131,10 +133,11 @@ constexpr base::TimeDelta kExpirationSleepWakeupThreshold = base::Hours(1);
 const int kClearOnDemandFaviconsIntervalHours = 24;
 
 bool IsAnyURLPinned(HistoryBackendClient* backend_client,
-                    const std::vector<GURL>& urls) {
+                    base::span<const GURL> urls) {
   for (const GURL& url : urls) {
-    if (backend_client->IsPinnedURL(url))
+    if (backend_client->IsPinnedURL(url)) {
       return true;
+    }
   }
   return false;
 }
@@ -186,10 +189,11 @@ void ExpireHistoryBackend::DeleteURL(const GURL& url, base::Time end_time) {
   DeleteURLs({url}, end_time);
 }
 
-void ExpireHistoryBackend::DeleteURLs(const std::vector<GURL>& urls,
+void ExpireHistoryBackend::DeleteURLs(base::span<const GURL> urls,
                                       base::Time end_time) {
-  if (!main_db_)
+  if (!main_db_) {
     return;
+  }
 
   DeleteEffects effects;
   for (const auto& url : urls) {
@@ -242,8 +246,9 @@ void ExpireHistoryBackend::ExpireHistoryBetween(
     base::Time begin_time,
     base::Time end_time,
     bool user_initiated) {
-  if (!main_db_)
+  if (!main_db_) {
     return;
+  }
 
   // Find the affected visits and delete them.
   VisitVector visits;
@@ -251,13 +256,15 @@ void ExpireHistoryBackend::ExpireHistoryBetween(
                                 &visits);
   if (!restrict_urls.empty()) {
     std::set<URLID> url_ids;
-    for (const auto& restrict_url : restrict_urls)
+    for (const auto& restrict_url : restrict_urls) {
       url_ids.insert(main_db_->GetRowForURL(restrict_url, nullptr));
+    }
     VisitVector all_visits;
     all_visits.swap(visits);
     for (const auto& visit : all_visits) {
-      if (url_ids.find(visit.url_id) != url_ids.end())
+      if (url_ids.find(visit.url_id) != url_ids.end()) {
         visits.push_back(visit);
+      }
     }
   }
   DeletionTimeRange time_range(begin_time, end_time);
@@ -268,15 +275,16 @@ void ExpireHistoryBackend::ExpireHistoryBetween(
 }
 
 void ExpireHistoryBackend::ExpireHistoryForTimes(
-    const std::vector<base::Time>& times) {
+    base::span<const base::Time> times) {
   // `times` must be in reverse chronological order and have no
   // duplicates, i.e. each member must be earlier than the one before
   // it.
-  DCHECK(base::ranges::adjacent_find(times, std::less_equal<base::Time>()) ==
+  DCHECK(std::ranges::adjacent_find(times, std::less_equal<base::Time>()) ==
          times.end());
 
-  if (!main_db_)
+  if (!main_db_) {
     return;
+  }
 
   // Find the affected visits and delete them.
   VisitVector visits;
@@ -296,8 +304,9 @@ void ExpireHistoryBackend::ExpireVisitsInternal(
     const std::set<GURL>& restrict_urls,
     DeletionType type,
     DeletionInfo::Reason deletion_reason) {
-  if (visits.empty())
+  if (visits.empty()) {
     return;
+  }
 
   const VisitVector visits_and_redirects = GetVisitsAndRedirectParents(visits);
 
@@ -319,8 +328,9 @@ void ExpireHistoryBackend::ExpireVisitsInternal(
 }
 
 void ExpireHistoryBackend::ExpireHistoryBeforeForTesting(base::Time end_time) {
-  if (!main_db_)
+  if (!main_db_) {
     return;
+  }
 
   // Expire as much history as possible before the given date.
   ExpireSomeOldHistory(end_time, GetAllVisitsReader(),
@@ -330,8 +340,9 @@ void ExpireHistoryBackend::ExpireHistoryBeforeForTesting(base::Time end_time) {
 
 void ExpireHistoryBackend::ClearOldOnDemandFaviconsIfPossible(
     base::Time expiration_threshold) {
-  if (!favicon_db_)
+  if (!favicon_db_) {
     return;
+  }
 
   // Extra precaution to avoid repeated calls to GetOldOnDemandFavicons() close
   // in time, since it can be fairly expensive.
@@ -347,7 +358,7 @@ void ExpireHistoryBackend::ClearOldOnDemandFaviconsIfPossible(
       icon_mappings = favicon_db_->GetOldOnDemandFavicons(expiration_threshold);
   DeleteEffects effects;
 
-  for (auto id_and_mappings_pair : icon_mappings) {
+  for (const auto& id_and_mappings_pair : icon_mappings) {
     favicon_base::FaviconID icon_id = id_and_mappings_pair.first;
     const favicon::IconMappingsForExpiry& mappings =
         id_and_mappings_pair.second;
@@ -376,15 +387,17 @@ void ExpireHistoryBackend::InitWorkQueue() {
 }
 
 const ExpiringVisitsReader* ExpireHistoryBackend::GetAllVisitsReader() {
-  if (!all_visits_reader_)
+  if (!all_visits_reader_) {
     all_visits_reader_ = std::make_unique<AllVisitsReader>();
+  }
   return all_visits_reader_.get();
 }
 
 const ExpiringVisitsReader*
-    ExpireHistoryBackend::GetAutoSubframeVisitsReader() {
-  if (!auto_subframe_visits_reader_)
+ExpireHistoryBackend::GetAutoSubframeVisitsReader() {
+  if (!auto_subframe_visits_reader_) {
     auto_subframe_visits_reader_ = std::make_unique<AutoSubframeVisitsReader>();
+  }
   return auto_subframe_visits_reader_.get();
 }
 
@@ -407,8 +420,9 @@ void ExpireHistoryBackend::StartExpiringOldStuff(
 }
 
 void ExpireHistoryBackend::DeleteFaviconsIfPossible(DeleteEffects* effects) {
-  if (!favicon_db_)
+  if (!favicon_db_) {
     return;
+  }
 
   for (auto i = effects->affected_favicons.begin();
        i != effects->affected_favicons.end(); ++i) {
@@ -451,8 +465,9 @@ VisitVector ExpireHistoryBackend::GetVisitsAndRedirectParents(
   for (const auto& v : visits) {
     VisitRow current_visit = v;
     do {
-      if (!seen_visits.insert(current_visit.visit_id).second)
+      if (!seen_visits.insert(current_visit.visit_id).second) {
         break;
+      }
 
       visits_and_redirects.push_back(current_visit);
     } while (current_visit.referring_visit &&
@@ -476,13 +491,15 @@ void ExpireHistoryBackend::DeleteVisitRelatedInfo(const VisitVector& visits,
     // Add the URL row to the affected URL list.
     if (!effects->affected_urls.count(visit.url_id)) {
       URLRow row;
-      if (main_db_->GetURLRow(visit.url_id, &row))
+      if (main_db_->GetURLRow(visit.url_id, &row)) {
         effects->affected_urls[visit.url_id] = row;
+      }
     }
 
     // Delete content & context annotations associated with visit.
-    if (visit.visit_id)
+    if (visit.visit_id) {
       main_db_->DeleteAnnotationsForVisit(visit.visit_id);
+    }
 
     // Prepare to send a notification with deletion information.
     DeletedVisit deleted_visit(visit);
@@ -531,8 +548,9 @@ void ExpireHistoryBackend::DeleteOneURL(const URLRow& url_row,
   // If the URL is pinned we should still keep its favicon around to show
   // in the UI.  We'll delete this icon if the URL is unpinned. (See comments in
   // DeleteURLs().)
-  if (!is_pinned)
+  if (!is_pinned) {
     DeleteIcons(url_row.url(), effects);
+  }
   main_db_->DeleteURLRow(url_row.id());
 }
 
@@ -542,8 +560,9 @@ void ExpireHistoryBackend::DeleteIcons(const GURL& gurl,
   std::vector<favicon::IconMapping> icon_mappings;
   if (favicon_db_ &&
       favicon_db_->GetIconMappingsForPageURL(gurl, &icon_mappings)) {
-    for (const auto& icon_mapping : icon_mappings)
+    for (const auto& icon_mapping : icon_mappings) {
       effects->affected_favicons.insert(icon_mapping.icon_id);
+    }
     // Delete the mapping entries for the url.
     favicon_db_->DeleteIconMappings(gurl);
   }
@@ -571,8 +590,9 @@ void ExpireHistoryBackend::ExpireURLsForVisits(const VisitVector& visits,
                                       ui::PAGE_TRANSITION_RELOAD)) {
       cur.visit_count++;
     }
-    if (visit.incremented_omnibox_typed_score)
+    if (visit.incremented_omnibox_typed_score) {
       cur.typed_count++;
+    }
   }
 
   // Check each unique URL with deleted visits.
@@ -580,17 +600,21 @@ void ExpireHistoryBackend::ExpireURLsForVisits(const VisitVector& visits,
        i != changed_urls.end(); ++i) {
     // The unique URL rows should already be filled in.
     URLRow& url_row = effects->affected_urls[i->first];
-    if (!url_row.id())
+    if (!url_row.id()) {
       continue;  // URL row doesn't exist in the database.
+    }
 
     // Check if there are any other visits for this URL and update the time
     // (the time change may not actually be synced to disk below when we're
-    // archiving).
+    // archiving). This includes 404 visits (see crbug.com/430618428 for
+    // context).
     VisitRow last_visit;
-    if (main_db_->GetMostRecentVisitForURL(url_row.id(), &last_visit))
+    if (main_db_->GetMostRecentVisitForURL(
+            url_row.id(), &last_visit, VisitQuery404sPolicy::kInclude404s)) {
       url_row.set_last_visit(last_visit.visit_time);
-    else
+    } else {
       url_row.set_last_visit(base::Time());
+    }
 
     // Don't delete URLs with visits still in the DB, or pinned.
     bool is_pinned =
@@ -652,8 +676,8 @@ void ExpireHistoryBackend::DoExpireIteration() {
   }
 
   const ExpiringVisitsReader* reader = work_queue_.front();
-  bool more_to_expire = ExpireSomeOldHistory(
-      GetCurrentExpirationTime(), reader, kNumExpirePerIteration);
+  bool more_to_expire = ExpireSomeOldHistory(GetCurrentExpirationTime(), reader,
+                                             kNumExpirePerIteration);
 
   work_queue_.pop();
   if (more_to_expire) {
@@ -676,8 +700,9 @@ bool ExpireHistoryBackend::ExpireSomeOldHistory(
     base::Time end_time,
     const ExpiringVisitsReader* reader,
     int max_visits) {
-  if (!main_db_)
+  if (!main_db_) {
     return false;
+  }
 
   // Add an extra time unit to given end time, because
   // GetAllVisitsInRange, et al. queries' end value is non-inclusive.
@@ -685,8 +710,8 @@ bool ExpireHistoryBackend::ExpireSomeOldHistory(
       base::Time::FromInternalValue(end_time.ToInternalValue() + 1);
 
   VisitVector deleted_visits;
-  bool more_to_expire = reader->Read(effective_end_time, main_db_,
-                                     &deleted_visits, max_visits);
+  bool more_to_expire =
+      reader->Read(effective_end_time, main_db_, &deleted_visits, max_visits);
 
   DeleteEffects deleted_effects;
   DeleteVisitRelatedInfo(deleted_visits, &deleted_effects);

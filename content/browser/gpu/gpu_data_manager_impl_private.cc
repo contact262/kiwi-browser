@@ -2,13 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/342213636): Remove this and spanify to fix the errors.
-#pragma allow_unsafe_buffers
-#endif
 
 #include "content/browser/gpu/gpu_data_manager_impl_private.h"
 
+#include "base/notreached.h"
 #include "build/build_config.h"
 
 #if BUILDFLAG(IS_WIN)
@@ -18,12 +15,15 @@
 #include <sddl.h>
 #endif  // BUILDFLAG(IS_WIN)
 
+#include <algorithm>
 #include <array>
 #include <iterator>
 #include <memory>
+#include <ranges>
 #include <utility>
 
 #include "base/command_line.h"
+#include "base/containers/circular_deque.h"
 #include "base/debug/dump_without_crashing.h"
 #include "base/feature_list.h"
 #include "base/files/file_path.h"
@@ -35,20 +35,19 @@
 #include "base/metrics/histogram_macros.h"
 #include "base/path_service.h"
 #include "base/rand_util.h"
-#include "base/ranges/algorithm.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/task/bind_post_task.h"
 #include "base/trace_event/trace_event.h"
 #include "base/version.h"
 #include "build/chromecast_buildflags.h"
-#include "build/chromeos_buildflags.h"
 #include "cc/base/switches.h"
 #include "components/viz/common/features.h"
-#include "content/browser/gpu/gpu_memory_buffer_manager_singleton.h"
 #include "content/browser/gpu/gpu_process_host.h"
 #include "content/browser/media/frameless_media_interface_proxy.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/content_browser_client.h"
 #include "content/public/browser/gpu_data_manager_observer.h"
 #include "content/public/browser/gpu_utils.h"
 #include "content/public/common/content_client.h"
@@ -75,6 +74,7 @@
 #include "media/media_buildflags.h"
 #include "media/mojo/clients/mojo_video_decoder.h"
 #include "media/mojo/mojom/video_encode_accelerator.mojom.h"
+#include "ui/base/ui_base_features.h"
 #include "ui/base/ui_base_switches.h"
 #include "ui/display/screen.h"
 #include "ui/gfx/switches.h"
@@ -82,8 +82,6 @@
 #include "ui/gl/gl_features.h"
 #include "ui/gl/gl_implementation.h"
 #include "ui/gl/gl_switches.h"
-#include "ui/gl/gpu_preference.h"
-#include "ui/gl/gpu_switching_manager.h"
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/application_status_listener.h"
@@ -99,9 +97,6 @@
 #include "ui/display/win/screen_win.h"
 #include "ui/gfx/mojom/dxgi_info.mojom.h"
 #endif  // BUILDFLAG(IS_WIN)
-#if BUILDFLAG(IS_CASTOS)
-#include "chromecast/chromecast_buildflags.h"  // nogncheck
-#endif                                         // BUILDFLAG(IS_CASTOS)
 
 namespace content {
 
@@ -116,8 +111,9 @@ NOINLINE void FatalGpuProcessLaunchFailureOnBackground() {
     // app has crashed which doesn't look good. So we use SIGKILL instead. But
     // still do a crash dump for 1% cases to make sure we're not regressing this
     // case.
-    if (base::RandInt(1, 100) == 1)
+    if (base::RandIntInclusive(1, 100) == 1) {
       base::debug::DumpWithoutCrashing();
+    }
     kill(getpid(), SIGKILL);
   }
 }
@@ -153,8 +149,8 @@ bool ValidateFileHandle(HANDLE cache_file_handle,
 
 // Generate Intel cache file names depending on the app name.
 bool GetIntelCacheFileNames(std::vector<base::FilePath::StringType>* names) {
-  DCHECK(names);
-  DCHECK(names->empty());
+  CHECK(names, base::NotFatalUntil::M159);
+  CHECK(names->empty(), base::NotFatalUntil::M159);
   base::FilePath module_path;
   if (!base::PathService::Get(base::FILE_EXE, &module_path))
     return false;
@@ -187,17 +183,17 @@ void EnableIntelShaderCache() {
       SDDL_REVISION_1, &sd, &sd_length);
   if (!success)
     return;
-  DCHECK(sd);
-  DCHECK_LT(0u, sd_length);
+  CHECK(sd, base::NotFatalUntil::M159);
+  CHECK_LT(0u, sd_length, base::NotFatalUntil::M159);
   std::unique_ptr<void, decltype(::LocalFree)*> sd_holder(sd, ::LocalFree);
   PACL dacl = nullptr;
   BOOL present = FALSE, defaulted = FALSE;
   success = ::GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
   if (!success)
     return;
-  DCHECK(present);
-  DCHECK(dacl);
-  DCHECK(!defaulted);
+  CHECK(present, base::NotFatalUntil::M159);
+  CHECK(dacl, base::NotFatalUntil::M159);
+  CHECK(!defaulted, base::NotFatalUntil::M159);
 
   std::vector<base::FilePath::StringType> cache_file_names;
   if (!GetIntelCacheFileNames(&cache_file_names))
@@ -229,7 +225,7 @@ void EnableIntelShaderCache() {
 //  \tools\metrics\histograms\enums.xml
 enum class CanvasOopRasterAndGpuAcceleration {
   kAccelOop = 0,
-  kAccelNoOop = 1,
+  kAccelNoOop = 1,  // obsolete
   kNoAccelOop = 2,
   kNoAccelNoOop = 3,
   kMaxValue = kNoAccelNoOop,
@@ -245,20 +241,15 @@ void RecordCanvasAcceleratedOopRasterHistogram(
               .status_values[gpu::GPU_FEATURE_TYPE_ACCELERATED_2D_CANVAS] ==
           gpu::kGpuFeatureStatusEnabled &&
       !command_line.HasSwitch(switches::kDisableAccelerated2dCanvas);
-  bool oopr_canvas =
-      gpu_feature_info
-          .status_values[gpu::GPU_FEATURE_TYPE_CANVAS_OOP_RASTERIZATION] ==
-      gpu::kGpuFeatureStatusEnabled;
 
   CanvasOopRasterAndGpuAcceleration oop_acceleration_state =
       CanvasOopRasterAndGpuAcceleration::kNoAccelNoOop;
   if (!gpu_compositing_disabled) {
-    if (accelerated_canvas && oopr_canvas)
+    if (accelerated_canvas) {
       oop_acceleration_state = CanvasOopRasterAndGpuAcceleration::kAccelOop;
-    else if (accelerated_canvas && !oopr_canvas)
-      oop_acceleration_state = CanvasOopRasterAndGpuAcceleration::kAccelNoOop;
-    else if (!accelerated_canvas && oopr_canvas)
+    } else {
       oop_acceleration_state = CanvasOopRasterAndGpuAcceleration::kNoAccelOop;
+    }
   }
   UMA_HISTOGRAM_ENUMERATION("GPU.CanvasOopRaster.OopRasterAndGpuAcceleration",
                             oop_acceleration_state);
@@ -266,56 +257,60 @@ void RecordCanvasAcceleratedOopRasterHistogram(
 
 // Send UMA histograms about the enabled features and GPU properties.
 void UpdateFeatureStats(const gpu::GpuFeatureInfo& gpu_feature_info) {
+  constexpr char kGpuBlocklistHistogram[] = "GPU.BlocklistEntriesApplied";
+
   // Update applied entry stats.
   std::unique_ptr<gpu::GpuBlocklist> blocklist(gpu::GpuBlocklist::Create());
-  DCHECK(blocklist.get() && blocklist->max_entry_id() > 0);
+  CHECK(blocklist.get() && blocklist->max_entry_id() > 0,
+        base::NotFatalUntil::M159);
   uint32_t max_entry_id = blocklist->max_entry_id();
   // Use entry 0 to capture the total number of times that data
   // was recorded in this histogram in order to have a convenient
   // denominator to compute blocklist percentages for the rest of the
   // entries.
-  UMA_HISTOGRAM_EXACT_LINEAR("GPU.BlocklistTestResultsPerEntry", 0,
-                             max_entry_id + 1);
+  base::UmaHistogramSparse(kGpuBlocklistHistogram, 0);
   if (!gpu_feature_info.applied_gpu_blocklist_entries.empty()) {
     std::vector<uint32_t> entry_ids = blocklist->GetEntryIDsFromIndices(
         gpu_feature_info.applied_gpu_blocklist_entries);
-    DCHECK_EQ(gpu_feature_info.applied_gpu_blocklist_entries.size(),
-              entry_ids.size());
+    CHECK_EQ(gpu_feature_info.applied_gpu_blocklist_entries.size(),
+             entry_ids.size(), base::NotFatalUntil::M159);
     for (auto id : entry_ids) {
-      DCHECK_GE(max_entry_id, id);
-      UMA_HISTOGRAM_EXACT_LINEAR("GPU.BlocklistTestResultsPerEntry", id,
-                                 max_entry_id + 1);
+      CHECK_GE(max_entry_id, id, base::NotFatalUntil::M159);
+      base::UmaHistogramSparse(kGpuBlocklistHistogram, id);
     }
   }
 
   // Update feature status stats.
   const base::CommandLine& command_line =
       *base::CommandLine::ForCurrentProcess();
-  const gpu::GpuFeatureType kGpuFeatures[] = {
+  const auto kGpuFeatures = std::to_array<gpu::GpuFeatureType>({
       gpu::GPU_FEATURE_TYPE_ACCELERATED_2D_CANVAS,
       gpu::GPU_FEATURE_TYPE_ACCELERATED_GL,
       gpu::GPU_FEATURE_TYPE_GPU_TILE_RASTERIZATION,
       gpu::GPU_FEATURE_TYPE_ACCELERATED_WEBGL,
       gpu::GPU_FEATURE_TYPE_ACCELERATED_WEBGL2,
-      gpu::GPU_FEATURE_TYPE_ACCELERATED_WEBGPU};
-  const std::string kGpuBlocklistFeatureHistogramNames[] = {
+      gpu::GPU_FEATURE_TYPE_ACCELERATED_WEBGPU,
+  });
+  const auto kGpuBlocklistFeatureHistogramNames = std::to_array<std::string>({
       "GPU.BlocklistFeatureTestResults.Accelerated2dCanvas",
       "GPU.BlocklistFeatureTestResults.GpuCompositing",
       "GPU.BlocklistFeatureTestResults.GpuRasterization",
       "GPU.BlocklistFeatureTestResults.Webgl",
       "GPU.BlocklistFeatureTestResults.Webgl2",
-      "GPU.BlocklistFeatureTestResults.Webgpu"};
-  const bool kGpuFeatureUserFlags[] = {
+      "GPU.BlocklistFeatureTestResults.Webgpu",
+  });
+  const auto kGpuFeatureUserFlags = std::to_array<bool>({
       command_line.HasSwitch(switches::kDisableAccelerated2dCanvas),
       command_line.HasSwitch(switches::kDisableGpu),
       command_line.HasSwitch(switches::kDisableGpuRasterization),
       command_line.HasSwitch(switches::kDisableWebGL),
       (command_line.HasSwitch(switches::kDisableWebGL) ||
        command_line.HasSwitch(switches::kDisableWebGL2)),
-      !command_line.HasSwitch(switches::kEnableUnsafeWebGPU)};
-  const size_t kNumFeatures =
-      sizeof(kGpuFeatures) / sizeof(gpu::GpuFeatureType);
-  for (size_t i = 0; i < kNumFeatures; ++i) {
+      // WebGPU is turned off via the WebGPUService feature rather than a
+      // switch. In that case, its status is already kGpuFeatureStatusDisabled.
+      false,
+  });
+  for (size_t i = 0; i < kGpuFeatures.size(); ++i) {
     // We can't use UMA_HISTOGRAM_ENUMERATION here because the same name is
     // expected if the macro is used within a loop.
     gpu::GpuFeatureStatus value =
@@ -339,49 +334,18 @@ void UpdateDriverBugListStats(const gpu::GpuFeatureInfo& gpu_feature_info) {
   if (!gpu_feature_info.applied_gpu_driver_bug_list_entries.empty()) {
     std::unique_ptr<gpu::GpuDriverBugList> bug_list(
         gpu::GpuDriverBugList::Create());
-    DCHECK(bug_list.get() && bug_list->max_entry_id() > 0);
+    CHECK(bug_list.get() && bug_list->max_entry_id() > 0,
+          base::NotFatalUntil::M159);
     std::vector<uint32_t> entry_ids = bug_list->GetEntryIDsFromIndices(
         gpu_feature_info.applied_gpu_driver_bug_list_entries);
-    DCHECK_EQ(gpu_feature_info.applied_gpu_driver_bug_list_entries.size(),
-              entry_ids.size());
+    CHECK_EQ(gpu_feature_info.applied_gpu_driver_bug_list_entries.size(),
+             entry_ids.size(), base::NotFatalUntil::M159);
     for (auto id : entry_ids) {
-      DCHECK_GE(bug_list->max_entry_id(), id);
+      CHECK_GE(bug_list->max_entry_id(), id, base::NotFatalUntil::M159);
       base::UmaHistogramSparse("GPU.DriverBugTestResultsPerEntry", id);
     }
   }
 }
-
-#if BUILDFLAG(IS_MAC)
-void DisplayReconfigCallback(CGDirectDisplayID display,
-                             CGDisplayChangeSummaryFlags flags,
-                             void* gpu_data_manager) {
-  if (flags == kCGDisplayBeginConfigurationFlag)
-    return;  // This call contains no information about the display change
-
-  GpuDataManagerImpl* manager =
-      reinterpret_cast<GpuDataManagerImpl*>(gpu_data_manager);
-  DCHECK(manager);
-
-  // Notification about "GPU switches" is only necessary on macOS when
-  // using ANGLE's OpenGL backend. Short-circuit the dispatches for
-  // all other backends.
-  gpu::GPUInfo info = manager->GetGPUInfo();
-  gl::GLImplementationParts parts = info.gl_implementation_parts;
-  if (!(parts.gl == gl::kGLImplementationEGLANGLE &&
-        parts.angle == gl::ANGLEImplementation::kOpenGL)) {
-    return;
-  }
-
-  // Notification is only necessary if the machine actually has more
-  // than one GPU - nowadays, defined by it being AMD switchable.
-  if (!info.amd_switchable) {
-    return;
-  }
-
-  // Dispatch the notification through the system.
-  manager->HandleGpuSwitch();
-}
-#endif  // BUILDFLAG(IS_MAC)
 
 void OnVideoMemoryUsageStats(
     GpuDataManager::VideoMemoryUsageStatsCallback callback,
@@ -399,12 +363,12 @@ void RequestVideoMemoryUsageStats(
       base::BindOnce(&OnVideoMemoryUsageStats, std::move(callback)));
 }
 
-// Determines if SwiftShader is available as a fallback for WebGL.
-bool SwiftShaderAllowed() {
+// Determines if software GL is available as a fallback for WebGL.
+bool SoftwareGLAllowed() {
   const base::CommandLine* command_line =
       base::CommandLine::ForCurrentProcess();
   return !command_line->HasSwitch(switches::kDisableSoftwareRasterizer) &&
-         features::IsSwiftShaderAllowed(command_line);
+         features::IsAnySoftwareGLAllowed(command_line);
 }
 
 // These values are logged to UMA. Entries should not be renumbered and numeric
@@ -430,7 +394,11 @@ void CollectExtraDevicePerfInfo(const gpu::GPUInfo& gpu_info,
   const gpu::GPUInfo::GPUDevice& device = gpu_info.active_gpu();
   if (device.vendor_id == 0xffff /* internal flag for software rendering */ ||
       device.vendor_id == 0x15ad /* VMware */ ||
-      device.vendor_id == 0x1414 /* Microsoft software renderer */ ||
+      // Starting with Windows 8, an adapter called the "Microsoft Basic Render
+      // Driver" is always present. This adapter has a VendorId of 0x1414 and a
+      // DeviceID of 0x8c. The Microsoft vendor id is used for other,
+      // non-software devices such as Xbox, so we must also check the device id.
+      (device.vendor_id == 0x1414 && device.device_id == 0x8c) /* WARP */ ||
       gl::IsSoftwareGLImplementation(
           gpu_info.gl_implementation_parts) /* SwiftShader */) {
     device_perf_info->software_rendering = true;
@@ -442,7 +410,7 @@ void CollectExtraDevicePerfInfo(const gpu::GPUInfo& gpu_info,
 class HDRProxy {
  public:
   static void Initialize() {
-    display::win::ScreenWin::SetRequestHDRStatusCallback(
+    display::win::GetScreenWin()->SetRequestHDRStatusCallback(
         base::BindRepeating(&HDRProxy::RequestHDRStatus));
   }
 
@@ -458,7 +426,7 @@ class HDRProxy {
   }
 
   static void GotResult(gfx::mojom::DXGIInfoPtr dxgi_info) {
-    display::win::ScreenWin::SetDXGIInfo(std::move(dxgi_info));
+    display::win::GetScreenWin()->SetDXGIInfo(std::move(dxgi_info));
   }
 };
 
@@ -467,8 +435,16 @@ class HDRProxy {
 
 GpuDataManagerImplPrivate::GpuDataManagerImplPrivate(GpuDataManagerImpl* owner)
     : owner_(owner),
+#if BUILDFLAG(IS_MAC)
+      supports_gpu_mode_hardware_gl_(false),
+#elif BUILDFLAG(IS_ANDROID)
+      supports_gpu_mode_hardware_gl_(
+          !base::FeatureList::IsEnabled(features::kSkipVulkanBlocklist)),
+#else
+      supports_gpu_mode_hardware_gl_(true),
+#endif
       observer_list_(base::MakeRefCounted<GpuDataManagerObserverList>()) {
-  DCHECK(owner_);
+  CHECK(owner_, base::NotFatalUntil::M159);
   InitializeGpuModes();
 #if BUILDFLAG(IS_WIN)
   EnableIntelShaderCache();
@@ -483,20 +459,12 @@ GpuDataManagerImplPrivate::GpuDataManagerImplPrivate(GpuDataManagerImpl* owner)
     AppendGpuCommandLine(command_line, GPU_PROCESS_KIND_SANDBOXED);
   }
 
-#if BUILDFLAG(IS_MAC)
-  CGDisplayRegisterReconfigurationCallback(DisplayReconfigCallback, owner_);
-#endif  // BUILDFLAG(IS_MAC)
-
   // For testing only.
   if (command_line->HasSwitch(switches::kDisableDomainBlockingFor3DAPIs))
     domain_blocking_enabled_ = false;
 }
 
-GpuDataManagerImplPrivate::~GpuDataManagerImplPrivate() {
-#if BUILDFLAG(IS_MAC)
-  CGDisplayRemoveReconfigurationCallback(DisplayReconfigCallback, owner_);
-#endif
-}
+GpuDataManagerImplPrivate::~GpuDataManagerImplPrivate() = default;
 
 void GpuDataManagerImplPrivate::StartUmaTimer() {
   // Do not change kTimerInterval without also changing the UMA histogram name,
@@ -508,38 +476,24 @@ void GpuDataManagerImplPrivate::StartUmaTimer() {
 }
 
 void GpuDataManagerImplPrivate::InitializeGpuModes() {
-  DCHECK_EQ(gpu::GpuMode::UNKNOWN, gpu_mode_);
+  CHECK_EQ(gpu::GpuMode::UNKNOWN, gpu_mode_, base::NotFatalUntil::M159);
   // Android and Chrome OS can't switch to software compositing. If the GPU
   // process initialization fails or GPU process is too unstable then crash the
   // browser process to reset everything.
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS_ASH)
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
   fallback_modes_.push_back(gpu::GpuMode::DISPLAY_COMPOSITOR);
-  if (SwiftShaderAllowed())
-    fallback_modes_.push_back(gpu::GpuMode::SWIFTSHADER);
+  if (SoftwareGLAllowed()) {
+    fallback_modes_.push_back(gpu::GpuMode::SOFTWARE_GL);
+  }
 #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
 
   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
   if (command_line->HasSwitch(switches::kDisableGpu)) {
-    // Chomecast audio-only builds run with the flag --disable-gpu. The GPU
-    // process should not access hardware GPU in this case.
-#if BUILDFLAG(IS_CASTOS)
-#if BUILDFLAG(IS_CAST_AUDIO_ONLY)
-    fallback_modes_.clear();
-    fallback_modes_.push_back(gpu::GpuMode::DISPLAY_COMPOSITOR);
-#endif  // BUILDFLAG(IS_CAST_AUDIO_ONLY)
-#endif  // BUILDFLAG(IS_CASTOS)
 
 #if (BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CAST_ANDROID)) || \
-    BUILDFLAG(IS_CHROMEOS_ASH)
-    CHECK(false) << "GPU acceleration is required on certain platforms!";
+    BUILDFLAG(IS_CHROMEOS)
+    NOTREACHED() << "GPU acceleration is required on certain platforms!";
 #endif
-  } else if (features::IsSkiaGraphiteEnabled(command_line)) {
-    // If Graphite is enabled, fall back to Ganesh/GL on platforms that do not
-    // support software compositing or sometimes fail dawn initialization.
-    // TODO(b/323953910): Eliminate this fallback on each platform once Graphite
-    // stability is sufficient on that platform.
-    fallback_modes_.push_back(gpu::GpuMode::HARDWARE_GL);
-    fallback_modes_.push_back(gpu::GpuMode::HARDWARE_GRAPHITE);
   } else {
     // On Fuchsia Vulkan must be used when it's enabled by the WebEngine
     // embedder. Falling back to SW compositing in that case is not supported.
@@ -547,10 +501,32 @@ void GpuDataManagerImplPrivate::InitializeGpuModes() {
     fallback_modes_.clear();
     fallback_modes_.push_back(gpu::GpuMode::HARDWARE_VULKAN);
 #else
-    fallback_modes_.push_back(gpu::GpuMode::HARDWARE_GL);
-    // Prefer Vulkan over GL if enabled.
-    if (features::IsUsingVulkan()) {
-      fallback_modes_.push_back(gpu::GpuMode::HARDWARE_VULKAN);
+    // Skip hardware modes if SwiftShader-for-WebGL is in use; hardware GPU is
+    // not needed in that case.
+    if (!features::IsSwiftShaderUsedForWebGLByCommandLine(command_line)) {
+      // If Graphite is enabled, fall back to Ganesh/GL on platforms that do not
+      // support software compositing or sometimes fail dawn initialization.
+      // TODO(b/323953910): Eliminate this fallback on each platform once
+      // Graphite stability is sufficient on that platform.
+      if (supports_gpu_mode_hardware_gl_) {
+        fallback_modes_.push_back(gpu::GpuMode::HARDWARE_GL);
+      }
+      // When kLateGraphiteFeatureCheck is enabled, the browser gates hardware
+      // Graphite mode solely on the --disable-skia-graphite switch, deferring
+      // the blocklist and device support checks (like Metal/D3D11 checking)
+      // to the GPU process post-initialization.
+      const bool early_feature_check =
+          !base::FeatureList::IsEnabled(features::kLateGraphiteFeatureCheck);
+      const bool can_use_graphite =
+          early_feature_check
+              ? features::IsSkiaGraphiteEnabled(command_line)
+              : !command_line->HasSwitch(switches::kDisableSkiaGraphite);
+      const bool can_use_vulkan = features::IsUsingVulkan();
+      if (can_use_graphite) {
+        fallback_modes_.push_back(gpu::GpuMode::HARDWARE_GRAPHITE);
+      } else if (can_use_vulkan) {
+        fallback_modes_.push_back(gpu::GpuMode::HARDWARE_VULKAN);
+      }
     }
 #endif  // BUILDFLAG(IS_FUCHSIA)
   }
@@ -582,6 +558,12 @@ void GpuDataManagerImplPrivate::SetSkiaGraphiteEnabledForTesting(bool enabled) {
       enabled ? gpu::kGpuFeatureStatusEnabled : gpu::kGpuFeatureStatusDisabled;
 }
 
+void GpuDataManagerImplPrivate::SetInitializedForTesting(bool initialized) {
+  gpu_feature_info_.status_values[gpu::GPU_FEATURE_TYPE_ACCELERATED_GL] =
+      initialized ? gpu::kGpuFeatureStatusEnabled
+                  : gpu::kGpuFeatureStatusUndefined;
+}
+
 gpu::GPUInfo GpuDataManagerImplPrivate::GetGPUInfo() const {
   return gpu_info_;
 }
@@ -600,30 +582,31 @@ bool GpuDataManagerImplPrivate::GpuAccessAllowed(std::string* reason) const {
     case gpu::GpuMode::HARDWARE_GRAPHITE:
     case gpu::GpuMode::HARDWARE_VULKAN:
       return true;
-    case gpu::GpuMode::SWIFTSHADER:
-      DCHECK(SwiftShaderAllowed());
+    case gpu::GpuMode::SOFTWARE_GL:
+      CHECK(SoftwareGLAllowed(), base::NotFatalUntil::M159);
       return true;
     default:
       if (reason) {
-        // If SwiftShader is allowed, then we are here because it was blocked.
-        if (SwiftShaderAllowed()) {
-          *reason = "GPU process crashed too many times with SwiftShader.";
+        *reason = "GPU access is disabled ";
+        const bool software_gl_allowed = SoftwareGLAllowed();
+        // just running with --disable-gpu only will go to
+        // GpuMode::SOFTWARE_GL instead. Adding --disable-gpu and
+        // --disable-software-rasterizer makes GpuAccessAllowed false and it
+        // comes here.
+        if (!software_gl_allowed &&
+            base::CommandLine::ForCurrentProcess()->HasSwitch(
+                switches::kDisableGpu)) {
+          *reason +=
+              "through commandline switch --disable-gpu and "
+              "--disable-software-rasterizer.";
+        } else if (!software_gl_allowed && hardware_disabled_explicitly_) {
+          *reason += "in chrome://settings.";
+        } else if (gpu_crash_limit_reached_) {
+          *reason += "after the GPU process crash limit was reached.";
         } else {
-          *reason = "GPU access is disabled ";
-          // just running with --disable-gpu only will go to
-          // GpuMode::SWIFTSHADER instead. Adding --disable-gpu and
-          // --disable-software-rasterizer makes GpuAccessAllowed false and it
-          // comes here.
-          if (base::CommandLine::ForCurrentProcess()->HasSwitch(
-                  switches::kDisableGpu)) {
-            *reason +=
-                "through commandline switch --disable-gpu and "
-                "--disable-software-rasterizer.";
-          } else if (hardware_disabled_explicitly_) {
-            *reason += "in chrome://settings.";
-          } else {
-            *reason += "due to frequent crashes.";
-          }
+          *reason +=
+              "because no usable hardware or software GPU "
+              "implementation is available.";
         }
       }
       return false;
@@ -637,18 +620,16 @@ bool GpuDataManagerImplPrivate::GpuAccessAllowedForHardwareGpu(
   return gpu_access_allowed_for_hardware_gpu_;
 }
 
-void GpuDataManagerImplPrivate::RequestDx12VulkanVideoGpuInfoIfNeeded(
+void GpuDataManagerImplPrivate::RequestGpuInfoIfNeeded(
     GpuDataManagerImpl::GpuInfoRequest request,
     bool delayed) {
   if (request & GpuDataManagerImpl::kGpuInfoRequestDirectX) {
     RequestGpuSupportedDirectXVersion(delayed);
   }
 
-  if (request & GpuDataManagerImpl::kGpuInfoRequestVulkan)
-    RequestGpuSupportedVulkanVersion(delayed);
-
-  if (request & GpuDataManagerImpl::kGpuInfoRequestDawnInfo)
+  if (request & GpuDataManagerImpl::kGpuInfoRequestDawnInfo) {
     RequestDawnInfo(delayed, /*collect_metrics=*/false);
+  }
 
   if (request & GpuDataManagerImpl::kGpuInfoRequestVideo) {
     DCHECK(!delayed) << "|delayed| is not supported for Mojo Media requests";
@@ -676,7 +657,9 @@ void GpuDataManagerImplPrivate::RequestGpuSupportedDirectXVersion(
         base::CommandLine* command_line =
             base::CommandLine::ForCurrentProcess();
         if (command_line->HasSwitch(
-                switches::kDisableGpuProcessForDX12InfoCollection)) {
+                switches::kDisableGpuProcessForDX12InfoCollection) ||
+            manager->GetGpuFeatureInfo().IsWorkaroundEnabled(
+                gpu::DISABLE_DX12_INFO_COLLECTION)) {
           manager->UpdateDirectXRequestStatus(false);
           return;
         }
@@ -727,55 +710,6 @@ void GpuDataManagerImplPrivate::RequestGpuSupportedDirectXVersion(
 #endif
 }
 
-void GpuDataManagerImplPrivate::RequestGpuSupportedVulkanVersion(bool delayed) {
-#if BUILDFLAG(IS_WIN)
-  base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-  base::TimeDelta delta;
-  if (delayed &&
-      !command_line->HasSwitch(switches::kNoDelayForDX12VulkanInfoCollection)) {
-    delta = base::Seconds(120);
-  }
-
-  base::OnceClosure task = base::BindOnce(
-      [](base::TimeDelta delta) {
-        GpuDataManagerImpl* manager = GpuDataManagerImpl::GetInstance();
-        if (manager->VulkanRequested())
-          return;
-
-        // No info collection for software GL implementation (id == 0xffff) or
-        // abnormal situation (id == 0). There are a few crash reports on
-        // exit_or_terminate_process() during process teardown. The GPU ID
-        // should be available by the time this task starts to run. In the case
-        // of no delay, which is for testing only, don't check the GPU ID
-        // because the ID is not available yet.
-        const gpu::GPUInfo::GPUDevice gpu = manager->GetGPUInfo().gpu;
-        if ((gpu.vendor_id == 0xffff && gpu.device_id == 0xffff) ||
-            (!delta.is_zero() && gpu.vendor_id == 0 && gpu.device_id == 0)) {
-          manager->UpdateVulkanRequestStatus(false);
-          return;
-        }
-
-        GpuProcessHost* host = GpuProcessHost::Get(
-            GPU_PROCESS_KIND_INFO_COLLECTION, true /* force_create */);
-        if (!host) {
-          manager->UpdateVulkanRequestStatus(false);
-          return;
-        }
-
-        manager->UpdateVulkanRequestStatus(true);
-        host->info_collection_gpu_service()->GetGpuSupportedVulkanVersionInfo(
-            base::BindOnce([](uint32_t vulkan_version) {
-              GpuDataManagerImpl* manager = GpuDataManagerImpl::GetInstance();
-              manager->UpdateVulkanInfo(vulkan_version);
-              manager->TerminateInfoCollectionGpuProcess();
-            }));
-      },
-      delta);
-
-  GetUIThreadTaskRunner({})->PostDelayedTask(FROM_HERE, std::move(task), delta);
-#endif
-}
-
 void GpuDataManagerImplPrivate::RequestDawnInfo(bool delayed,
                                                 bool collect_metrics) {
   base::TimeDelta delta;
@@ -786,7 +720,7 @@ void GpuDataManagerImplPrivate::RequestDawnInfo(bool delayed,
   base::OnceClosure task = base::BindOnce(
       [](bool collect_metrics) {
         GpuProcessHost* host = GpuProcessHost::Get(GPU_PROCESS_KIND_SANDBOXED,
-                                                   false /* force_create */);
+                                                   /*force_create=*/false);
         if (!host) {
           return;
         }
@@ -808,7 +742,9 @@ void GpuDataManagerImplPrivate::RequestDawnInfo(bool delayed,
       },
       collect_metrics);
 
-  GetUIThreadTaskRunner({base::TaskPriority::BEST_EFFORT})
+  base::TaskPriority priority = delayed ? base::TaskPriority::BEST_EFFORT
+                                        : base::TaskPriority::USER_BLOCKING;
+  GetUIThreadTaskRunner({priority})
       ->PostDelayedTask(FROM_HERE, std::move(task), delta);
 }
 
@@ -821,14 +757,14 @@ void GpuDataManagerImplPrivate::RequestMojoMediaVideoCapabilities() {
     media_interface_proxy->CreateVideoDecoder(
         pending_remote_decoder.InitWithNewPipeAndPassReceiver(),
         /*dst_video_decoder=*/{});
-    DCHECK(pending_remote_decoder.is_valid());
+    CHECK(pending_remote_decoder.is_valid(), base::NotFatalUntil::M159);
 
     mojo::Remote<media::mojom::VideoDecoder> remote_decoder(
         std::move(pending_remote_decoder));
-    DCHECK(remote_decoder.is_connected());
+    CHECK(remote_decoder.is_connected(), base::NotFatalUntil::M159);
 
     auto* remote_decoder_ptr = remote_decoder.get();
-    DCHECK(remote_decoder_ptr);
+    CHECK(remote_decoder_ptr, base::NotFatalUntil::M159);
     remote_decoder_ptr->GetSupportedConfigs(base::BindOnce(
         [](mojo::Remote<media::mojom::VideoDecoder> /* remote_decoder */,
            std::unique_ptr<
@@ -836,7 +772,7 @@ void GpuDataManagerImplPrivate::RequestMojoMediaVideoCapabilities() {
            const media::SupportedVideoDecoderConfigs& configs,
            media::VideoDecoderType /* decoder_type */) {
           GpuDataManagerImpl* manager = GpuDataManagerImpl::GetInstance();
-          DCHECK(manager);
+          CHECK(manager, base::NotFatalUntil::M159);
           manager->UpdateMojoMediaVideoDecoderCapabilities(configs);
         },
         std::move(remote_decoder), std::move(media_interface_proxy)));
@@ -850,7 +786,7 @@ void GpuDataManagerImplPrivate::RequestMojoMediaVideoCapabilities() {
       base::BindOnce([](const media::VideoEncodeAccelerator::SupportedProfiles&
                             supported_profiles) {
         GpuDataManagerImpl* manager = GpuDataManagerImpl::GetInstance();
-        DCHECK(manager);
+        CHECK(manager, base::NotFatalUntil::M159);
         manager->UpdateMojoMediaVideoEncoderCapabilities(supported_profiles);
       }));
 
@@ -899,15 +835,14 @@ bool GpuDataManagerImplPrivate::IsEssentialGpuInfoAvailable() const {
 
 bool GpuDataManagerImplPrivate::IsDx12VulkanVersionAvailable() const {
 #if BUILDFLAG(IS_WIN)
-  // Certain gpu_integration_test needs dx12/Vulkan info. If this info is
-  // needed, --no-delay-for-dx12-vulkan-info-collection should be added to the
-  // browser command line, so that the collection of this info isn't delayed.
-  // This function returns the status of availability to the tests based on
-  // whether gpu info has been requested or not.
+  // Certain gpu_integration_test needs dx12 info. If this info is needed,
+  // --no-delay-for-dx12-vulkan-info-collection should be added to the browser
+  // command line, so that the collection of this info isn't delayed. This
+  // function returns the status of availability to the tests based on whether
+  // gpu info has been requested or not.
 
-  return (gpu_info_dx_valid_ && gpu_info_vulkan_valid_) ||
-         (!gpu_info_dx_requested_ || !gpu_info_vulkan_requested_) ||
-         (gpu_info_dx_request_failed_ || gpu_info_vulkan_request_failed_);
+  return gpu_info_dx_valid_ || !gpu_info_dx_requested_ ||
+         gpu_info_dx_request_failed_;
 #else
   return true;
 #endif
@@ -919,15 +854,16 @@ bool GpuDataManagerImplPrivate::IsGpuFeatureInfoAvailable() const {
 
 gpu::GpuFeatureStatus GpuDataManagerImplPrivate::GetFeatureStatus(
     gpu::GpuFeatureType feature) const {
-  DCHECK(feature >= 0 && feature < gpu::NUMBER_OF_GPU_FEATURE_TYPES);
-  DCHECK(gpu_feature_info_.IsInitialized());
+  CHECK(feature >= 0 && feature < gpu::NUMBER_OF_GPU_FEATURE_TYPES,
+        base::NotFatalUntil::M159);
+  CHECK(gpu_feature_info_.IsInitialized(), base::NotFatalUntil::M159);
   return gpu_feature_info_.status_values[feature];
 }
 
 void GpuDataManagerImplPrivate::RequestVideoMemoryUsageStatsUpdate(
     GpuDataManager::VideoMemoryUsageStatsCallback callback) const {
   GpuProcessHost::CallOnUI(
-      FROM_HERE, GPU_PROCESS_KIND_SANDBOXED, false /* force_create */,
+      FROM_HERE, GPU_PROCESS_KIND_SANDBOXED, /*force_create=*/false ,
       base::BindOnce(&RequestVideoMemoryUsageStats, std::move(callback)));
 }
 
@@ -985,6 +921,7 @@ void GpuDataManagerImplPrivate::UpdateGpuInfo(
 #endif
   gpu_info_ = gpu_info;
   RecordDiscreteGpuHistograms(gpu_info_);
+  RecordNpuHistograms(gpu_info_);
 #if BUILDFLAG(ENABLE_VULKAN)
   // Remember the initial hardware_supports_vulkan value so it doesn't change
   // if GPU process restarts as Vulkan might get disabled by GPU mode fallback.
@@ -1033,7 +970,8 @@ void GpuDataManagerImplPrivate::UpdateGpuInfo(
 
   if (needs_to_update_gpu_info_for_hardware_gpu) {
     if (gpu_info_for_hardware_gpu.has_value()) {
-      DCHECK(gpu_info_for_hardware_gpu->IsInitialized());
+      CHECK(gpu_info_for_hardware_gpu->IsInitialized(),
+            base::NotFatalUntil::M159);
       bool valid_info = true;
       if (gpu_info_for_hardware_gpu->UsesSwiftShader()) {
         valid_info = false;
@@ -1064,12 +1002,6 @@ void GpuDataManagerImplPrivate::UpdateDirectXInfo(
   // No need to call NotifyGpuInfoUpdate() because UpdateDirectXInfo() is
   // always called together with UpdateDevicePerfInfo, which calls
   // NotifyGpuInfoUpdate().
-}
-
-void GpuDataManagerImplPrivate::UpdateVulkanInfo(uint32_t vulkan_version) {
-  gpu_info_.vulkan_version = vulkan_version;
-  gpu_info_vulkan_valid_ = true;
-  NotifyGpuInfoUpdate();
 }
 
 void GpuDataManagerImplPrivate::UpdateDevicePerfInfo(
@@ -1111,18 +1043,8 @@ void GpuDataManagerImplPrivate::UpdateDirectXRequestStatus(
   }
 }
 
-void GpuDataManagerImplPrivate::UpdateVulkanRequestStatus(
-    bool request_continues) {
-  gpu_info_vulkan_requested_ = true;
-  gpu_info_vulkan_request_failed_ = !request_continues;
-}
-
 bool GpuDataManagerImplPrivate::DirectXRequested() const {
   return gpu_info_dx_requested_;
-}
-
-bool GpuDataManagerImplPrivate::VulkanRequested() const {
-  return gpu_info_vulkan_requested_;
 }
 
 void GpuDataManagerImplPrivate::TerminateInfoCollectionGpuProcess() {
@@ -1133,10 +1055,6 @@ void GpuDataManagerImplPrivate::TerminateInfoCollectionGpuProcess() {
     return;
   }
 
-  if (gpu_info_vulkan_requested_ && !gpu_info_vulkan_request_failed_ &&
-      !gpu_info_vulkan_valid_)
-    return;
-
   // GpuProcessHost::Get() calls GpuDataManagerImpl functions and causes a
   // re-entry of lock.
   base::AutoUnlock unlock(owner_->lock_);
@@ -1144,9 +1062,22 @@ void GpuDataManagerImplPrivate::TerminateInfoCollectionGpuProcess() {
   // directly here from TerminateInfoCollectionGpuProcess(), which also runs on
   // the IO thread.
   GpuProcessHost* host = GpuProcessHost::Get(GPU_PROCESS_KIND_INFO_COLLECTION,
-                                             false /* force_create */);
+                                             /*force_create=*/false );
   if (host)
     host->ForceShutdown();
+}
+
+void GpuDataManagerImplPrivate::SetUseAdapterLuid(const CHROME_LUID& luid) {
+  use_adapter_luid_ = luid;
+}
+
+void GpuDataManagerImplPrivate::ClearUseAdapterLuid() {
+  use_adapter_luid_ = std::nullopt;
+}
+
+std::optional<CHROME_LUID> GpuDataManagerImplPrivate::GetUseAdapterLuid()
+    const {
+  return use_adapter_luid_;
 }
 #endif
 
@@ -1163,16 +1094,15 @@ void GpuDataManagerImplPrivate::PostCreateThreads() {
 #if BUILDFLAG(IS_WIN)
   if (command_line->HasSwitch(switches::kNoDelayForDX12VulkanInfoCollection)) {
     // This is for the info collection test of the gpu integration tests.
-    RequestDx12VulkanVideoGpuInfoIfNeeded(
-        GpuDataManagerImpl::kGpuInfoRequestDirectXVulkan,
-        /*delayed=*/false);
+    RequestGpuInfoIfNeeded(GpuDataManagerImpl::kGpuInfoRequestDirectX,
+                           /*delayed=*/false);
   } else {
     // Launch the info collection GPU process to collect DX12 and DirectML
     // support information for UMA at the start of the browser. Not to affect
     // Chrome startup, this is done in a delayed mode,  i.e., 120 seconds after
     // Chrome startup.
-    RequestDx12VulkanVideoGpuInfoIfNeeded(
-        GpuDataManagerImpl::kGpuInfoRequestDirectX, /*delayed=*/true);
+    RequestGpuInfoIfNeeded(GpuDataManagerImpl::kGpuInfoRequestDirectX,
+                           /*delayed=*/true);
   }
 
   // Observer for display change.
@@ -1194,42 +1124,51 @@ void GpuDataManagerImplPrivate::UpdateGpuFeatureInfo(
     const gpu::GpuFeatureInfo& gpu_feature_info,
     const std::optional<gpu::GpuFeatureInfo>&
         gpu_feature_info_for_hardware_gpu) {
-  gpu_feature_info_ = gpu_feature_info;
-#if !BUILDFLAG(IS_FUCHSIA)
-  // With Vulkan or Graphite, GL might be blocked so don't fallback to it later.
-  if (HardwareAccelerationEnabled() &&
-      gpu_feature_info_.status_values[gpu::GPU_FEATURE_TYPE_ACCELERATED_GL] !=
-          gpu::GpuFeatureStatus::kGpuFeatureStatusEnabled) {
-    fallback_modes_.erase(
-        std::remove(fallback_modes_.begin(), fallback_modes_.end(),
-                    gpu::GpuMode::HARDWARE_GL),
-        fallback_modes_.end());
+  if (gpu_mode_ == gpu::GpuMode::DISPLAY_COMPOSITOR) {
+    // If we're in the display compositor mode, force the feature info to
+    // disable everything. UpdateGpuFeatureInfo calls may come at any time so we
+    // make it sticky here. The gpu_feature_info will be used to initialize
+    // gpu_feature_info_for_hardware_gpu_ below if no
+    // gpu_feature_info_for_hardware_gpu was provided.
+    gpu_feature_info_ = gpu::ComputeGpuFeatureInfoWithNoGpu();
+  } else {
+    gpu_feature_info_ = gpu_feature_info;
   }
-
-  // If Vulkan or Graphite initialization fails, the GPU process can silently
-  // fallback to GL.
-  if (gpu_mode_ == gpu::GpuMode::HARDWARE_VULKAN &&
-      gpu_feature_info_.status_values[gpu::GPU_FEATURE_TYPE_VULKAN] !=
-          gpu::GpuFeatureStatus::kGpuFeatureStatusEnabled) {
-    // TODO(rivr): The GpuMode in GpuProcessHost will still be
-    // HARDWARE_VULKAN. This isn't a big issue right now because both GPU modes
-    // report to the same histogram. The first fallback will occur after 4
-    // crashes, instead of 3.
-    FallBackToNextGpuMode();
-  } else if (gpu_mode_ == gpu::GpuMode::HARDWARE_GRAPHITE &&
-             gpu_feature_info_
-                     .status_values[gpu::GPU_FEATURE_TYPE_SKIA_GRAPHITE] !=
-                 gpu::GpuFeatureStatus::kGpuFeatureStatusEnabled) {
-    FallBackToNextGpuMode();
+#if !BUILDFLAG(IS_FUCHSIA)
+  // Prune any hardware fallback whose gr_context_type the GPU process has
+  // determined is unsupported, so later FallBackToNextGpuMode() calls don't
+  // relaunch the GPU process into a mode it already rejected.
+  std::erase_if(fallback_modes_, [&](gpu::GpuMode mode) {
+    gpu::GrContextType type = gpu::GpuModeToGrContextType(mode);
+    return type != gpu::GrContextType::kNone &&
+           !gpu::IsGrContextTypeSupported(type, gpu_feature_info_);
+  });
+  if (!gpu::IsGrContextTypeSupported(gpu::GpuModeToGrContextType(gpu_mode_),
+                                     gpu_feature_info_)) {
+    if (gpu_mode_ == gpu::GpuMode::HARDWARE_GRAPHITE &&
+        gpu_feature_info_.status_values[gpu::GPU_FEATURE_TYPE_VULKAN] ==
+            gpu::kGpuFeatureStatusEnabled) {
+      // If the GPU process fell back to Vulkan, update the browser's active
+      // GPU mode to Vulkan as well.
+      // TODO(crbug.com/511049071): add a dedicated
+      // HARDWARE_MODE_GRAPHITE_OR_VULKAN
+      CHECK(!std::ranges::contains(fallback_modes_,
+                                   gpu::GpuMode::HARDWARE_VULKAN),
+            base::NotFatalUntil::M159);
+      gpu_mode_ = gpu::GpuMode::HARDWARE_VULKAN;
+    } else {
+      FallBackToNextGpuMode();
+    }
   }
 #endif  // !BUILDFLAG(IS_FUCHSIA)
   if (!gpu_feature_info_for_hardware_gpu_.IsInitialized()) {
     if (gpu_feature_info_for_hardware_gpu.has_value()) {
-      DCHECK(gpu_feature_info_for_hardware_gpu->IsInitialized());
+      CHECK(gpu_feature_info_for_hardware_gpu->IsInitialized(),
+            base::NotFatalUntil::M159);
       gpu_feature_info_for_hardware_gpu_ =
           gpu_feature_info_for_hardware_gpu.value();
     } else {
-      gpu_feature_info_for_hardware_gpu_ = gpu_feature_info_;
+      gpu_feature_info_for_hardware_gpu_ = gpu_feature_info;
     }
     is_gpu_compositing_disabled_for_hardware_gpu_ = IsGpuCompositingDisabled();
     gpu_access_allowed_for_hardware_gpu_ =
@@ -1241,6 +1180,12 @@ void GpuDataManagerImplPrivate::UpdateGpuFeatureInfo(
     RecordCanvasAcceleratedOopRasterHistogram(gpu_feature_info_,
                                               IsGpuCompositingDisabled());
   }
+
+  is_gpu_rasterization_for_ui_enabled_ =
+      features::IsUiGpuRasterizationEnabled() &&
+      gpu_feature_info_
+              .status_values[gpu::GPU_FEATURE_TYPE_GPU_TILE_RASTERIZATION] ==
+          gpu::kGpuFeatureStatusEnabled;
 }
 
 void GpuDataManagerImplPrivate::UpdateGpuExtraInfo(
@@ -1297,7 +1242,7 @@ void GpuDataManagerImplPrivate::SetGpuCompositingDisabled() {
 void GpuDataManagerImplPrivate::AppendGpuCommandLine(
     base::CommandLine* command_line,
     GpuProcessKind kind) const {
-  DCHECK(command_line);
+  CHECK(command_line, base::NotFatalUntil::M159);
   const base::CommandLine* browser_command_line =
       base::CommandLine::ForCurrentProcess();
 
@@ -1314,8 +1259,15 @@ void GpuDataManagerImplPrivate::AppendGpuCommandLine(
     case gpu::GpuMode::HARDWARE_VULKAN:
       use_gl = browser_command_line->GetSwitchValueASCII(switches::kUseGL);
       break;
-    case gpu::GpuMode::SWIFTSHADER:
-      gl::SetSoftwareWebGLCommandLineSwitches(command_line);
+    case gpu::GpuMode::SOFTWARE_GL:
+      // On Fuchsia, always force software GL
+#if !BUILDFLAG(IS_FUCHSIA)
+      if (!gl::HasRequestedSoftwareGLImplementationFromCommandLine(
+              command_line))
+#endif  // BUILDFLAG(IS_FUCHSIA)
+      {
+        gl::SetSoftwareWebGLCommandLineSwitches(command_line);
+      }
       break;
     default:
       use_gl = gl::kGLImplementationDisabledName;
@@ -1323,14 +1275,37 @@ void GpuDataManagerImplPrivate::AppendGpuCommandLine(
   if (!use_gl.empty()) {
     command_line->AppendSwitchASCII(switches::kUseGL, use_gl);
   }
+
+#if BUILDFLAG(IS_WIN)
+  if (browser_command_line->HasSwitch(switches::kUseAdapterLuid)) {
+    command_line->AppendSwitchASCII(
+        switches::kUseAdapterLuid,
+        browser_command_line->GetSwitchValueASCII(switches::kUseAdapterLuid));
+  } else if (use_adapter_luid_.has_value()) {
+    std::string luid_string =
+        base::NumberToString(use_adapter_luid_->HighPart) + "," +
+        base::NumberToString(use_adapter_luid_->LowPart);
+    command_line->AppendSwitchASCII(switches::kUseAdapterLuid, luid_string);
+  }
+#endif
 }
 
 void GpuDataManagerImplPrivate::UpdateGpuPreferences(
     gpu::GpuPreferences* gpu_preferences,
     GpuProcessKind kind) const {
-  DCHECK(gpu_preferences);
+  CHECK(gpu_preferences, base::NotFatalUntil::M159);
 
   gpu_preferences->gpu_program_cache_size = gpu::GetDefaultGpuDiskCacheSize();
+#if BUILDFLAG(IS_ANDROID)
+  // Disable WebGPU if Android Advanced Protection is enabled.
+  // Directly toggling preferences instead of kWebGPUService to prevent
+  // bypass by enable_unsafe_webgpu.
+  if (GetContentClient()->browser()->IsAndroidAdvancedProtectionEnabled() &&
+      base::FeatureList::IsEnabled(features::kAAPMBlocksWebGPU)) {
+    gpu_preferences->enable_webgpu = false;
+    gpu_preferences->enable_unsafe_webgpu = false;
+  }
+#endif
 
   gpu_preferences->watchdog_starts_backgrounded = !application_is_visible_;
 
@@ -1357,21 +1332,52 @@ void GpuDataManagerImplPrivate::UpdateGpuPreferences(
                                            .message_pump_type_for_gpu;
 #endif
 
-  // Disable loading VulkanImplementation if not using Ganesh/Vulkan.
-  if (gpu_mode_ != gpu::GpuMode::HARDWARE_VULKAN) {
-    gpu_preferences->use_vulkan = gpu::VulkanImplementationName::kNone;
+  gpu_preferences->gr_context_type = gpu::GpuModeToGrContextType(gpu_mode_);
+  // Omit use_vulkan if the context type doesn't use Vulkan. For Graphite, we
+  // keep use_vulkan because it might be needed when falling back to Vulkan
+  // later.
+  switch (gpu_preferences->gr_context_type) {
+    case gpu::GrContextType::kGL:
+    case gpu::GrContextType::kNone:
+      gpu_preferences->use_vulkan = gpu::VulkanImplementationName::kNone;
+      break;
+    default:
+      break;
   }
 
-  if (!HardwareAccelerationEnabled()) {
-    gpu_preferences->gr_context_type = gpu::GrContextType::kNone;
-  } else if (gpu_mode_ != gpu::GpuMode::HARDWARE_GRAPHITE) {
-    // Recompute the `gr_context_type` pref with Graphite explicitly disabled,
-    // as it may currently be set to Graphite.
-    auto command_line_with_graphite_disabled(*command_line);
-    command_line_with_graphite_disabled.AppendSwitch(
-        switches::kDisableSkiaGraphite);
-    gpu_preferences->gr_context_type =
-        gpu::gles2::ParseGrContextType(&command_line_with_graphite_disabled);
+  gpu_preferences->fallback_gr_context_types.clear();
+
+  if (gpu_mode_ == gpu::GpuMode::HARDWARE_GRAPHITE &&
+      features::IsUsingVulkan()) {
+    // We add kVulkan to fallback types for the GPU process to fall back from
+    // kGraphiteDawn if the GPU detects that Graphite is blocklisted or the
+    // feature is disabled.
+    // TODO(crbug.com/511049071): add a dedicated
+    // HARDWARE_MODE_GRAPHITE_OR_VULKAN
+    gpu_preferences->fallback_gr_context_types.push_back(
+        gpu::GrContextType::kVulkan);
+
+    // However, the browser process shouldn't fall back from HARDWARE_GRAPHITE
+    // to HARDWARE_VULKAN after a crash.
+    CHECK(
+        !std::ranges::contains(fallback_modes_, gpu::GpuMode::HARDWARE_VULKAN),
+        base::NotFatalUntil::M159);
+  }
+
+  bool has_software_mode = false;
+  for (gpu::GpuMode mode : std::views::reverse(fallback_modes_)) {
+    gpu::GrContextType type = gpu::GpuModeToGrContextType(mode);
+    // kNone might be duplicated between SOFTWARE_GL and DISPLAY_COMPOSITOR gpu
+    // modes, both of which can return kNone.
+    if (type != gpu::GrContextType::kNone) {
+      gpu_preferences->fallback_gr_context_types.push_back(type);
+    } else {
+      has_software_mode = true;
+    }
+  }
+  if (has_software_mode) {
+    gpu_preferences->fallback_gr_context_types.push_back(
+        gpu::GrContextType::kNone);
   }
 }
 
@@ -1392,12 +1398,15 @@ bool GpuDataManagerImplPrivate::HardwareAccelerationEnabled() const {
   }
 }
 
+bool GpuDataManagerImplPrivate::IsGpuRasterizationForUIEnabled() const {
+  return is_gpu_rasterization_for_ui_enabled_;
+}
+
 void GpuDataManagerImplPrivate::OnGpuBlocked() {
   std::optional<gpu::GpuFeatureInfo> gpu_feature_info_for_hardware_gpu;
   if (gpu_feature_info_.IsInitialized())
     gpu_feature_info_for_hardware_gpu = gpu_feature_info_;
-  gpu::GpuFeatureInfo gpu_feature_info = gpu::ComputeGpuFeatureInfoWithNoGpu();
-  UpdateGpuFeatureInfo(gpu_feature_info, gpu_feature_info_for_hardware_gpu);
+  UpdateGpuFeatureInfo(gpu_feature_info_, gpu_feature_info_for_hardware_gpu);
 
   // Some observers might be waiting.
   NotifyGpuInfoUpdate();
@@ -1422,10 +1431,10 @@ void GpuDataManagerImplPrivate::ProcessCrashed() {
                          &GpuDataManagerObserver::OnGpuProcessCrashed);
 }
 
-base::Value::List GpuDataManagerImplPrivate::GetLogMessages() const {
-  base::Value::List value;
+base::ListValue GpuDataManagerImplPrivate::GetLogMessages() const {
+  base::ListValue value;
   for (const auto& log_message : log_messages_) {
-    base::Value::Dict dict;
+    base::DictValue dict;
     dict.Set("level", log_message.level);
     dict.Set("header", log_message.header);
     dict.Set("message", log_message.message);
@@ -1434,31 +1443,13 @@ base::Value::List GpuDataManagerImplPrivate::GetLogMessages() const {
   return value;
 }
 
-void GpuDataManagerImplPrivate::HandleGpuSwitch() {
-  base::AutoUnlock unlock(owner_->lock_);
-  // Notify observers in the browser process.
-  ui::GpuSwitchingManager::GetInstance()->NotifyGpuSwitched(
-      active_gpu_heuristic_);
-  // Pass the notification to the GPU process to notify observers there.
-  GpuProcessHost::CallOnUI(
-      FROM_HERE, GPU_PROCESS_KIND_SANDBOXED, false /* force_create */,
-      base::BindOnce(
-          [](gl::GpuPreference active_gpu, GpuProcessHost* host) {
-            if (host)
-              host->gpu_service()->GpuSwitched(active_gpu);
-          },
-          active_gpu_heuristic_));
-}
-
 void GpuDataManagerImplPrivate::OnDisplayAdded(
     const display::Display& new_display) {
   base::AutoUnlock unlock(owner_->lock_);
 
-  // Notify observers in the browser process.
-  ui::GpuSwitchingManager::GetInstance()->NotifyDisplayAdded();
   // Pass the notification to the GPU process to notify observers there.
   GpuProcessHost::CallOnUI(FROM_HERE, GPU_PROCESS_KIND_SANDBOXED,
-                           false /* force_create */,
+                           /*force_create=*/false ,
                            base::BindOnce([](GpuProcessHost* host) {
                              if (host)
                                host->gpu_service()->DisplayAdded();
@@ -1469,11 +1460,9 @@ void GpuDataManagerImplPrivate::OnDisplaysRemoved(
     const display::Displays& removed_displays) {
   base::AutoUnlock unlock(owner_->lock_);
 
-  // Notify observers in the browser process.
-  ui::GpuSwitchingManager::GetInstance()->NotifyDisplayRemoved();
   // Pass the notification to the GPU process to notify observers there.
   GpuProcessHost::CallOnUI(FROM_HERE, GPU_PROCESS_KIND_SANDBOXED,
-                           false /* force_create */,
+                           /*force_create=*/false ,
                            base::BindOnce([](GpuProcessHost* host) {
                              if (host)
                                host->gpu_service()->DisplayRemoved();
@@ -1485,11 +1474,9 @@ void GpuDataManagerImplPrivate::OnDisplayMetricsChanged(
     uint32_t changed_metrics) {
   base::AutoUnlock unlock(owner_->lock_);
 
-  // Notify observers in the browser process.
-  ui::GpuSwitchingManager::GetInstance()->NotifyDisplayMetricsChanged();
   // Pass the notification to the GPU process to notify observers there.
   GpuProcessHost::CallOnUI(FROM_HERE, GPU_PROCESS_KIND_SANDBOXED,
-                           false /* force_create */,
+                           /*force_create=*/false ,
                            base::BindOnce([](GpuProcessHost* host) {
                              if (host)
                                host->gpu_service()->DisplayMetricsChanged();
@@ -1547,7 +1534,7 @@ std::string GpuDataManagerImplPrivate::GetDomainFromURL(const GURL& url) const {
     return std::string();
   }
 
-  return url.host();
+  return url.GetHost();
 }
 
 void GpuDataManagerImplPrivate::BlockDomainsFrom3DAPIsAtTime(
@@ -1602,9 +1589,9 @@ GpuDataManagerImplPrivate::Are3DAPIsBlockedAtTime(const GURL& url,
   ExpireOldBlockedDomainsAtTime(at_time);
 
   std::string domain = GetDomainFromURL(url);
-  size_t losses_for_domain = base::ranges::count(
-      blocked_domains_, domain,
-      [](const auto& entry) { return entry.second.domain; });
+  size_t losses_for_domain =
+      std::ranges::count(blocked_domains_, domain,
+                         [](const auto& entry) { return entry.second.domain; });
   // Allow one context loss per domain, so block if there are two or more.
   if (losses_for_domain > 1)
     return DomainBlockStatus::kBlocked;
@@ -1658,9 +1645,23 @@ void GpuDataManagerImplPrivate::FallBackToNextGpuMode() {
 
   gpu_mode_ = fallback_modes_.back();
   fallback_modes_.pop_back();
-  DCHECK_NE(gpu_mode_, gpu::GpuMode::UNKNOWN);
+  CHECK_NE(gpu_mode_, gpu::GpuMode::UNKNOWN, base::NotFatalUntil::M159);
   if (gpu_mode_ == gpu::GpuMode::DISPLAY_COMPOSITOR)
     OnGpuBlocked();
+}
+
+void GpuDataManagerImplPrivate::FallBackToNextGpuModeDueToCrash() {
+  gpu_crash_limit_reached_ = true;
+  FallBackToNextGpuMode();
+
+  // If we fell back to sofware GL due to crashes and it is disabled with a
+  // feature. Fall back again.
+  if (gpu_mode_ == gpu::GpuMode::SOFTWARE_GL &&
+      !features::IsSoftwareGLFallbackDueToCrashesAllowed(
+          base::CommandLine::ForCurrentProcess())) {
+    FallBackToNextGpuMode();
+    CHECK_NE(gpu_mode_, gpu::GpuMode::SOFTWARE_GL, base::NotFatalUntil::M159);
+  }
 }
 
 void GpuDataManagerImplPrivate::RecordCompositingMode() {
@@ -1677,11 +1678,7 @@ void GpuDataManagerImplPrivate::RecordCompositingMode() {
 
 #if BUILDFLAG(IS_LINUX)
 bool GpuDataManagerImplPrivate::IsGpuMemoryBufferNV12Supported() {
-  return is_gpu_memory_buffer_NV12_supported_;
-}
-void GpuDataManagerImplPrivate::SetGpuMemoryBufferNV12Supported(
-    bool supported) {
-  is_gpu_memory_buffer_NV12_supported_ = supported;
+  return gpu_extra_info_.is_gmb_nv12_supported;
 }
 #endif  // BUILDFLAG(IS_LINUX)
 

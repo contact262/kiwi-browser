@@ -20,18 +20,17 @@
  * Boston, MA 02110-1301, USA.
  */
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CSS_CSS_SELECTOR_H_
 #define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_CSS_SELECTOR_H_
 
+#include <array>
+#include <limits>
 #include <memory>
 #include <utility>
 
 #include "base/check_op.h"
+#include "base/compiler_specific.h"
+#include "base/gtest_prod_util.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/css/parser/css_nesting_type.h"
 #include "third_party/blink/renderer/core/css/parser/css_parser_mode.h"
@@ -41,17 +40,15 @@
 #include "third_party/blink/renderer/platform/heap/member.h"
 #include "third_party/blink/renderer/platform/heap/visitor.h"
 #include "third_party/blink/renderer/platform/wtf/bit_field.h"
+#include "third_party/blink/renderer/platform/wtf/forward.h"
 #include "third_party/blink/renderer/platform/wtf/gc_plugin.h"
-
-namespace WTF {
-class StringBuilder;
-}  // namespace WTF
 
 namespace blink {
 
 class CSSParserContext;
 class CSSSelectorList;
 class Document;
+class NavigationLocation;
 class StyleRule;
 
 // This class represents a simple selector for a StyleRule.
@@ -120,6 +117,7 @@ class CORE_EXPORT CSSSelector {
     kUnknown,
     kInvalidList,       // Used as a marker in CSSSelectorList.
     kTag,               // Example: div
+    kUniversalTag,      // Example: * (possibly with namespace)
     kId,                // Example: #id
     kClass,             // Example: .class
     kPseudoClass,       // Example: :nth-child(2)
@@ -156,11 +154,15 @@ class CORE_EXPORT CSSSelector {
   ~CSSSelector();
 
   String SelectorText() const;
-  // Like `SelectorText`, but replaces any '&' selectors
-  // with ':is(<parent rule selector list>)'. This is needed
-  // by the :has() cache, because it uses the serialization of
-  // the selector as a key.
-  String SelectorTextExpandingPseudoParent() const;
+  // Like `SelectorText`, but replaces any "pseudo-references" with an expansion
+  // which makes the result useful as a key in the :has() cache.
+  // A "pseudo-reference" is either a '&' selector (which is replaced with
+  // :is(<parent rule selector list>)), or a :scope selector (which is replaced
+  // with :-internal-scope-<scope_id>).
+  //
+  // Note that this means that the returned text is not necessarily a valid
+  // selector.
+  String SelectorTextExpandingPseudoReferences(uintptr_t scope_id) const;
   String SimpleSelectorTextForDebug() const;
 
   CSSSelector& operator=(const CSSSelector&) = delete;
@@ -182,6 +184,8 @@ class CORE_EXPORT CSSSelector {
   unsigned Specificity() const;
   // Returns specificity components in decreasing order of significance.
   std::array<uint8_t, 3> SpecificityTuple() const;
+  // Returns specificity components for this single simple selector.
+  std::array<uint8_t, 3> SimpleSelectorSpecificityTuple() const;
 
   enum RelationType {
     // No combinator. Used between simple selectors within the same compound.
@@ -194,11 +198,22 @@ class CORE_EXPORT CSSSelector {
     kDirectAdjacent,
     // ~ combinator
     kIndirectAdjacent,
+
     // The relation types below are implicit combinators inserted at parse time
-    // before pseudo elements which match another flat tree element than the
-    // rest of the compound.
+    // before pseudo-elements.
+
+    // The pseudo-child combinator (:>) is inserted before pseudo-elements
+    // that are not covered by kUAShadow, kShadowSlot, or kShadowPart.
     //
-    // Implicit combinator inserted before pseudo elements matching an element
+    // For example, `div::before` effectively becomes `div :> ::before`.
+    //
+    // The CSSWG has resolved to add this combinator to CSS [1], but we
+    // do not (yet) expose this combinator; it exists solely to aid
+    // selector matching.
+    //
+    // [1] https://github.com/w3c/csswg-drafts/issues/7346
+    kPseudoChild,
+    // Implicit combinator inserted before pseudo-elements matching an element
     // inside a UA shadow tree. This combinator allows the selector matching to
     // cross a shadow root.
     //
@@ -220,26 +235,16 @@ class CORE_EXPORT CSSSelector {
     kRelativeDirectAdjacent,
     // leftmost ~ combinator of relative selector
     kRelativeIndirectAdjacent,
-
-    // The following applies to selectors within @scope
-    // (see CSSNestingType::kScope):
-    //
-    // The kScopeActivation relation is implicitly inserted parse-time before
-    // any compound selector which contains either :scope or the parent
-    // selector (&). When encountered during selector matching,
-    // kScopeActivation will try the to match the rest of the selector (i.e. the
-    // NextSimpleSelector from that point) using activation roots as the :scope
-    // element, trying the nearest activation root first.
-    //
-    // See also StyleScopeActivation.
-    kScopeActivation,
   };
 
   enum PseudoType {
     kPseudoActive,
+    kFirstPseudoType = kPseudoActive,
+    kPseudoActiveOption,
     kPseudoActiveViewTransition,
     kPseudoActiveViewTransitionType,
     kPseudoAfter,
+    kPseudoAnimatedImage,
     kPseudoAny,
     kPseudoAnyLink,
     kPseudoAutofill,
@@ -247,7 +252,7 @@ class CORE_EXPORT CSSSelector {
     kPseudoAutofillSelected,
     kPseudoBackdrop,
     kPseudoBefore,
-    kPseudoCheck,
+    kPseudoCheckMark,
     kPseudoChecked,
     kPseudoCornerPresent,
     kPseudoCurrent,
@@ -261,7 +266,9 @@ class CORE_EXPORT CSSSelector {
     kPseudoEmpty,
     kPseudoEnabled,
     kPseudoEnd,
+    kPseudoExpandIcon,
     kPseudoFileSelectorButton,
+    kPseudoFiltered,
     kPseudoFirstChild,
     kPseudoFirstLetter,
     kPseudoFirstLine,
@@ -276,6 +283,9 @@ class CORE_EXPORT CSSSelector {
     kPseudoHover,
     kPseudoIncrement,
     kPseudoIndeterminate,
+    kPseudoInterestButton,
+    kPseudoInterestSource,
+    kPseudoInterestTarget,
     kPseudoInvalid,
     kPseudoIs,
     kPseudoLang,
@@ -285,6 +295,7 @@ class CORE_EXPORT CSSSelector {
     kPseudoLink,
     kPseudoMarker,
     kPseudoModal,
+    kPseudoNavigationSource,
     kPseudoNoButton,
     kPseudoNot,
     kPseudoNthChild,  // Includes :nth-child(An+B of <selector>)
@@ -296,9 +307,8 @@ class CORE_EXPORT CSSSelector {
     kPseudoOptional,
     kPseudoParent,  // Written as & (in nested rules).
     kPseudoPart,
-    kPseudoPermissionElementInvalidStyle,
-    kPseudoPermissionElementOccluded,
     kPseudoPermissionGranted,
+    kPseudoPermissionIcon,
     kPseudoPlaceholder,
     kPseudoPlaceholderShown,
     kPseudoReadOnly,
@@ -315,24 +325,23 @@ class CORE_EXPORT CSSSelector {
     kPseudoScrollbarTrack,
     kPseudoScrollbarTrackPiece,
     kPseudoSearchText,
-    kPseudoSelectArrow,
-    kPseudoSelectHasChildButton,
+    kPseudoPickerIcon,
     kPseudoPicker,
+    kPseudoSelectListbox,
+    kPseudoSelectContainsInput,
+    kPseudoSelectHasSlottedButton,
     kPseudoSelection,
-    kPseudoSelectorFragmentAnchor,
     kPseudoSingleButton,
     kPseudoStart,
-    // kPseudoState is for :state(foo). kPseudoStateDeprecated is for :--foo.
-    // :--foo is deprecated and is replacing :state(foo).
-    // TODO(crbug.com/1514397): Remove kPseudoStateDeprecatedSyntax after the
-    // deprecation is done.
     kPseudoState,
-    kPseudoStateDeprecatedSyntax,
     kPseudoTarget,
+    kPseudoTextField,
+    kPseudoToolFormActive,
+    kPseudoToolSubmitActive,
     kPseudoUnknown,
-    // Something that was unparsable, but contained either a nesting
-    // selector (&), or a :scope pseudo-class, and must therefore be kept
-    // for serialization purposes.
+    // Unparsable due to an invalid selector (e.g. :unknown), or contained
+    // either a nesting selector (&) or a :scope pseudo-class. This must be
+    // kept for serialization purposes.
     kPseudoUnparsed,
     kPseudoUserInvalid,
     kPseudoUserValid,
@@ -351,16 +360,13 @@ class CORE_EXPORT CSSSelector {
     kPseudoFullscreen,
     kPseudoInRange,
     kPseudoOutOfRange,
-    kPseudoPaused,
     kPseudoPictureInPicture,
-    kPseudoPlaying,
     kPseudoXrOverlay,
-    // Pseudo elements in UA ShadowRoots. Available in any stylesheets.
+    // Pseudo-elements in UA ShadowRoots. Available in any stylesheets.
     kPseudoWebKitCustomElement,
-    // Pseudo elements in UA ShadowRoots. Available only in UA stylesheets.
+    // Pseudo-elements in UA ShadowRoots. Available only in UA stylesheets.
     kPseudoBlinkInternalElement,
-    kPseudoClosed,
-    // Pseudo element for fragment styling
+    // Pseudo-element for fragment styling
     kPseudoColumn,
     kPseudoCue,
     kPseudoDefined,
@@ -369,12 +375,14 @@ class CORE_EXPORT CSSSelector {
     kPseudoGrammarError,
     kPseudoHas,
     kPseudoHasDatalist,
+    kPseudoHasOpenMenuitem,
     kPseudoHighlight,
     kPseudoHost,
     kPseudoHostContext,
     kPseudoHostHasNonAutoAppearance,
     kPseudoIsHtml,
     kPseudoListBox,
+    kPseudoMenulistPopoverWithMenulistAnchor,
     kPseudoMultiSelectFocus,
     kPseudoOpen,
     kPseudoPastCue,
@@ -385,26 +393,58 @@ class CORE_EXPORT CSSSelector {
     kPseudoSpatialNavigationFocus,
     kPseudoSpellingError,
     kPseudoTargetText,
-    // Always matches. See SetTrue().
-    kPseudoTrue,
+    kPseudoUnbounded,
     kPseudoVideoPersistent,
     kPseudoVideoPersistentAncestor,
 
-    // The following selectors are used to target pseudo elements created for
+    kPseudoTargetAfter,
+    kPseudoTargetBefore,
+    // Active ::scroll-marker styling.
+    // https://drafts.csswg.org/css-overflow-5/#active-scroll-marker
+    kPseudoTargetCurrent,
+
+    // The following selectors are used to target pseudo-elements created for
     // ViewTransition.
     // See https://drafts.csswg.org/css-view-transitions-1/#pseudo
+    // and https://drafts.csswg.org/css-view-transitions-2
     // for details.
     kPseudoViewTransition,
     kPseudoViewTransitionGroup,
+    kPseudoViewTransitionGroupChildren,
     kPseudoViewTransitionImagePair,
     kPseudoViewTransitionNew,
     kPseudoViewTransitionOld,
     // Scroll markers pseudos for Carousel
     kPseudoScrollMarker,
     kPseudoScrollMarkerGroup,
-    // Scroll button pseudos for Carousel
-    kPseudoScrollNextButton,
-    kPseudoScrollPrevButton,
+    // Scroll button pseudo for Carousel
+    kPseudoScrollButton,
+
+    // Overscroll gesture support.
+    kPseudoOverscrollAreaParent,
+    kPseudoOverscrollBackdrop,
+    kPseudoOverscrollClosed,
+    kPseudoOverscrollOpen,
+
+    // :link-to(<navigation-location>)
+    kPseudoLinkTo,
+
+    // https://drafts.csswg.org/selectors/#video-state
+    kPseudoPlaying,
+    kPseudoPaused,
+    kPseudoSeeking,
+    // https://drafts.csswg.org/selectors/#media-loading-state
+    kPseudoBuffering,
+    kPseudoStalled,
+    // https://drafts.csswg.org/selectors/#sound-state
+    kPseudoMuted,
+    kPseudoVolumeLocked,
+
+    // ::skeleton for preview rendering
+    kPseudoSkeleton,
+
+    // Keep `kLastPseudoType` updated when adding new values.
+    kLastPseudoType = kPseudoSkeleton,
   };
 
   enum class AttributeMatchType : int {
@@ -416,11 +456,18 @@ class CORE_EXPORT CSSSelector {
   PseudoType GetPseudoType() const {
     return static_cast<PseudoType>(bits_.get<PseudoTypeField>());
   }
+  PseudoType GetPseudoTypeForOilpan() const {
+    return static_cast<PseudoType>(bits_.get_concurrently<PseudoTypeField>());
+  }
 
-  void UpdatePseudoType(const AtomicString&,
+  void UpdatePseudoType(AtomicString,
                         const CSSParserContext&,
                         bool has_arguments,
                         CSSParserMode);
+  bool IsUnparsedInvalid() const {
+    return GetPseudoType() == kPseudoUnparsed &&
+           GetNestingType() == CSSNestingType::kNone;
+  }
   void SetUnparsedPlaceholder(CSSNestingType, const AtomicString&);
   // If this simple selector contains a parent selector (&), returns kNesting.
   // Otherwise, if this simple selector contains a :scope pseudo-class,
@@ -431,33 +478,47 @@ class CORE_EXPORT CSSSelector {
   // since any selector which is nest-containing is also treated as
   // scope-containing during parsing.
   CSSNestingType GetNestingType() const;
-  // Set this CSSSelector as a :true pseudo-class. This can be useful if you
-  // need to insert a special RelationType into a selector's NextSimpleSelector,
-  // but lack any existing/suitable CSSSelector to attach that RelationType to.
-  //
-  // Note that :true is always implicit (see IsImplicit).
-  void SetTrue();
   // Sets this CSSSelector to a :where() class with the specified argument.
   void SetWhere(CSSSelectorList*);
   void UpdatePseudoPage(const AtomicString&, const Document*);
-  static PseudoType NameToPseudoType(const AtomicString&,
+  static PseudoType NameToPseudoType(StringView,
                                      bool has_arguments,
                                      const Document* document);
   static PseudoId GetPseudoId(PseudoType);
 
-  // Replaces the parent pointer held by kPseudoParent selectors found
-  // within this simple selector (including inner selector lists).
+  // Re-nesting
+  // ==========
   //
-  // See also StyleRule::Reparent().
-  void Reparent(StyleRule* new_parent);
+  // During parsing, the parent pseudo-class ('&') gains a reference
+  // to its parent StyleRule (if any), see `parent_rule_for_nesting`
+  // passed to CSSSelectorParser. This is problematic for certain CSSOM
+  // mutations, e.g. selectorText="..." on an outer style rule, since
+  // any '&' selectors held within that outer style rule now need
+  // to be point to the modified selector/rule.
+  //
+  // Since the selector list of a StyleRule is effectively an inline part
+  // of the StyleRule itself (see AdditionalBytesForSelectors), and because
+  // RuleSet invalidation requires both the old and new rule to exist
+  // in a usable state at the same time (see RuleSetDiff), we handle such
+  // mutations by effectively making a copy of the nested rule and its selector
+  // list, except that any '&' selectors are updated to the point to the new
+  // outer rule.
+  //
+  // If this simple selector contains any parent pseudo-classes ('&'),
+  // returns a copy with any parent rule references updated to `new_parent`.
+  // Returns std::nullopt when no references needed an update.
+  std::optional<CSSSelector> Renest(StyleRule* new_parent) const;
 
   // Selectors are kept in an array by CSSSelectorList. The next component of
   // the selector is the next item in the array.
+  // SAFETY: Performance-sensitive. Trusts that SetLastInComplexSelector()
+  // has been called on the last element in the array to prevent an OOB
+  // access from occurring.
   const CSSSelector* NextSimpleSelector() const {
-    return IsLastInComplexSelector() ? nullptr : this + 1;
+    return IsLastInComplexSelector() ? nullptr : UNSAFE_BUFFERS(this + 1);
   }
   CSSSelector* NextSimpleSelector() {
-    return IsLastInComplexSelector() ? nullptr : this + 1;
+    return IsLastInComplexSelector() ? nullptr : UNSAFE_BUFFERS(this + 1);
   }
 
   static const AtomicString& UniversalSelectorAtom() { return g_null_atom; }
@@ -481,9 +542,35 @@ class CORE_EXPORT CSSSelector {
   const AtomicString& Argument() const {
     return HasRareData() ? data_.rare_data_->argument_ : g_null_atom;
   }
-  const CSSSelectorList* SelectorList() const {
-    return HasRareData() ? data_.rare_data_->selector_list_.Get() : nullptr;
+  // Returns the list of values of a parameterized selector. For example,
+  // :lang(en-US, de) returns a vector of strings containing "en-US" and "de".
+  const Vector<AtomicString>* ArgumentList() const {
+    return HasRareData() ? data_.rare_data_->argument_list_.get() : nullptr;
   }
+  const CSSSelectorList* SelectorList() const {
+    if (HasRareData()) {
+      return data_.rare_data_->selector_list_.Get();
+    }
+    if (HasInlineSelectorList()) {
+      return data_.selector_list_.Get();
+    }
+    return nullptr;
+  }
+  const NavigationLocation* GetNavigationLocation() const {
+    if (!HasRareData()) {
+      return nullptr;
+    }
+    return data_.rare_data_->navigation_location_.Get();
+  }
+  unsigned NthAValue() const {
+    CHECK_EQ(GetPseudoType(), kPseudoNthChild);
+    return data_.rare_data_->NthAValue();
+  }
+  unsigned NthBValue() const {
+    CHECK_EQ(GetPseudoType(), kPseudoNthChild);
+    return data_.rare_data_->NthBValue();
+  }
+
   // Similar to SelectorList(), but also works for kPseudoParent
   // (i.e., nested selectors); on &, will give the parent's selector list.
   // Will return nullptr if no such list exists (e.g. if we are not a
@@ -495,18 +582,15 @@ class CORE_EXPORT CSSSelector {
     return *data_.rare_data_->ident_list_;
   }
   bool ContainsPseudoInsideHasPseudoClass() const {
-    return HasRareData() ? data_.rare_data_->bits_.has_.contains_pseudo_
-                         : false;
+    return HasRareData() && data_.rare_data_->bits_.has_.contains_pseudo_;
   }
   bool ContainsComplexLogicalCombinationsInsideHasPseudoClass() const {
-    return HasRareData() ? data_.rare_data_->bits_.has_
-                               .contains_complex_logical_combinations_
-                         : false;
+    return HasRareData() &&
+           data_.rare_data_->bits_.has_.contains_complex_logical_combinations_;
   }
   bool HasArgumentMatchInShadowTree() const {
-    return HasRareData()
-               ? data_.rare_data_->bits_.has_.argument_match_in_shadow_tree_
-               : false;
+    return HasRareData() &&
+           data_.rare_data_->bits_.has_.argument_match_in_shadow_tree_;
   }
 
 #if DCHECK_IS_ON()
@@ -515,9 +599,11 @@ class CORE_EXPORT CSSSelector {
 #endif  // DCHECK_IS_ON()
 
   bool IsASCIILower(const AtomicString& value);
-  void SetValue(const AtomicString&, bool match_lower_case);
+  void SetValue(AtomicString, bool match_lower_case = false);
   void SetArgument(const AtomicString&);
+  void SetArgumentList(std::unique_ptr<Vector<AtomicString>>);
   void SetSelectorList(CSSSelectorList*);
+  void SetNavigationLocation(NavigationLocation*);
   void SetIdentList(std::unique_ptr<Vector<AtomicString>>);
   void SetContainsPseudoInsideHasPseudoClass();
   void SetContainsComplexLogicalCombinationsInsideHasPseudoClass();
@@ -525,6 +611,36 @@ class CORE_EXPORT CSSSelector {
 
   void SetNth(int a, int b, CSSSelectorList* sub_selector);
   bool MatchNth(unsigned count) const;
+
+  // Returns whether a 1-based sibling index satisfies :nth-child(An + B) for
+  // the given A and B. Shared between the full selector matching and the fast
+  // path for :nth-child() and :first-child.
+  ALWAYS_INLINE static bool MatchNth(int nth_a, int nth_b, unsigned count) {
+    // These very large values for An + B or the index can't ever match, so
+    // give up immediately if we see them.
+    constexpr int kMaxValue = std::numeric_limits<int>::max() / 2;
+    constexpr int kMinValue = std::numeric_limits<int>::min() / 2;
+    if (count > static_cast<unsigned>(kMaxValue) || nth_a > kMaxValue ||
+        nth_a < kMinValue || nth_b > kMaxValue || nth_b < kMinValue)
+        [[unlikely]] {
+      return false;
+    }
+
+    int current_count = static_cast<int>(count);
+    if (nth_a == 0) {
+      return current_count == nth_b;
+    }
+    if (nth_a > 0) {
+      if (current_count < nth_b) {
+        return false;
+      }
+      return (current_count - nth_b) % nth_a == 0;
+    }
+    if (current_count > nth_b) {
+      return false;
+    }
+    return (nth_b - current_count) % (-nth_a) == 0;
+  }
 
   static bool IsAdjacentRelation(RelationType relation) {
     return relation == kDirectAdjacent || relation == kIndirectAdjacent;
@@ -541,6 +657,10 @@ class CORE_EXPORT CSSSelector {
   bool IsOrContainsHostPseudoClass() const;
   bool IsUserActionPseudoClass() const;
   bool IsIdClassOrAttributeSelector() const;
+  // Support :is(:host) and :is(#foo:host) but not :is(:host, #foo);
+  // see SelectorChecker::MatchForRelation() for explanation about
+  // this limitation.
+  bool IsDeeplyHostPseudoClass() const;
 
   RelationType Relation() const {
     return static_cast<RelationType>(bits_.get<RelationField>());
@@ -554,6 +674,9 @@ class CORE_EXPORT CSSSelector {
   MatchType Match() const {
     return static_cast<MatchType>(bits_.get<MatchField>());
   }
+  MatchType MatchForOilpan() const {
+    return static_cast<MatchType>(bits_.get_concurrently<MatchField>());
+  }
   void SetMatch(MatchType match) {
     bits_.set<MatchField>(match);
     DCHECK_EQ(Match(), match);  // using a bitfield.
@@ -561,6 +684,9 @@ class CORE_EXPORT CSSSelector {
 
   bool IsLastInSelectorList() const {
     return bits_.get<IsLastInSelectorListField>();
+  }
+  bool IsLastInSelectorListForOilpan() const {
+    return bits_.get_concurrently<IsLastInSelectorListField>();
   }
   void SetLastInSelectorList(bool is_last) {
     bits_.set<IsLastInSelectorListField>(is_last);
@@ -573,8 +699,13 @@ class CORE_EXPORT CSSSelector {
     bits_.set<IsLastInComplexSelectorField>(is_last);
   }
 
-  // https://drafts.csswg.org/selectors/#compound
-  bool IsCompound() const;
+  // This checks a little bit more than the definition in
+  // https://www.w3.org/TR/selectors-4/#compound .  It checks that:
+  // (a) the selector is compound, that is, that it doesn't have
+  //     combinators or pseudo-elements, and
+  // (b) any pseudo-classes that contain selectors as arguments are also
+  //     compound.
+  bool IsFullyCompound() const;
 
   enum LinkMatchMask {
     kMatchLink = 1,
@@ -585,8 +716,31 @@ class CORE_EXPORT CSSSelector {
   // True if :link or :visited pseudo-classes are found anywhere in
   // the selector.
   bool HasLinkOrVisited() const;
+  // True if :visited pseudo-classes are found anywhere in the selector.
+  bool HasVisited() const;
 
   bool HasRareData() const { return bits_.get<HasRareDataField>(); }
+  bool HasRareDataForOilpan() const {
+    return bits_.get_concurrently<HasRareDataField>();
+  }
+  bool HasInlineSelectorList() const {
+    return bits_.get<HasInlineSelectorListField>();
+  }
+  bool HasInlineSelectorListForOilpan() const {
+    return bits_.get_concurrently<HasInlineSelectorListField>();
+  }
+  // Whether a pseudo-class of the given type can store its selector list
+  // inline (see data_.selector_list_): its serialization must be fully
+  // determined by the pseudo type. (A :has() that also needs one of the
+  // RareData::bits_.has_ flags gets a RareData when the flag is set.)
+  static bool CanStoreSelectorListInline(PseudoType pseudo_type) {
+    return pseudo_type == kPseudoIs || pseudo_type == kPseudoWhere ||
+           pseudo_type == kPseudoNot || pseudo_type == kPseudoHas;
+  }
+  // The (lowercase) name of a pseudo-class for which
+  // CanStoreSelectorListInline() is true.
+  static const AtomicString& NameForInlineSelectorListPseudo(
+      PseudoType pseudo_type);
 
   bool IsForPage() const { return bits_.get<IsForPageField>(); }
   void SetForPage() { bits_.set<IsForPageField>(true); }
@@ -598,19 +752,17 @@ class CORE_EXPORT CSSSelector {
     bits_.set<IsCoveredByBucketingField>(value);
   }
 
+  bool IsScopeContaining() const { return bits_.get<IsScopeContainingField>(); }
+  void SetScopeContaining(bool value) {
+    bits_.set<IsScopeContainingField>(value);
+  }
+
   bool MatchesPseudoElement() const;
   bool IsAllowedInParentPseudo() const;
   bool IsTreeAbidingPseudoElement() const;
   bool IsElementBackedPseudoElement() const;
   static bool IsElementBackedPseudoElement(CSSSelector::PseudoType pseudo);
   bool IsAllowedAfterPart() const;
-
-  // Returns true if the immediately preceding simple selector is ::part.
-  // TODO(https://crbug.com/40280846): Remove this when removing the
-  // CSSCascadeCorrectScope flag.
-  bool FollowsPart() const;
-  // Returns true if the immediately preceding simple selector is ::slotted.
-  bool FollowsSlotted() const;
 
   // Returns true if any preceding selectors have combinators that cross tree
   // scopes.
@@ -624,17 +776,28 @@ class CORE_EXPORT CSSSelector {
   // position like :first-of-type and :nth-child().
   bool IsChildIndexedSelector() const;
 
+  bool IsPseudoParent() const {
+    return Match() == kPseudoClass && GetPseudoType() == kPseudoParent;
+  }
+
+  // Returns true if the provided pseudo-class supports invalidation and can be
+  // passed to Element::PseudoStateChanged, otherwise false.
+  static bool SupportsPseudoStateChange(PseudoType);
+
   void Trace(Visitor* visitor) const;
 
   static String FormatPseudoTypeForDebugging(PseudoType);
 
  private:
+  FRIEND_TEST_ALL_PREFIXES(CSSSelectorGCTest,
+                           InlineSelectorListToRareDataDuringMarking);
+
   // Trace() branches on the match/pseudo_type flags,
   // RuleData bucketing sets is_covered_by_bucketing,
   // and these could happen concurrently. This trips up TSan,
   // even though the race is benign, so use an atomic read
-  // instead of C++ bitfields.
-  using BitField = WTF::ConcurrentlyReadBitField<uint32_t>;
+  // while in the Oilpan thread, instead of C++ bitfields.
+  using BitField = ConcurrentlyReadBitField<uint32_t>;
   using RelationField =
       BitField::DefineFirstValue<uint32_t, 4>;  // RelationType
   using MatchField = RelationField::DefineNextValue<uint32_t, 4>;  // MatchType
@@ -672,7 +835,20 @@ class CORE_EXPORT CSSSelector {
       IsCoveredByBucketingField::DefineNextValue<unsigned, 2>;
   using LegacyCaseInsensitiveMatchField =
       AttributeMatchField::DefineNextValue<bool, 1>;
-  // 4 free bits here.
+  // Set for any simple CSSSelector which contains either a :scope pseudo-class,
+  // or a '&' pseudo-class. The reason '&' is included in the definition
+  // of "scope-containing", is that '&' behaves like ':scope' whenever
+  // there is no parent rule to refer to.
+  //
+  // Selectors with this flag set trigger "scope activation" during
+  // selector matching, see SelectorChecker::MatchForScopeActivation.
+  using IsScopeContainingField =
+      LegacyCaseInsensitiveMatchField::DefineNextValue<bool, 1>;
+  // Set if data_.selector_list_ is the active member of the union; see the
+  // comment there.
+  using HasInlineSelectorListField =
+      IsScopeContainingField::DefineNextValue<bool, 1>;
+  // 5 free bits here.
   BitField bits_;
   // 32 padding bits here (on 64-bit platforms).
 
@@ -684,26 +860,33 @@ class CORE_EXPORT CSSSelector {
   unsigned SpecificityForOneSelector() const;
   unsigned SpecificityForPage() const;
 
-  template <bool expand_pseudo_parent>
-  bool SerializeSimpleSelector(WTF::StringBuilder& builder) const;
+  template <bool expand_pseudo_references>
+  void SerializeSimpleSelector(StringBuilder& builder,
+                               uintptr_t scope_id) const;
 
-  template <bool expand_pseudo_parent>
-  const CSSSelector* SerializeCompound(WTF::StringBuilder&) const;
+  template <bool expand_pseudo_references>
+  const CSSSelector* SerializeCompound(StringBuilder&,
+                                       uintptr_t scope_id) const;
 
-  template <bool expand_pseudo_parent>
+  template <bool expand_pseudo_references>
   static void SerializeSelectorList(const CSSSelectorList* selector_list,
-                                    WTF::StringBuilder& builder);
+                                    StringBuilder& builder,
+                                    uintptr_t scope_id);
 
-  template <bool expand_pseudo_parent>
-  String SelectorTextInternal() const;
+  template <bool expand_pseudo_references>
+  String SelectorTextInternal(uintptr_t scope_id) const;
 
-  struct RareData : public GarbageCollected<RareData> {
+  struct CORE_EXPORT RareData : public GarbageCollected<RareData> {
     explicit RareData(const AtomicString& value);
+    // Does not deep copy `selector_list_`.
+    RareData(const RareData&);
     ~RareData();
 
     bool MatchNth(unsigned count);
     int NthAValue() const { return bits_.nth_.a_; }
     int NthBValue() const { return bits_.nth_.b_; }
+    // See CSSSelector::Renest.
+    RareData* Renest(StyleRule* new_parent);
 
     AtomicString matching_value_;
     AtomicString serializing_value_;
@@ -732,8 +915,10 @@ class CORE_EXPORT CSSSelector {
     } bits_;
     QualifiedName attribute_;  // Used for attribute selector
     AtomicString argument_;    // Used for :contains, :lang, :dir, etc.
+    std::unique_ptr<Vector<AtomicString>> argument_list_;  // Used for :lang
     Member<CSSSelectorList>
         selector_list_;  // Used :is, :not, :-webkit-any, etc.
+    Member<NavigationLocation> navigation_location_;  // Used for :link-to().
     std::unique_ptr<Vector<AtomicString>>
         ident_list_;  // Used for ::part(), :active-view-transition-type().
 
@@ -744,7 +929,7 @@ class CORE_EXPORT CSSSelector {
   // The type tag for DataUnion is actually inferred from multiple state
   // variables in the containing CSSSelector using the following rules.
   //
-  //  if (Match() == kTag) {
+  //  if (Match() == kTag || Match() == kUniversalTag) {
   //     /* data_.tag_q_name_or_attribute_ is valid (is tag_q_name) */
   //  } else if (Match() == kAttributeSet) {
   //     /* data_.tag_q_name_or_attribute_ is valid (is attribute) */
@@ -752,6 +937,8 @@ class CORE_EXPORT CSSSelector {
   //     /* data_.parent_rule_ is valid */
   //  } else if (HasRareData()) {
   //     /* data_.rare_data_ is valid */
+  //  } else if (HasInlineSelectorList()) {
+  //     /* data_.selector_list_ is valid */
   //  } else {
   //     /* data_.value_ is valid */
   //  }
@@ -769,7 +956,7 @@ class CORE_EXPORT CSSSelector {
     explicit DataUnion(ConstructEmptyValueTag) : value_() {}
 
     // A string `value` is used by many different selectors to store the string
-    // part of the selector. For example the name of a pseudo class (without
+    // part of the selector. For example the name of a pseudo-class (without
     // the colon), the class name of a class selector (without the dot),
     // the attribute of an attribute selector (without the brackets), etc.
     explicit DataUnion(const AtomicString& value) : value_(value) {}
@@ -786,13 +973,23 @@ class CORE_EXPORT CSSSelector {
 
     AtomicString value_;
 
-    // For kTag, used for tag_q_name. For kAttributeSet, used for the attribute
-    // selector if and only if it's a value-less match (for other kAttribute*,
-    // no room, and we have to store attribute + value in RareData).
+    // For kTag or kUniversalTag, used for tag_q_name. For kAttributeSet, used
+    // for the attribute selector if and only if it's a value-less match (for
+    // other kAttribute*, no room, and we have to store attribute + value in
+    // RareData).
     QualifiedName tag_q_name_or_attribute_;
 
     Member<RareData> rare_data_;
     Member<const StyleRule> parent_rule_;  // For & (parent in nest).
+
+    // For :is(), :where(), :not() and :has() (see
+    // CanStoreSelectorListInline()), which are extremely common in modern
+    // CSS and whose only extra data is usually their selector list: storing
+    // it directly avoids allocating a (much larger) RareData per such
+    // pseudo-class. The value (the pseudo-class name) is implied by the
+    // pseudo type; see NameForInlineSelectorListPseudo(). Falls back to
+    // RareData if anything else is ever set on the selector.
+    Member<CSSSelectorList> selector_list_;
   } data_;
 };
 
@@ -817,29 +1014,27 @@ inline bool CSSSelector::LegacyCaseInsensitiveMatch() const {
 }
 
 inline bool CSSSelector::IsASCIILower(const AtomicString& value) {
-  for (wtf_size_t i = 0; i < value.length(); ++i) {
-    if (IsASCIIUpper(value[i])) {
-      return false;
-    }
-  }
-  return true;
+  return value.ContainsNoAsciiUpper();
 }
 
-inline void CSSSelector::SetValue(const AtomicString& value,
-                                  bool match_lower_case = false) {
+inline void CSSSelector::SetValue(AtomicString value, bool match_lower_case) {
   DCHECK_NE(Match(), static_cast<unsigned>(kTag));
-  DCHECK(!(Match() == kPseudoClass && GetPseudoType() == kPseudoParent));
+  DCHECK_NE(Match(), static_cast<unsigned>(kUniversalTag));
+  DCHECK(!IsPseudoParent());
+  if (HasInlineSelectorList()) {
+    CreateRareData();  // Need somewhere to put both list and value.
+  }
   if (match_lower_case && !HasRareData() && !IsASCIILower(value)) {
     CreateRareData();
   }
 
   if (!HasRareData()) {
-    data_.value_ = value;
+    data_.value_ = std::move(value);
     return;
   }
   data_.rare_data_->matching_value_ =
-      match_lower_case ? value.LowerASCII() : value;
-  data_.rare_data_->serializing_value_ = value;
+      match_lower_case ? value.ToAsciiLower() : value;
+  data_.rare_data_->serializing_value_ = std::move(value);
 }
 
 inline CSSSelector::CSSSelector()
@@ -851,12 +1046,18 @@ inline CSSSelector::CSSSelector()
             IsImplicitlyAddedField::encode(false) |
             IsCoveredByBucketingField::encode(false) |
             AttributeMatchField::encode(0) |
-            LegacyCaseInsensitiveMatchField::encode(false)),
+            LegacyCaseInsensitiveMatchField::encode(false) |
+            IsScopeContainingField::encode(false)),
       data_(DataUnion::kConstructEmptyValue) {}
 
 inline CSSSelector::CSSSelector(const QualifiedName& tag_q_name,
                                 bool tag_is_implicit)
-    : bits_(RelationField::encode(kSubSelector) | MatchField::encode(kTag) |
+    : bits_(RelationField::encode(kSubSelector) |
+            MatchField::encode(
+                (tag_q_name == AnyQName() ||
+                 tag_q_name.LocalName() == CSSSelector::UniversalSelectorAtom())
+                    ? kUniversalTag
+                    : kTag) |
             PseudoTypeField::encode(kPseudoUnknown) |
             IsLastInSelectorListField::encode(false) |
             IsLastInComplexSelectorField::encode(false) |
@@ -864,7 +1065,8 @@ inline CSSSelector::CSSSelector(const QualifiedName& tag_q_name,
             IsImplicitlyAddedField::encode(tag_is_implicit) |
             IsCoveredByBucketingField::encode(false) |
             AttributeMatchField::encode(0) |
-            LegacyCaseInsensitiveMatchField::encode(false)),
+            LegacyCaseInsensitiveMatchField::encode(false) |
+            IsScopeContainingField::encode(false)),
       data_(tag_q_name) {}
 
 inline CSSSelector::CSSSelector(const StyleRule* parent_rule, bool is_implicit)
@@ -877,7 +1079,8 @@ inline CSSSelector::CSSSelector(const StyleRule* parent_rule, bool is_implicit)
             IsImplicitlyAddedField::encode(is_implicit) |
             IsCoveredByBucketingField::encode(false) |
             AttributeMatchField::encode(0) |
-            LegacyCaseInsensitiveMatchField::encode(false)),
+            LegacyCaseInsensitiveMatchField::encode(false) |
+            IsScopeContainingField::encode(false)),
       data_(parent_rule) {}
 
 inline CSSSelector::CSSSelector(const AtomicString& pseudo_name,
@@ -893,18 +1096,24 @@ inline CSSSelector::CSSSelector(const AtomicString& pseudo_name,
             IsImplicitlyAddedField::encode(is_implicit) |
             IsCoveredByBucketingField::encode(false) |
             AttributeMatchField::encode(0) |
-            LegacyCaseInsensitiveMatchField::encode(false)),
+            LegacyCaseInsensitiveMatchField::encode(false) |
+            IsScopeContainingField::encode(false)),
       data_(pseudo_name) {}
 
 inline CSSSelector::CSSSelector(const CSSSelector& o)
     : bits_(o.bits_), data_(DataUnion::kConstructUninitialized) {
-  if (o.Match() == kTag || o.Match() == kAttributeSet) {
+  if (o.Match() == kTag || o.Match() == kUniversalTag ||
+      o.Match() == kAttributeSet) {
     new (&data_.tag_q_name_or_attribute_)
         QualifiedName(o.data_.tag_q_name_or_attribute_);
   } else if (o.Match() == kPseudoClass && o.GetPseudoType() == kPseudoParent) {
-    data_.parent_rule_ = o.data_.parent_rule_;
+    new (&data_.parent_rule_) Member<const StyleRule>(o.data_.parent_rule_);
   } else if (o.HasRareData()) {
-    data_.rare_data_ = o.data_.rare_data_;  // Oilpan-managed.
+    new (&data_.rare_data_)
+        Member<RareData>(o.data_.rare_data_);  // Oilpan-managed.
+  } else if (o.HasInlineSelectorList()) {
+    new (&data_.selector_list_)
+        Member<CSSSelectorList>(o.data_.selector_list_);  // Oilpan-managed.
   } else {
     new (&data_.value_) AtomicString(o.data_.value_);
   }
@@ -916,16 +1125,16 @@ inline CSSSelector::CSSSelector(CSSSelector&& o)
   // constructor (i.e., using similar code as in the copy constructor above)
   // after moving to Oilpan, copying the bits one by one. We already allow
   // memcpy + memset by traits, so we can do it by ourselves, too.
-  memcpy(this, &o, sizeof(*this));
-  memset(&o, 0, sizeof(o));
+  UNSAFE_BUFFERS(memcpy(this, &o, sizeof(*this)));
+  UNSAFE_BUFFERS(memset(&o, 0, sizeof(o)));
 }
 
 inline CSSSelector::~CSSSelector() {
-  if (Match() == kTag || Match() == kAttributeSet) {
+  if (Match() == kTag || Match() == kUniversalTag || Match() == kAttributeSet) {
     data_.tag_q_name_or_attribute_.~QualifiedName();
   } else if (Match() == kPseudoClass && GetPseudoType() == kPseudoParent)
     ;  // Nothing to do.
-  else if (HasRareData())
+  else if (HasRareData() || HasInlineSelectorList())
     ;  // Nothing to do.
   else {
     data_.value_.~AtomicString();
@@ -939,7 +1148,8 @@ inline CSSSelector& CSSSelector::operator=(CSSSelector&& other) {
 }
 
 inline const QualifiedName& CSSSelector::TagQName() const {
-  DCHECK_EQ(Match(), static_cast<unsigned>(kTag));
+  DCHECK(Match() == static_cast<unsigned>(kTag) ||
+         Match() == static_cast<unsigned>(kUniversalTag));
   return data_.tag_q_name_or_attribute_;
 }
 
@@ -951,16 +1161,25 @@ inline const StyleRule* CSSSelector::ParentRule() const {
 
 inline const AtomicString& CSSSelector::Value() const {
   DCHECK_NE(Match(), static_cast<unsigned>(kTag));
+  DCHECK_NE(Match(), static_cast<unsigned>(kUniversalTag));
+  DCHECK(!IsPseudoParent());
   if (HasRareData()) {
     return data_.rare_data_->matching_value_;
+  }
+  if (HasInlineSelectorList()) {
+    return NameForInlineSelectorListPseudo(GetPseudoType());
   }
   return data_.value_;
 }
 
 inline const AtomicString& CSSSelector::SerializingValue() const {
   DCHECK_NE(Match(), static_cast<unsigned>(kTag));
+  DCHECK_NE(Match(), static_cast<unsigned>(kUniversalTag));
   if (HasRareData()) {
     return data_.rare_data_->serializing_value_;
+  }
+  if (HasInlineSelectorList()) {
+    return NameForInlineSelectorListPseudo(GetPseudoType());
   }
   return data_.value_;
 }
@@ -979,9 +1198,11 @@ inline bool CSSSelector::IsIdClassOrAttributeSelector() const {
 
 inline void swap(CSSSelector& a, CSSSelector& b) {
   char tmp[sizeof(CSSSelector)];
-  memcpy(tmp, &a, sizeof(CSSSelector));
-  memcpy(&a, &b, sizeof(CSSSelector));
-  memcpy(&b, tmp, sizeof(CSSSelector));
+  UNSAFE_BUFFERS({
+    memcpy(tmp, &a, sizeof(CSSSelector));
+    memcpy(&a, &b, sizeof(CSSSelector));
+    memcpy(&b, tmp, sizeof(CSSSelector));
+  });
 }
 
 // Converts descendant to relative descendant, child to relative child
@@ -996,15 +1217,13 @@ CSSSelector::RelationType ConvertRelationToRelative(
 // list, e.g. :is(), :where() etc.
 unsigned MaximumSpecificity(const CSSSelector* first_selector);
 
-}  // namespace blink
-
-namespace WTF {
 template <>
-struct VectorTraits<blink::CSSSelector> : VectorTraitsBase<blink::CSSSelector> {
+struct VectorTraits<CSSSelector> : VectorTraitsBase<CSSSelector> {
   static const bool kCanInitializeWithMemset = true;
   static const bool kCanClearUnusedSlotsWithMemset = true;
   static const bool kCanMoveWithMemcpy = true;
 };
-}  // namespace WTF
+
+}  // namespace blink
 
 #endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CSS_CSS_SELECTOR_H_

@@ -33,6 +33,7 @@
 #include "third_party/blink/renderer/core/layout/layout_counter.h"
 #include "third_party/blink/renderer/core/layout/layout_inline.h"
 #include "third_party/blink/renderer/core/layout/layout_object.h"
+#include "third_party/blink/renderer/core/layout/layout_object_inlines.h"
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/paint/object_paint_invalidator.h"
 
@@ -64,7 +65,7 @@ void InvalidateInlineItems(LayoutObject* object) {
   // be prohibited when moved to different parent as if it were destroyed.
   if (object->FirstInlineFragmentItemIndex()) {
     if (auto* text = DynamicTo<LayoutText>(object))
-      text->DetachAbstractInlineTextBoxesIfNeeded();
+      text->ClearAccessibilityCacheIfNeeded();
     FragmentItems::LayoutObjectWillBeMoved(*object);
   }
   object->SetIsInLayoutNGInlineFormattingContext(false);
@@ -88,35 +89,29 @@ void LayoutObjectChildList::DestroyLeftoverChildren() {
   }
 }
 
-LayoutObject* LayoutObjectChildList::RemoveChildNode(
-    LayoutObject* owner,
-    LayoutObject* old_child,
-    bool notify_layout_object) {
+LayoutObject* LayoutObjectChildList::RemoveChildNode(LayoutObject* owner,
+                                                     LayoutObject* old_child) {
   DCHECK_EQ(old_child->Parent(), owner);
   DCHECK_EQ(this, owner->VirtualChildren());
 
-  if (!owner->DocumentBeingDestroyed()) {
-    // So that we'll get the appropriate dirty bit set (either that a normal
-    // flow child got yanked or that a positioned child got yanked). We also
-    // issue paint invalidations, so that the area exposed when the child
-    // disappears gets paint invalidated properly.
-    if (notify_layout_object && old_child->EverHadLayout()) {
-      old_child->SetNeedsLayoutAndIntrinsicWidthsRecalc(
-          layout_invalidation_reason::kRemovedFromLayout);
-      if (old_child->IsOutOfFlowPositioned() || old_child->IsColumnSpanAll()) {
-        old_child->MarkParentForSpannerOrOutOfFlowPositionedChange();
-      }
+  // So that we'll get the appropriate dirty bit set (either that a normal flow
+  // child got yanked or that a positioned child got yanked). We also issue
+  // paint invalidations, so that the area exposed when the child disappears
+  // gets paint invalidated properly.
+  if (old_child->EverHadLayout()) {
+    old_child->SetNeedsLayoutAndIntrinsicWidthsRecalc(
+        layout_invalidation_reason::kRemovedFromLayout);
+    if (old_child->IsOutOfFlowPositioned() || old_child->IsColumnSpanAll()) {
+      old_child->MarkParentForSpannerOrOutOfFlowPositionedChange();
     }
-    InvalidatePaintOnRemoval(*old_child);
+  }
+  InvalidatePaintOnRemoval(*old_child);
 
-    if (notify_layout_object) {
-      old_child->WillBeRemovedFromTree();
-    }
+  old_child->WillBeRemovedFromTree();
 
-    if (old_child->IsInLayoutNGInlineFormattingContext()) {
-      owner->SetChildNeedsCollectInlines();
-      InvalidateInlineItems(old_child);
-    }
+  if (old_child->IsInLayoutNGInlineFormattingContext()) {
+    owner->SetChildNeedsCollectInlines();
+    InvalidateInlineItems(old_child);
   }
 
   // WARNING: There should be no code running between willBeRemovedFromTree and
@@ -148,8 +143,7 @@ LayoutObject* LayoutObjectChildList::RemoveChildNode(
 DISABLE_CFI_PERF
 void LayoutObjectChildList::InsertChildNode(LayoutObject* owner,
                                             LayoutObject* new_child,
-                                            LayoutObject* before_child,
-                                            bool notify_layout_object) {
+                                            LayoutObject* before_child) {
   DCHECK(!new_child->Parent());
   DCHECK_EQ(this, owner->VirtualChildren());
   DCHECK(!owner->IsLayoutBlockFlow() ||
@@ -167,8 +161,7 @@ void LayoutObjectChildList::InsertChildNode(LayoutObject* owner,
     NOTREACHED();
   }
 
-  if (!owner->DocumentBeingDestroyed() &&
-      new_child->IsInLayoutNGInlineFormattingContext()) {
+  if (new_child->IsInLayoutNGInlineFormattingContext()) {
     InvalidateInlineItems(new_child);
   }
 
@@ -191,22 +184,15 @@ void LayoutObjectChildList::InsertChildNode(LayoutObject* owner,
     last_child_ = new_child;
   }
 
-  if (!owner->DocumentBeingDestroyed()) {
-    // Run LayoutNG invalidations outside of |InsertedIntoTree| because it needs
-    // to run regardless of |notify_layout_object|. |notify_layout_object| is an
-    // optimization to skip notifications when moving within the same tree.
-    if (new_child->IsInLayoutNGInlineFormattingContext()) {
-      InvalidateInlineItems(new_child);
-    }
+  if (new_child->IsInLayoutNGInlineFormattingContext()) {
+    InvalidateInlineItems(new_child);
+  }
 
-    if (notify_layout_object) {
-      new_child->InsertedIntoTree();
-    }
+  new_child->InsertedIntoTree();
 
-    if (owner->IsInLayoutNGInlineFormattingContext() ||
-        (owner->EverHadLayout() && owner->ChildrenInline())) {
-      owner->SetChildNeedsCollectInlines();
-    }
+  if (owner->IsInLayoutNGInlineFormattingContext() ||
+      (owner->EverHadLayout() && owner->ChildrenInline())) {
+    owner->SetChildNeedsCollectInlines();
   }
 
   // Propagate the need to notify ancestors down into any
@@ -238,8 +224,6 @@ void LayoutObjectChildList::InsertChildNode(LayoutObject* owner,
 }
 
 void LayoutObjectChildList::InvalidatePaintOnRemoval(LayoutObject& old_child) {
-  if (!old_child.IsRooted())
-    return;
   if (old_child.View() &&
       (old_child.IsBody() || old_child.IsDocumentElement())) {
     old_child.View()->SetShouldDoFullPaintInvalidation();

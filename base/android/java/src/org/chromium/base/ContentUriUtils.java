@@ -4,18 +4,24 @@
 
 package org.chromium.base;
 
+import static org.chromium.build.NullUtil.assumeNonNull;
+
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.text.TextUtils;
 import android.webkit.MimeTypeMap;
 
-import androidx.annotation.Nullable;
 import androidx.documentfile.provider.DocumentFile;
 
 import org.jni_zero.CalledByNative;
@@ -23,18 +29,62 @@ import org.jni_zero.JNINamespace;
 import org.jni_zero.JniType;
 import org.jni_zero.NativeMethods;
 
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
+
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
+import java.util.function.Function;
 
 /** This class provides methods to access content URI schemes. */
 @JNINamespace("base")
+@NullMarked
 public abstract class ContentUriUtils {
     private static final String TAG = "ContentUriUtils";
+    private static final int INVALID_COLUMN_INDEX = -1;
     private static final String PATH_TREE = "tree";
     private static final String PATH_DOCUMENT = "document";
     private static final String PATH_CREATE_CHILD_DOCUMENT = "create-child-document";
     private static final String PATH_MIME_TYPE = "mime-type";
     private static final String PATH_DISPLAY_NAME = "display-name";
+    private static final List<Function<Uri, @Nullable String>> URI_COMPONENT_GETTERS =
+            Arrays.asList(
+                    Uri::getAuthority,
+                    Uri::getEncodedAuthority,
+                    Uri::getPath,
+                    Uri::getEncodedPath,
+                    Uri::getQuery,
+                    Uri::getEncodedQuery,
+                    Uri::getFragment,
+                    Uri::getEncodedFragment);
+
+    static class OpenResult {
+        public final @FileError int status;
+        public final @Nullable ParcelFileDescriptor parcelFileDescriptor;
+
+        OpenResult(@FileError int status, @Nullable ParcelFileDescriptor parcelFileDescriptor) {
+            this.status = status;
+            this.parcelFileDescriptor = parcelFileDescriptor;
+        }
+
+        @CalledByNative
+        @JniType("base::File::Error")
+        @FileError
+        int getStatus() {
+            return this.status;
+        }
+
+        @CalledByNative
+        @Nullable ParcelFileDescriptor getParcelFileDescriptor() {
+            return this.parcelFileDescriptor;
+        }
+    }
 
     // Prevent instantiation.
     private ContentUriUtils() {}
@@ -50,13 +100,45 @@ public abstract class ContentUriUtils {
      * @return file descriptor upon success, or -1 otherwise.
      */
     @CalledByNative
-    public static int openContentUri(
+    public static @Nullable ParcelFileDescriptor openContentUri(
             @JniType("std::string") String uriString, @JniType("std::string") String mode) {
         AssetFileDescriptor afd = getAssetFileDescriptor(uriString, mode);
-        if (afd != null) {
-            return afd.getParcelFileDescriptor().detachFd();
+        return afd != null ? afd.getParcelFileDescriptor() : null;
+    }
+
+    /**
+     * Same as {@link #openContentUri} but reports why the open failed. Modes other than "r" on
+     * MIME-converted virtual documents fail with FILE_ERROR_INVALID_OPERATION rather than silently
+     * returning a read-only descriptor.
+     */
+    @CalledByNative
+    static OpenResult openContentUriWithStatus(
+            @JniType("std::string") String uriString, @JniType("std::string") String mode) {
+        try {
+            AssetFileDescriptor afd = openAssetFileDescriptor(Uri.parse(uriString), mode);
+            if (afd == null) {
+                return new OpenResult(FileError.FILE_ERROR_FAILED, null);
+            }
+            return new OpenResult(FileError.FILE_OK, afd.getParcelFileDescriptor());
+        } catch (SecurityException e) {
+            return new OpenResult(FileError.FILE_ERROR_ACCESS_DENIED, null);
+        } catch (UnsupportedOperationException | IllegalArgumentException e) {
+            return new OpenResult(FileError.FILE_ERROR_INVALID_OPERATION, null);
+        } catch (FileNotFoundException e) {
+            return new OpenResult(FileError.FILE_ERROR_NOT_FOUND, null);
+        } catch (Exception e) {
+            return new OpenResult(FileError.FILE_ERROR_FAILED, null);
         }
-        return -1;
+    }
+
+    @CalledByNative
+    private static int getFd(ParcelFileDescriptor parcelFileDescriptor) {
+        return parcelFileDescriptor.getFd();
+    }
+
+    @CalledByNative
+    private static void close(ParcelFileDescriptor parcelFileDescriptor) {
+        StreamUtil.closeQuietly(parcelFileDescriptor);
     }
 
     /**
@@ -100,10 +182,14 @@ public abstract class ContentUriUtils {
      *
      * @param uriString the content URI to look up.
      * @param listFiles if true, the children of uri are populated, else uri info is populated.
+     * @param fileType the type of files to list. Flags other than FILES and DIRECTORIES are
+     *     ignored.
      * @param nativeVector vector to populate with results via Natives#addFileInfoToVector(). Called
      *     only if file is found.
      */
-    private static void populateFileInfo(String uriString, boolean listFiles, long nativeVector) {
+    @SuppressWarnings("NullAway") // Using broad try/catch to catch NullPointerException
+    private static void populateFileInfo(
+            String uriString, boolean listFiles, @FileType int fileType, long nativeVector) {
         String[] columns = {
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -112,11 +198,10 @@ public abstract class ContentUriUtils {
             DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         };
 
+        Uri uri = Uri.parse(uriString);
         Uri queryUri = null;
         try {
-            DocumentFile file =
-                    DocumentFile.fromTreeUri(
-                            ContextUtils.getApplicationContext(), Uri.parse(uriString));
+            DocumentFile file = DocumentFile.fromTreeUri(ContextUtils.getApplicationContext(), uri);
             if (file != null) {
                 if (listFiles) {
                     String documentId = DocumentsContract.getDocumentId(file.getUri());
@@ -128,11 +213,17 @@ public abstract class ContentUriUtils {
                 }
             }
         } catch (Exception e) {
-            Log.w(TAG, "Failed to get Documents URI for %s, listFiles=%s", uriString, listFiles);
+            // Ignore.
         }
+
         if (queryUri == null) {
-            // If URI is not a documents URI, then try to get size from AFD.
-            if (!listFiles) {
+            if (listFiles) {
+                return;
+            }
+            if (DocumentsContract.isDocumentUri(ContextUtils.getApplicationContext(), uri)) {
+                queryUri = uri;
+            } else {
+                // If URI is not a documents URI, then try to get size from AFD.
                 AssetFileDescriptor afd = getAssetFileDescriptor(uriString, "r");
                 if (afd != null) {
                     ContentUriUtilsJni.get()
@@ -140,28 +231,41 @@ public abstract class ContentUriUtils {
                                     nativeVector, uriString, null, false, afd.getLength(), 0);
                     StreamUtil.closeQuietly(afd);
                 }
+                return;
             }
-            return;
         }
 
         ContentResolver resolver = ContextUtils.getApplicationContext().getContentResolver();
-        try (Cursor c = resolver.query(queryUri, columns, null, null, null)) {
+        try (Cursor c = assumeNonNull(resolver.query(queryUri, columns, null, null, null))) {
             while (c.moveToNext()) {
-                String uri =
-                        c.isNull(0)
-                                ? null
-                                : DocumentsContract.buildDocumentUriUsingTree(
-                                                queryUri, c.getString(0))
-                                        .toString();
+                String path = null;
+                if (listFiles) {
+                    path =
+                            c.isNull(0)
+                                    ? null
+                                    : DocumentsContract.buildDocumentUriUsingTree(
+                                                    queryUri, c.getString(0))
+                                            .toString();
+                } else {
+                    path = uriString;
+                }
                 String displayName = c.isNull(1) ? null : c.getString(1);
                 boolean isDirectory =
                         !c.isNull(2)
                                 && DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2));
                 long size = c.isNull(3) ? 0 : c.getLong(3);
                 long lastModified = c.isNull(4) ? 0 : c.getLong(4);
+
+                if ((fileType & FileType.FILES) == 0 && !isDirectory) {
+                    continue;
+                }
+                if ((fileType & FileType.DIRECTORIES) == 0 && isDirectory) {
+                    continue;
+                }
+
                 ContentUriUtilsJni.get()
                         .addFileInfoToVector(
-                                nativeVector, uri, displayName, isDirectory, size, lastModified);
+                                nativeVector, path, displayName, isDirectory, size, lastModified);
             }
         } catch (Exception e) {
             Log.w(TAG, "Failed query for uri=" + uriString + ", listFiles=" + listFiles, e);
@@ -178,19 +282,21 @@ public abstract class ContentUriUtils {
      */
     @CalledByNative
     private static void getFileInfo(@JniType("std::string") String uriString, long nativeVector) {
-        populateFileInfo(uriString, false, nativeVector);
+        populateFileInfo(uriString, false, FileType.DIRECTORIES | FileType.FILES, nativeVector);
     }
 
     /**
      * Provices an array of files and directories contained in the given directory.
      *
      * @param uriString the content URI to look up.
+     * @param fileType specifies the type of files to be enumerated.
      * @param nativeVector vector to populate with results via Natives#addFileInfoToVector(). Called
      *     for each file in this directory.
      */
     @CalledByNative
-    private static void listDirectory(@JniType("std::string") String uriString, long nativeVector) {
-        populateFileInfo(uriString, true, nativeVector);
+    private static void listDirectory(
+            @JniType("std::string") String uriString, @FileType int fileType, long nativeVector) {
+        populateFileInfo(uriString, true, fileType, nativeVector);
     }
 
     /**
@@ -211,9 +317,9 @@ public abstract class ContentUriUtils {
      * @param uriString the content URI to look up.
      * @return MIME type or null if the input params are empty or invalid.
      */
-    @Nullable
     @CalledByNative
-    public static String getMimeType(@JniType("std::string") String uriString) {
+    public static @Nullable @JniType("std::string") String getMimeType(
+            @JniType("std::string") String uriString) {
         ContentResolver resolver = ContextUtils.getApplicationContext().getContentResolver();
         Uri uri = Uri.parse(uriString);
         if (isVirtualDocument(uri)) {
@@ -232,35 +338,45 @@ public abstract class ContentUriUtils {
      *     security issues.
      * @return AssetFileDescriptor of the content URI, or NULL if the file does not exist.
      */
-    @Nullable
-    private static AssetFileDescriptor getAssetFileDescriptor(String uriString, String mode) {
+    private static @Nullable AssetFileDescriptor getAssetFileDescriptor(
+            String uriString, String mode) {
         if ("w".equals(mode)) {
             Log.e(TAG, "Cannot open files with mode 'w'");
             return null;
         }
-
-        ContentResolver resolver = ContextUtils.getApplicationContext().getContentResolver();
-        Uri uri = Uri.parse(uriString);
-
         try {
-            AssetFileDescriptor afd = null;
-            if (isVirtualDocument(uri)) {
-                String[] streamTypes = resolver.getStreamTypes(uri, "*/*");
-                if (streamTypes != null && streamTypes.length > 0) {
-                    afd = resolver.openTypedAssetFileDescriptor(uri, streamTypes[0], null);
-                }
-            } else {
-                afd = resolver.openAssetFileDescriptor(uri, mode);
-            }
-            if (afd != null && afd.getStartOffset() != 0) {
-                StreamUtil.closeQuietly(afd);
-                throw new SecurityException("Cannot open files with non-zero offset type.");
-            }
-            return afd;
+            return openAssetFileDescriptor(Uri.parse(uriString), mode);
         } catch (Exception e) {
             Log.w(TAG, "Cannot open content uri: %s", uriString, e);
         }
         return null;
+    }
+
+    /**
+     * Opens {@code uri} and throws on failure so callers can tell failure causes apart. Returns
+     * null only when the provider returns no descriptor.
+     */
+    private static @Nullable AssetFileDescriptor openAssetFileDescriptor(Uri uri, String mode)
+            throws FileNotFoundException {
+        ContentResolver resolver = ContextUtils.getApplicationContext().getContentResolver();
+        AssetFileDescriptor afd = null;
+        if (isVirtualDocument(uri)) {
+            // openTypedAssetFileDescriptor() ignores the mode and always returns a read handle.
+            if (!"r".equals(mode)) {
+                throw new UnsupportedOperationException("Virtual documents are read-only");
+            }
+            String[] streamTypes = resolver.getStreamTypes(uri, "*/*");
+            if (streamTypes != null && streamTypes.length > 0) {
+                afd = resolver.openTypedAssetFileDescriptor(uri, streamTypes[0], null);
+            }
+        } else {
+            afd = resolver.openAssetFileDescriptor(uri, mode);
+        }
+        if (afd != null && afd.getStartOffset() != 0) {
+            StreamUtil.closeQuietly(afd);
+            throw new SecurityException("Cannot open files with non-zero offset type.");
+        }
+        return afd;
     }
 
     /**
@@ -269,9 +385,10 @@ public abstract class ContentUriUtils {
      * @param uri the content URI to be resolved.
      * @param context {@link Context} in interest.
      * @param columnField the column field to query.
-     * @return the display name of the @code uri if present in the database or an empty string
+     * @return the display name of the {@code uri} if present in the database or an empty string
      *     otherwise.
      */
+    @SuppressWarnings("NullAway") // Using broad try/catch to catch NullPointerException
     public static String getDisplayName(Uri uri, Context context, String columnField) {
         if (uri == null) return "";
 
@@ -310,12 +427,9 @@ public abstract class ContentUriUtils {
                 }
                 return displayName;
             }
-        } catch (NullPointerException e) {
+        } catch (RuntimeException e) {
             // Some android models don't handle the provider call correctly.
             // see crbug.com/345393
-            return "";
-        } catch (UnsupportedOperationException e) {
-            // Fails for URIs such as a directory tree URI without a document ID.
             Log.w(TAG, "Cannot get display name for %s", uri, e);
             return "";
         }
@@ -328,9 +442,8 @@ public abstract class ContentUriUtils {
      * @param uriString the content URI to look up.
      * @return the display name of the uri if present in the database or null otherwise.
      */
-    @Nullable
     @CalledByNative
-    public static String maybeGetDisplayName(@JniType("std::string") String uriString) {
+    public static @Nullable String maybeGetDisplayName(@JniType("std::string") String uriString) {
         Uri uri = Uri.parse(uriString);
 
         try {
@@ -391,10 +504,8 @@ public abstract class ContentUriUtils {
                 && (cursor.getLong(index) & DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT) != 0;
     }
 
-    /**
-     * @return whether a Uri has content scheme.
-     */
-    public static boolean isContentUri(String uri) {
+    /** Returns whether a Uri has content scheme. */
+    public static boolean isContentUri(@Nullable String uri) {
         if (uri == null) return false;
         Uri parsedUri = Uri.parse(uri);
         return parsedUri != null && ContentResolver.SCHEME_CONTENT.equals(parsedUri.getScheme());
@@ -403,6 +514,7 @@ public abstract class ContentUriUtils {
     /**
      * Deletes a content uri from the system.
      *
+     * @param uriString The content URI to delete.
      * @return True if the uri was deleted.
      */
     @CalledByNative
@@ -435,9 +547,8 @@ public abstract class ContentUriUtils {
      * @return uri
      * @see DocumentsContract#buildDocumentUriUsingTree(Uri, String)
      */
-    @Nullable
     @CalledByNative
-    public static String buildDocumentUriUsingTree(
+    public static @Nullable @JniType("std::string") String buildDocumentUriUsingTree(
             @JniType("std::string") String treeUri,
             @JniType("std::string") String encodedDocumentId) {
         try {
@@ -460,9 +571,8 @@ public abstract class ContentUriUtils {
      * @param create set to true if document should be created if it doesn't exist.
      * @return Uri or null if no match is found and create is not set.
      */
-    @Nullable
     @CalledByNative
-    public static String getChildDocumentOrQuery(
+    public static @Nullable @JniType("std::string") String getChildDocumentOrQuery(
             @JniType("std::string") String parentUri,
             @JniType("std::string") String displayName,
             @JniType("std::string") String mimeType,
@@ -518,8 +628,8 @@ public abstract class ContentUriUtils {
      * @param displayName the display name of the document to find.
      * @return the child document if found, or null.
      */
-    private static Uri findChild(
-            String authority, String tree, String parentDocumentId, String displayName) {
+    private static @Nullable Uri findChild(
+            @Nullable String authority, String tree, String parentDocumentId, String displayName) {
         ContentResolver resolver = ContextUtils.getApplicationContext().getContentResolver();
         String[] columns = {
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -528,9 +638,10 @@ public abstract class ContentUriUtils {
         Uri treeUri = DocumentsContract.buildTreeDocumentUri(authority, tree);
         Uri queryUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId);
         // Use a selection to match displayName, but don't trust that it actually works.
-        String selection = String.format("%s = ?", DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+        final String selection = DocumentsContract.Document.COLUMN_DISPLAY_NAME + " = ?";
         String[] selectionArgs = {displayName};
-        try (Cursor c = resolver.query(queryUri, columns, selection, selectionArgs, null)) {
+        try (Cursor c =
+                assumeNonNull(resolver.query(queryUri, columns, selection, selectionArgs, null))) {
             while (c.moveToNext()) {
                 // Verify display-name matches, and we have a valid docid.
                 if (c.isNull(0) || c.isNull(1) || !displayName.equals(c.getString(0))) {
@@ -573,8 +684,9 @@ public abstract class ContentUriUtils {
      * @param create if true, the document will be created if it does not exist.
      * @return The URI of the created document or null
      */
+    @SuppressWarnings("NullAway") // Using broad try/catch to catch NullPointerException
     @CalledByNative
-    private static String getDocumentFromQuery(
+    private static @Nullable @JniType("std::string") String getDocumentFromQuery(
             @JniType("std::string") String queryUriString, boolean create) {
         if (!isCreateChildDocumentQuery(queryUriString)) {
             return null;
@@ -609,12 +721,155 @@ public abstract class ContentUriUtils {
         return null;
     }
 
+    /**
+     * Checks if the URI is an Openable file with display name and size. This distinguishes files
+     * from oversized content streams passed via URI.
+     */
+    public static boolean isOpenableFile(@Nullable Uri uri) {
+        if (uri == null) return false;
+        if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) return true;
+        ContentResolver cr = ContextUtils.getApplicationContext().getContentResolver();
+        try (Cursor cursor =
+                cr.query(
+                        uri,
+                        /* projection= */ null,
+                        /* selection= */ null,
+                        /* selectionArgs= */ null,
+                        /* sortOrder= */ null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                int sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE);
+                return nameIndex != INVALID_COLUMN_INDEX && sizeIndex != INVALID_COLUMN_INDEX;
+            }
+        } catch (Exception e) {
+            // Catch all exceptions if the external ContentProvider fails or behaves unexpectedly.
+            Log.w(TAG, "Failed to query Openable columns for URI: %s", uri, e);
+        }
+        return false;
+    }
+
+    /**
+     * Reads text content from a URI stream for the specified MIME type.
+     *
+     * @param uri The URI to read from.
+     * @param mimeType The exact MIME type to read (e.g., "text/html").
+     * @return The read text, or null if reading fails or type not supported.
+     */
+    public static @Nullable String readTextFromUri(@Nullable Uri uri, String mimeType) {
+        if (uri == null) return null;
+        ContentResolver cr = ContextUtils.getApplicationContext().getContentResolver();
+
+        String[] supportedTypes = cr.getStreamTypes(uri, mimeType);
+        if (supportedTypes == null
+                || supportedTypes.length == 0
+                || !mimeType.equals(supportedTypes[0])) {
+            return null;
+        }
+
+        try (AssetFileDescriptor assetFileDescriptor =
+                cr.openTypedAssetFileDescriptor(uri, supportedTypes[0], /* opts= */ null)) {
+            if (assetFileDescriptor == null) return null;
+            try (InputStream inputStream = assetFileDescriptor.createInputStream();
+                    InputStreamReader reader =
+                            new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
+                StringBuilder builder = new StringBuilder();
+                char[] buffer = new char[8192];
+                int len;
+                while ((len = reader.read(buffer)) > 0) {
+                    builder.append(buffer, 0, len);
+                }
+                return builder.toString();
+            }
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Resolves the owner of the ContentProvider that serves the content URI.
+     *
+     * @param uriString The content URI to resolve.
+     * @return The {@link ContentUriOwner} of the URI's provider.
+     */
+    @CalledByNative
+    private static @ContentUriOwner int resolveContentUriOwner(
+            @JniType("std::string") String uriString) {
+        if (TextUtils.isEmpty(uriString)) return ContentUriOwner.UNRESOLVED;
+        try {
+            return resolveContentUriOwner(Uri.parse(uriString));
+        } catch (Exception e) {
+            return ContentUriOwner.UNRESOLVED;
+        }
+    }
+
+    private static boolean hasConsistentComponents(Uri uri) {
+        Uri reparsedUri = Uri.parse(uri.toString());
+        String reparsedEncodedPath = reparsedUri.getEncodedPath();
+        if (uri.isOpaque() != reparsedUri.isOpaque()
+                || !Objects.equals(uri.getScheme(), reparsedUri.getScheme())
+                || (reparsedUri.getAuthority() != null
+                        && !TextUtils.isEmpty(reparsedEncodedPath)
+                        && !reparsedEncodedPath.startsWith("/"))) {
+            return false;
+        }
+        for (Function<Uri, @Nullable String> getter : URI_COMPONENT_GETTERS) {
+            if (!Objects.toString(getter.apply(uri), "")
+                    .equals(Objects.toString(getter.apply(reparsedUri), ""))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Resolves the owner of the ContentProvider that serves the content URI.
+     *
+     * @param uri The content URI to resolve.
+     * @return The {@link ContentUriOwner} of the URI's provider, or {@link
+     *     ContentUriOwner#NON_EXPORTED_FROM_CURRENT_APP} if the URI object's components do not
+     *     match its parsed string representation.
+     */
+    public static @ContentUriOwner int resolveContentUriOwner(@Nullable Uri uri) {
+        if (uri == null) return ContentUriOwner.UNRESOLVED;
+        try {
+            // Callers may check the Uri object (or pass it to checkUriPermission) and then use
+            // only its string form. On Android Q-T, a Uri unparcelled from another app can have
+            // inconsistent object and string components, and a backslash authority delimiter or
+            // OpaqueUri can also cause the object view and string form to diverge. Treat any
+            // component mismatch as an attack and return the most restrictive owner.
+            if (!hasConsistentComponents(uri)) {
+                return ContentUriOwner.NON_EXPORTED_FROM_CURRENT_APP;
+            }
+
+            String authority = uri.getAuthority();
+            if (authority == null) return ContentUriOwner.UNRESOLVED;
+
+            // Preserve existing behavior for user-qualified authorities: discard the user prefix
+            // and resolve the bare authority for the context's user. This does not identify the
+            // provider in the user named by the URI.
+            authority = authority.substring(authority.lastIndexOf('@') + 1);
+            if (authority.isEmpty()) return ContentUriOwner.UNRESOLVED;
+
+            PackageManager pm = ContextUtils.getApplicationContext().getPackageManager();
+            ProviderInfo info = pm.resolveContentProvider(authority, 0);
+            if (info == null) return ContentUriOwner.UNRESOLVED;
+            if (info.applicationInfo == null || info.applicationInfo.uid != Process.myUid()) {
+                return ContentUriOwner.OTHER_APP;
+            }
+            return info.exported
+                    ? ContentUriOwner.EXPORTED_FROM_CURRENT_APP
+                    : ContentUriOwner.NON_EXPORTED_FROM_CURRENT_APP;
+        } catch (Exception e) {
+            return ContentUriOwner.UNRESOLVED;
+        }
+    }
+
     @NativeMethods
     interface Natives {
         void addFileInfoToVector(
                 long vectorPointer,
-                String uri,
-                String displayName,
+                @Nullable @JniType("std::string") String uri,
+                @Nullable @JniType("std::string") String displayName,
                 boolean isDirectory,
                 long size,
                 long lastModified);

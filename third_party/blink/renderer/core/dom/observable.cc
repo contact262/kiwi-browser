@@ -31,7 +31,6 @@
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/bindings/script_state.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
-#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace blink {
 
@@ -200,22 +199,19 @@ class OperatorReduceInternalObserver final : public ObservableInternalObserver {
       return;
     }
 
-    ScriptState::Scope scope(script_state);
-    v8::TryCatch try_catch(script_state->GetIsolate());
-    const v8::Maybe<ScriptValue> result = reducer_->Invoke(
+    auto result = reducer_->InvokeAndCatch(
         /*thisArg=*/nullptr, /*accumulator=*/accumulator_->Value(),
         /*currentValue=*/value, /*index=*/idx_++);
-    if (try_catch.HasCaught()) {
+    if (!result.has_value()) {
       abort_algorithm_handle_.Clear();
-      ScriptValue exception(script_state->GetIsolate(), try_catch.Exception());
-      resolver_->Reject(exception);
-      controller_->abort(script_state, exception);
+      resolver_->Reject(result.error());
+      controller_->abort(script_state, result.error());
       return;
     }
 
     // Since we handled the exception case above, `result` must not be
     // `v8::Nothing`.
-    accumulator_ = MakeGarbageCollected<ScriptValueHolder>(result.ToChecked());
+    accumulator_ = MakeGarbageCollected<ScriptValueHolder>(result.value());
   }
 
   void Error(ScriptState* script_state, ScriptValue error_value) override {
@@ -286,22 +282,15 @@ class OperatorFindInternalObserver final : public ObservableInternalObserver {
       return;
     }
 
-    ScriptState::Scope scope(script_state);
-    v8::TryCatch try_catch(script_state->GetIsolate());
-    const v8::Maybe<bool> maybe_matches =
-        predicate_->Invoke(nullptr, value, idx_++);
-    if (try_catch.HasCaught()) {
+    const auto matches = predicate_->InvokeAndCatch(nullptr, value, idx_++);
+    if (!matches.has_value()) {
       abort_algorithm_handle_.Clear();
-      ScriptValue exception(script_state->GetIsolate(), try_catch.Exception());
-      resolver_->Reject(exception);
-      controller_->abort(script_state, exception);
+      resolver_->Reject(matches.error());
+      controller_->abort(script_state, matches.error());
       return;
     }
 
-    // Since we handled the exception case above, `maybe_matches` must not be
-    // `v8::Nothing`.
-    const bool matches = maybe_matches.ToChecked();
-    if (matches) {
+    if (matches.value()) {
       abort_algorithm_handle_.Clear();
       resolver_->Resolve(value);
       controller_->abort(resolver_->GetScriptState());
@@ -366,22 +355,15 @@ class OperatorEveryInternalObserver final : public ObservableInternalObserver {
       return;
     }
 
-    ScriptState::Scope scope(script_state);
-    v8::TryCatch try_catch(script_state->GetIsolate());
-    const v8::Maybe<bool> maybe_matches =
-        predicate_->Invoke(nullptr, value, idx_++);
-    if (try_catch.HasCaught()) {
+    const auto matches = predicate_->InvokeAndCatch(nullptr, value, idx_++);
+    if (!matches.has_value()) {
       abort_algorithm_handle_.Clear();
-      ScriptValue exception(script_state->GetIsolate(), try_catch.Exception());
-      resolver_->Reject(exception);
-      controller_->abort(script_state, exception);
+      resolver_->Reject(matches.error());
+      controller_->abort(script_state, matches.error());
       return;
     }
 
-    // Since we handled the exception case above, `maybe_matches` must not be
-    // `v8::Nothing`.
-    const bool matches = maybe_matches.ToChecked();
-    if (!matches) {
+    if (!matches.value()) {
       abort_algorithm_handle_.Clear();
       resolver_->Resolve(false);
       controller_->abort(resolver_->GetScriptState());
@@ -445,22 +427,15 @@ class OperatorSomeInternalObserver final : public ObservableInternalObserver {
       return;
     }
 
-    ScriptState::Scope scope(script_state);
-    v8::TryCatch try_catch(script_state->GetIsolate());
-    const v8::Maybe<bool> maybe_matches =
-        predicate_->Invoke(nullptr, value, idx_++);
-    if (try_catch.HasCaught()) {
+    auto matches = predicate_->InvokeAndCatch(nullptr, value, idx_++);
+    if (!matches.has_value()) {
       abort_algorithm_handle_.Clear();
-      ScriptValue exception(script_state->GetIsolate(), try_catch.Exception());
-      resolver_->Reject(exception);
-      controller_->abort(script_state, exception);
+      resolver_->Reject(matches.error());
+      controller_->abort(script_state, matches.error());
       return;
     }
 
-    // Since we handled the exception case above, `maybe_matches` must not be
-    // `v8::Nothing`.
-    const bool matches = maybe_matches.ToChecked();
-    if (matches) {
+    if (matches.value()) {
       abort_algorithm_handle_.Clear();
       resolver_->Resolve(true);
       controller_->abort(resolver_->GetScriptState());
@@ -620,15 +595,12 @@ class OperatorForEachInternalObserver final
       return;
     }
 
-    ScriptState::Scope scope(script_state);
-    v8::TryCatch try_catch(script_state->GetIsolate());
     // Invoking `callback_` can detach the context, but that's OK, nothing below
     // this invocation relies on an attached/valid context.
-    std::ignore = callback_->Invoke(nullptr, value, idx_++);
-    if (try_catch.HasCaught()) {
-      ScriptValue exception(script_state->GetIsolate(), try_catch.Exception());
-      resolver_->Reject(exception);
-      controller_->abort(script_state, exception);
+    auto result = callback_->InvokeAndCatch(nullptr, value, idx_++);
+    if (!result.has_value()) {
+      resolver_->Reject(result.error());
+      controller_->abort(script_state, result.error());
     }
   }
   void Error(ScriptState* script_state, ScriptValue error_value) override {
@@ -671,8 +643,10 @@ class OperatorFromPromiseSubscribeDelegate final
   explicit OperatorFromPromiseSubscribeDelegate(ScriptPromise<IDLAny> promise)
       : promise_(promise) {}
 
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
-    promise_.React(
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
+    promise_.Unwrap().Then(
         script_state,
         MakeGarbageCollected<ObservablePromiseResolverFunction>(
             subscriber,
@@ -719,7 +693,7 @@ class OperatorFromPromiseSubscribeDelegate final
     ResolveType type_;
   };
 
-  ScriptPromise<IDLAny> promise_;
+  MemberScriptPromise<IDLAny> promise_;
 };
 
 // This is the subscribe delegate for the `catch()` operator. It allows one to
@@ -734,7 +708,9 @@ class OperatorCatchSubscribeDelegate final
                                  V8CatchCallback* catch_callback)
       : source_observable_(source_observable),
         catch_callback_(catch_callback) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     SubscribeOptions* options = MakeGarbageCollected<SubscribeOptions>();
     options->setSignal(subscriber->signal());
 
@@ -774,32 +750,29 @@ class OperatorCatchSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state_);
-      v8::TryCatch try_catch(script_state_->GetIsolate());
       // This is the return value of the `catch_callback_`, which must be
       // convertible to an `Observable` object.
-      v8::Maybe<ScriptValue> mapped_value =
-          catch_callback_->Invoke(nullptr, error);
-      if (try_catch.HasCaught()) {
-        outer_subscriber_->error(
-            script_state_,
-            ScriptValue(script_state_->GetIsolate(), try_catch.Exception()));
+      auto mapped_value = catch_callback_->InvokeAndCatch(nullptr, error);
+      if (!mapped_value.has_value()) {
+        outer_subscriber_->error(script_state_, mapped_value.error());
         return;
       }
 
+      ScriptState::Scope scope(script_state_);
+      v8::TryCatch try_catch(script_state_->GetIsolate());
       // Since we handled the exception case above, `mapped_value` must not be
       // `v8::Nothing`.
       Observable* inner_observable =
-          Observable::from(script_state_, mapped_value.ToChecked(),
+          Observable::from(script_state_, mapped_value.value(),
                            PassThroughException(script_state_->GetIsolate()));
       if (try_catch.HasCaught()) {
-        ApplyContextToException(
-            script_state_, try_catch.Exception(),
-            ExceptionContext(v8::ExceptionContext::kOperation, "Observable",
-                             "catch"));
+        v8::Local<v8::Value> exception =
+            TryRethrowScope::TakeException(try_catch);
+        ApplyContextToException(script_state_, exception,
+                                v8::ExceptionContext::kOperation, "Observable",
+                                "catch");
         outer_subscriber_->error(
-            script_state_,
-            ScriptValue(script_state_->GetIsolate(), try_catch.Exception()));
+            script_state_, ScriptValue(script_state_->GetIsolate(), exception));
         return;
       }
 
@@ -867,6 +840,65 @@ class OperatorCatchSubscribeDelegate final
   Member<V8CatchCallback> catch_callback_;
 };
 
+class OperatorFinallySubscribeDelegate final
+    : public Observable::SubscribeDelegate {
+ public:
+  OperatorFinallySubscribeDelegate(Observable* source_observable,
+                                   V8VoidFunction* callback)
+      : source_observable_(source_observable), callback_(callback) {}
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
+    subscriber->addTeardown(callback_);
+    SubscribeOptions* options = MakeGarbageCollected<SubscribeOptions>();
+    options->setSignal(subscriber->signal());
+
+    source_observable_->SubscribeWithNativeObserver(
+        script_state,
+        MakeGarbageCollected<SourceInternalObserver>(subscriber, script_state),
+        options);
+  }
+
+  void Trace(Visitor* visitor) const override {
+    visitor->Trace(source_observable_);
+    visitor->Trace(callback_);
+
+    Observable::SubscribeDelegate::Trace(visitor);
+  }
+
+ private:
+  class SourceInternalObserver final : public ObservableInternalObserver {
+   public:
+    SourceInternalObserver(Subscriber* subscriber, ScriptState* script_state)
+        : subscriber_(subscriber), script_state_(script_state) {
+      CHECK(subscriber_);
+      CHECK(script_state_);
+    }
+
+    void Next(ScriptValue value) override { subscriber_->next(value); }
+
+    void Error(ScriptState*, ScriptValue error) override {
+      subscriber_->error(script_state_, error);
+    }
+
+    void Complete() override { subscriber_->complete(script_state_); }
+
+    void Trace(Visitor* visitor) const override {
+      visitor->Trace(subscriber_);
+      visitor->Trace(script_state_);
+
+      ObservableInternalObserver::Trace(visitor);
+    }
+
+   private:
+    Member<Subscriber> subscriber_;
+    Member<ScriptState> script_state_;
+  };
+  // The `Observable` which `this` will mirror, when `this` is subscribed to.
+  Member<Observable> source_observable_;
+  Member<V8VoidFunction> callback_;
+};
+
 // This is the subscribe delegate for the `inspect()` operator. It allows one to
 // supply a pseudo "Observer" dictionary, specifically an `ObservableInspector`,
 // which can tap into the direct outputs of a source Observable. It mirrors its
@@ -897,7 +929,9 @@ class OperatorInspectSubscribeDelegate final
         complete_callback_(complete_callback),
         subscribe_callback_(subscribe_callback),
         abort_callback_(abort_callback) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     if (subscribe_callback_) {
       // `ScriptState::Scope` can only be created in a valid context, so
       // early-return if we're in a detached one.
@@ -905,13 +939,9 @@ class OperatorInspectSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state);
-      v8::TryCatch try_catch(script_state->GetIsolate());
-      std::ignore = subscribe_callback_->Invoke(nullptr);
-      if (try_catch.HasCaught()) {
-        ScriptValue exception(script_state->GetIsolate(),
-                              try_catch.Exception());
-        subscriber->error(script_state, exception);
+      auto result = subscribe_callback_->InvokeAndCatch(nullptr);
+      if (!result.has_value()) {
+        subscriber->error(script_state, result.error());
         return;
       }
     }
@@ -1029,17 +1059,13 @@ class OperatorInspectSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state_);
-      v8::TryCatch try_catch(script_state_->GetIsolate());
       // Invoking `callback_` can detach the context, but that's OK, nothing
       // below this invocation relies on an attached/valid context.
-      std::ignore = next_callback_->Invoke(nullptr, value);
-      if (try_catch.HasCaught()) {
-        ScriptValue exception(script_state_->GetIsolate(),
-                              try_catch.Exception());
+      auto result = next_callback_->InvokeAndCatch(nullptr, value);
+      if (!result.has_value()) {
         // See the documentation in `Error()` for what this does.
         ResetAbortAlgorithm();
-        subscriber_->error(script_state_, exception);
+        subscriber_->error(script_state_, result.error());
       }
 
       subscriber_->next(value);
@@ -1063,13 +1089,9 @@ class OperatorInspectSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state_);
-      v8::TryCatch try_catch(script_state_->GetIsolate());
-      std::ignore = error_callback_->Invoke(nullptr, error);
-      if (try_catch.HasCaught()) {
-        ScriptValue exception(script_state_->GetIsolate(),
-                              try_catch.Exception());
-        subscriber_->error(script_state_, exception);
+      auto result = error_callback_->InvokeAndCatch(nullptr, error);
+      if (!result.has_value()) {
+        subscriber_->error(script_state_, result.error());
       }
 
       subscriber_->error(script_state_, error);
@@ -1087,13 +1109,9 @@ class OperatorInspectSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state_);
-      v8::TryCatch try_catch(script_state_->GetIsolate());
-      std::ignore = complete_callback_->Invoke(nullptr);
-      if (try_catch.HasCaught()) {
-        ScriptValue exception(script_state_->GetIsolate(),
-                              try_catch.Exception());
-        subscriber_->error(script_state_, exception);
+      auto result = complete_callback_->InvokeAndCatch(nullptr);
+      if (!result.has_value()) {
+        subscriber_->error(script_state_, result.error());
       }
 
       subscriber_->complete(script_state_);
@@ -1136,7 +1154,9 @@ class OperatorSwitchMapSubscribeDelegate final
   OperatorSwitchMapSubscribeDelegate(Observable* source_observable,
                                      V8Mapper* mapper)
       : source_observable_(source_observable), mapper_(mapper) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     SubscribeOptions* options = MakeGarbageCollected<SubscribeOptions>();
     options->setSignal(subscriber->signal());
 
@@ -1207,30 +1227,27 @@ class OperatorSwitchMapSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state_);
-      v8::TryCatch try_catch(script_state_->GetIsolate());
-      v8::Maybe<ScriptValue> mapped_value =
-          mapper_->Invoke(nullptr, value, ++idx_);
-      if (try_catch.HasCaught()) {
-        outer_subscriber_->error(
-            script_state_,
-            ScriptValue(script_state_->GetIsolate(), try_catch.Exception()));
+      auto result = mapper_->InvokeAndCatch(nullptr, value, ++idx_);
+      if (!result.has_value()) {
+        outer_subscriber_->error(script_state_, result.error());
         return;
       }
 
       // Since we handled the exception case above, `mapped_value` must not be
       // `v8::Nothing`.
+      v8::TryCatch try_catch(script_state_->GetIsolate());
       Observable* inner_observable =
-          Observable::from(script_state_, mapped_value.ToChecked(),
+          Observable::from(script_state_, result.value(),
                            PassThroughException(script_state_->GetIsolate()));
       if (try_catch.HasCaught()) {
-        ApplyContextToException(
-            script_state_, try_catch.Exception(),
-            ExceptionContext(v8::ExceptionContext::kOperation, "Observable",
-                             "map"));
+        ScriptState::Scope scope(script_state_);
+        v8::Local<v8::Value> exception =
+            TryRethrowScope::TakeException(try_catch);
+        ApplyContextToException(script_state_, exception,
+                                v8::ExceptionContext::kOperation, "Observable",
+                                "map");
         outer_subscriber_->error(
-            script_state_,
-            ScriptValue(script_state_->GetIsolate(), try_catch.Exception()));
+            script_state_, ScriptValue(script_state_->GetIsolate(), exception));
         return;
       }
 
@@ -1359,7 +1376,9 @@ class OperatorFlatMapSubscribeDelegate final
   OperatorFlatMapSubscribeDelegate(Observable* source_observable,
                                    V8Mapper* mapper)
       : source_observable_(source_observable), mapper_(mapper) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     SubscribeOptions* options = MakeGarbageCollected<SubscribeOptions>();
     options->setSignal(subscriber->signal());
 
@@ -1440,30 +1459,25 @@ class OperatorFlatMapSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state_);
-      v8::TryCatch try_catch(script_state_->GetIsolate());
-      v8::Maybe<ScriptValue> mapped_value =
-          mapper_->Invoke(nullptr, value, ++idx_);
-      if (try_catch.HasCaught()) {
-        outer_subscriber_->error(
-            script_state_,
-            ScriptValue(script_state_->GetIsolate(), try_catch.Exception()));
+      auto mapped_value = mapper_->InvokeAndCatch(nullptr, value, ++idx_);
+      if (!mapped_value.has_value()) {
+        outer_subscriber_->error(script_state_, mapped_value.error());
         return;
       }
 
-      // Since we handled the exception case above, `mapped_value` must not be
-      // `v8::Nothing`.
+      v8::TryCatch try_catch(script_state_->GetIsolate());
       Observable* inner_observable =
-          Observable::from(script_state_, mapped_value.ToChecked(),
+          Observable::from(script_state_, mapped_value.value(),
                            PassThroughException(script_state_->GetIsolate()));
       if (try_catch.HasCaught()) {
-        ApplyContextToException(
-            script_state_, try_catch.Exception(),
-            ExceptionContext(v8::ExceptionContext::kOperation, "Observable",
-                             "flatMap"));
+        ScriptState::Scope scope(script_state_);
+        v8::Local<v8::Value> exception =
+            TryRethrowScope::TakeException(try_catch);
+        ApplyContextToException(script_state_, exception,
+                                v8::ExceptionContext::kOperation, "Observable",
+                                "flatMap");
         outer_subscriber_->error(
-            script_state_,
-            ScriptValue(script_state_->GetIsolate(), try_catch.Exception()));
+            script_state_, ScriptValue(script_state_->GetIsolate(), exception));
         return;
       }
 
@@ -1547,7 +1561,7 @@ class OperatorFlatMapSubscribeDelegate final
     // this). These values are queued and processed one-by-one; they each get
     // passed into `mapper_`.
     //
-    // TODO(crbug.com/40282760): This should be a `WTF::Deque` or `HeapDeque`,
+    // TODO(crbug.com/40282760): This should be a `blink::Deque` or `HeapDeque`,
     // but neither support holding a `ScriptValue` type at the moment. This
     // needs some investigation, so we can avoid using `HeapVector` here, which
     // has O(n) performance when removing values from the front.
@@ -1596,7 +1610,9 @@ class OperatorFromAsyncIterableSubscribeDelegate final
 
   // "Return a new Observable whose subscribe callback is an algorithm that
   // takes a Subscriber |subscriber| and does the following:"
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     if (subscriber->signal()->aborted()) {
       return;
     }
@@ -1610,7 +1626,8 @@ class OperatorFromAsyncIterableSubscribeDelegate final
     // `SubscriptionRunner::next_promise_` is kept alive by the script that owns
     // the resolver.
     MakeGarbageCollected<SubscriptionRunner>(
-        async_iterable_.V8Value().As<v8::Object>(), subscriber, script_state);
+        async_iterable_.V8Value().As<v8::Object>(), subscriber, script_state,
+        incumbent_script_state);
   }
 
   void Trace(Visitor* visitor) const override {
@@ -1631,8 +1648,11 @@ class OperatorFromAsyncIterableSubscribeDelegate final
    public:
     SubscriptionRunner(v8::Local<v8::Object> v8_async_iterable,
                        Subscriber* subscriber,
-                       ScriptState* script_state)
-        : subscriber_(subscriber), script_state_(script_state) {
+                       ScriptState* script_state,
+                       ScriptState* incumbent_script_state)
+        : subscriber_(subscriber),
+          script_state_(script_state),
+          incumbent_script_state_(incumbent_script_state) {
       v8::TryCatch try_catch(script_state->GetIsolate());
 
       // "Let |iteratorRecord| be GetIterator(value, async)."
@@ -1642,27 +1662,20 @@ class OperatorFromAsyncIterableSubscribeDelegate final
       // exception, clear it, and report it properly through `subscriber`.
       iterator_ = ScriptIterator::FromIterable(
           script_state->GetIsolate(), v8_async_iterable,
-          PassThroughException(script_state_->GetIsolate()),
-          ScriptIterator::Kind::kAsync);
+          ScriptIterator::Kind::kAsync,
+          PassThroughException(script_state_->GetIsolate()));
 
       // "If |iteratorRecord| is a throw completion, then run |subscriber|'s
       // error() method, given |iteratorRecord|'s [[Value]]."
       if (try_catch.HasCaught()) {
         // Don't ApplyContextToException(), because FromIterable() might return
         // a user-defined exception, which we shouldn't modify.
-        subscriber->error(script_state, ScriptValue(script_state->GetIsolate(),
-                                                    try_catch.Exception()));
+        subscriber->error(
+            script_state,
+            ScriptValue(script_state->GetIsolate(),
+                        TryRethrowScope::TakeException(try_catch)));
         return;
       }
-
-      // This happens if `ScriptIterator::FromIterable()`, which runs script,
-      // aborts the subscription. In that case, we respect the abort and leave
-      // the iterator alone.
-      if (subscriber_->signal()->aborted()) {
-        return;
-      }
-
-      abort_algorithm_handle_ = subscriber->signal()->AddAlgorithm(this);
 
       // Note that it's possible for `iterator_.IsNull()` to be true here, and
       // we have to handle it appropriately. Here's why:
@@ -1682,11 +1695,19 @@ class OperatorFromAsyncIterableSubscribeDelegate final
         // The object failed to convert to an async or sync iterable.
         v8::Local<v8::Value> type_error = V8ThrowException::CreateTypeError(
             script_state->GetIsolate(), "Object must be iterable");
-        ClearAbortAlgorithm();
         subscriber->error(script_state,
                           ScriptValue(script_state->GetIsolate(), type_error));
         return;
       }
+
+      // This happens if `ScriptIterator::FromIterable()`, which runs script,
+      // aborts the subscription. In that case, we respect the abort and leave
+      // the iterator alone.
+      if (subscriber_->signal()->aborted()) {
+        return;
+      }
+
+      abort_algorithm_handle_ = subscriber->signal()->AddAlgorithm(this);
 
       // "Run |nextAlgorithm| given |subscriber| and |iteratorRecord|."
       GetNextValue(subscriber, script_state);
@@ -1713,22 +1734,23 @@ class OperatorFromAsyncIterableSubscribeDelegate final
           execution_context, PassThroughException(script_state->GetIsolate()));
 
       // "If |nextRecord| is a throw completion:"
+      ScriptPromise<IDLAny> next_promise;
       if (try_catch.HasCaught()) {
         // Assert: |iteratorRecord|'s [[Done]] is true.
         CHECK(is_done_because_exception_was_thrown);
 
+        v8::Local<v8::Value> exception =
+            TryRethrowScope::TakeException(try_catch);
         // Set |nextPromise| to a promise rejected with |nextRecord|'s
         // [[Value]].
-        ApplyContextToException(
-            script_state_, try_catch.Exception(),
-            ExceptionContext(v8::ExceptionContext::kOperation, "Observable",
-                             "from"));
-        next_promise_ =
-            ScriptPromise<IDLAny>::Reject(script_state, try_catch.Exception());
+        ApplyContextToException(script_state_, exception,
+                                v8::ExceptionContext::kOperation, "Observable",
+                                "from");
+        next_promise = ScriptPromise<IDLAny>::Reject(script_state, exception);
       } else {
         // "Otherwise, if |nextRecord| is normal completion, then set
         // |nextPromise| to a promise resolved with |nextRecord|'s [[Value]].
-        next_promise_ = ToResolvedPromise<IDLAny>(
+        next_promise = ToResolvedPromise<IDLAny>(
             script_state, iterator_.GetValue().ToLocalChecked());
       }
 
@@ -1736,7 +1758,7 @@ class OperatorFromAsyncIterableSubscribeDelegate final
       //
       // See continued documentation in
       // `AsyncIteratorNextResolverFunction::Call()`.
-      next_promise_.React(
+      next_promise.Then(
           script_state,
           MakeGarbageCollected<AsyncIteratorNextResolverFunction>(
               this, subscriber,
@@ -1744,6 +1766,7 @@ class OperatorFromAsyncIterableSubscribeDelegate final
           MakeGarbageCollected<AsyncIteratorNextResolverFunction>(
               this, subscriber,
               AsyncIteratorNextResolverFunction::ResolveType::kReject));
+      next_promise_ = next_promise;
     }
 
     void ClearAbortAlgorithm() {
@@ -1762,6 +1785,17 @@ class OperatorFromAsyncIterableSubscribeDelegate final
     void Run() override {
       // The abort algorithm is only set up once the `iterator_` is established.
       DCHECK(!iterator_.IsNull());
+      if (!script_state_->ContextIsValid() ||
+          !incumbent_script_state_->ContextIsValid()) {
+        return;
+      }
+      ScriptState::Scope scope(script_state_);
+      // Establish the subscription-time incumbent realm before invoking
+      // `CloseAsync()`, which synchronously accesses and calls the iterator's
+      // `return` method (potentially a bound built-in with no JS frame) during
+      // abort steps that may have been triggered from another realm.
+      v8::Context::BackupIncumbentScope backup_incumbent_scope(
+          incumbent_script_state_->GetContext());
       iterator_.CloseAsync(
           script_state_,
           ExceptionContext(v8::ExceptionContext::kOperation, "Observable",
@@ -1773,6 +1807,7 @@ class OperatorFromAsyncIterableSubscribeDelegate final
       visitor->Trace(abort_algorithm_handle_);
       visitor->Trace(subscriber_);
       visitor->Trace(script_state_);
+      visitor->Trace(incumbent_script_state_);
       visitor->Trace(iterator_);
       visitor->Trace(next_promise_);
 
@@ -1789,6 +1824,7 @@ class OperatorFromAsyncIterableSubscribeDelegate final
     // `iterator_`, as they are asynchronously emitted.
     Member<Subscriber> subscriber_;
     Member<ScriptState> script_state_;
+    Member<ScriptState> incumbent_script_state_;
     // The `ScriptIterator` that this subscription is associated with. Per the
     // Observable specification's conversion semantics [1], each subscription
     // from an Observable that was created from an async iterable, will be
@@ -1811,7 +1847,7 @@ class OperatorFromAsyncIterableSubscribeDelegate final
     //
     // [1]:
     // https://wicg.github.io/observable/#observable-convert-to-an-observable.
-    ScriptPromise<IDLAny> next_promise_;
+    MemberScriptPromise<IDLAny> next_promise_;
   };
 
   class AsyncIteratorNextResolverFunction final
@@ -1856,7 +1892,7 @@ class OperatorFromAsyncIterableSubscribeDelegate final
         // with |done|'s [[Value]] and abort these steps."
         if (try_catch.HasCaught()) {
           ScriptValue exception(script_state->GetIsolate(),
-                                try_catch.Exception());
+                                TryRethrowScope::TakeException(try_catch));
           delegate_->ClearAbortAlgorithm();
           subscriber_->error(script_state, exception);
           return;
@@ -1883,7 +1919,7 @@ class OperatorFromAsyncIterableSubscribeDelegate final
         // with |value|'s [[Value]] and abort these steps."
         if (try_catch.HasCaught()) {
           ScriptValue exception(script_state->GetIsolate(),
-                                try_catch.Exception());
+                                TryRethrowScope::TakeException(try_catch));
           delegate_->ClearAbortAlgorithm();
           subscriber_->error(script_state, exception);
           return;
@@ -1940,13 +1976,16 @@ class OperatorFromIterableSubscribeDelegate final
   explicit OperatorFromIterableSubscribeDelegate(ScriptValue iterable)
       : iterable_(iterable) {}
 
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     if (subscriber->signal()->aborted()) {
       return;
     }
 
     MakeGarbageCollected<SubscriptionRunner>(
-        iterable_.V8Value().As<v8::Object>(), subscriber, script_state);
+        iterable_.V8Value().As<v8::Object>(), subscriber, script_state,
+        incumbent_script_state);
   }
 
   void Trace(Visitor* visitor) const override {
@@ -1960,8 +1999,11 @@ class OperatorFromIterableSubscribeDelegate final
    public:
     SubscriptionRunner(v8::Local<v8::Object> v8_iterable,
                        Subscriber* subscriber,
-                       ScriptState* script_state)
-        : signal_(subscriber->signal()), script_state_(script_state) {
+                       ScriptState* script_state,
+                       ScriptState* incumbent_script_state)
+        : signal_(subscriber->signal()),
+          script_state_(script_state),
+          incumbent_script_state_(incumbent_script_state) {
       CHECK(subscriber);
       CHECK(script_state);
 
@@ -1975,13 +2017,35 @@ class OperatorFromIterableSubscribeDelegate final
       // exception, clear it, and report it properly through `subscriber`.
       v8::TryCatch try_catch(isolate);
       iterator_ = ScriptIterator::FromIterable(isolate, v8_iterable,
-                                               PassThroughException(isolate),
-                                               ScriptIterator::Kind::kSync);
+                                               ScriptIterator::Kind::kSync,
+                                               PassThroughException(isolate));
       if (try_catch.HasCaught()) {
         // Don't ApplyContextToException(), because FromIterable() might return
         // a user-defined exception, which we shouldn't modify.
+        subscriber->error(
+            script_state,
+            ScriptValue(isolate, TryRethrowScope::TakeException(try_catch)));
+        return;
+      }
+
+      // This happens if the `@@iterator` implementation is undefined or null.
+      // When `ScriptIterator::FromIterable()` encounters this, instead of
+      // throwing as ECMAScript's `GetIterator()` [1] calls for, it silently
+      // returns a null iterator to give embedders a chance to override the
+      // behavior. We do not want to override the behavior in this case, so we
+      // throw, which is called for in the Observable spec [2].
+      //
+      // [1]: https://tc39.es/ecma262/#sec-getiterator.
+      // [2]: http://wicg.github.io/observable/#from-iterable-conversion
+      if (iterator_.IsNull()) {
+        v8::Local<v8::Value> type_error = V8ThrowException::CreateTypeError(
+            script_state->GetIsolate(),
+            "@@iterator must not be undefined or null");
+        ApplyContextToException(script_state_, type_error,
+                                v8::ExceptionContext::kOperation, "Observable",
+                                "subscribe");
         subscriber->error(script_state,
-                          ScriptValue(isolate, try_catch.Exception()));
+                          ScriptValue(script_state->GetIsolate(), type_error));
         return;
       }
 
@@ -1994,17 +2058,14 @@ class OperatorFromIterableSubscribeDelegate final
 
       abort_algorithm_handle_ = subscriber->signal()->AddAlgorithm(this);
 
-      if (!iterator_.IsNull()) {
-        while (
-            iterator_.Next(execution_context, PassThroughException(isolate))) {
-          CHECK(!try_catch.HasCaught());
+      while (iterator_.Next(execution_context, PassThroughException(isolate))) {
+        CHECK(!try_catch.HasCaught());
 
-          v8::Local<v8::Value> value = iterator_.GetValue().ToLocalChecked();
-          subscriber->next(ScriptValue(isolate, value));
+        v8::Local<v8::Value> value = iterator_.GetValue().ToLocalChecked();
+        subscriber->next(ScriptValue(isolate, value));
 
-          if (subscriber->signal()->aborted()) {
-            break;
-          }
+        if (subscriber->signal()->aborted()) {
+          break;
         }
       }
 
@@ -2015,8 +2076,9 @@ class OperatorFromIterableSubscribeDelegate final
         // Don't ApplyContextToException(), because Next() might return
         // a user-defined exception, which we shouldn't modify.
         ClearAbortAlgorithm();
-        subscriber->error(script_state,
-                          ScriptValue(isolate, try_catch.Exception()));
+        subscriber->error(
+            script_state,
+            ScriptValue(isolate, TryRethrowScope::TakeException(try_catch)));
         return;
       }
 
@@ -2029,6 +2091,7 @@ class OperatorFromIterableSubscribeDelegate final
       visitor->Trace(iterator_);
       visitor->Trace(signal_);
       visitor->Trace(script_state_);
+      visitor->Trace(incumbent_script_state_);
 
       Algorithm::Trace(visitor);
     }
@@ -2041,11 +2104,22 @@ class OperatorFromIterableSubscribeDelegate final
     void Run() override {
       // The abort algorithm is only set up once the `iterator_` is established.
       DCHECK(!iterator_.IsNull());
+      if (!script_state_->ContextIsValid() ||
+          !incumbent_script_state_->ContextIsValid()) {
+        return;
+      }
+      ScriptState::Scope scope(script_state_);
+      // Establish the subscription-time incumbent realm before invoking
+      // `CloseSync()`, which synchronously accesses and calls the iterator's
+      // `return` method (potentially a bound built-in with no JS frame) during
+      // abort steps that may have been triggered from another realm.
+      v8::Context::BackupIncumbentScope backup_incumbent_scope(
+          incumbent_script_state_->GetContext());
       // Don't ApplyContextToException(), because CloseSync() might return
       // a user-defined exception, which we shouldn't modify.
       iterator_.CloseSync(script_state_,
-                          PassThroughException(script_state_->GetIsolate()),
-                          signal_->reason(script_state_).V8Value());
+                          signal_->reason(script_state_).V8Value(),
+                          PassThroughException(script_state_->GetIsolate()));
     }
 
    private:
@@ -2053,6 +2127,7 @@ class OperatorFromIterableSubscribeDelegate final
     ScriptIterator iterator_;
     Member<AbortSignal> signal_;
     Member<ScriptState> script_state_;
+    Member<ScriptState> incumbent_script_state_;
   };
 
   // The iterable that `this` synchronously pushes values from, for the
@@ -2067,7 +2142,9 @@ class OperatorDropSubscribeDelegate final
                                 uint64_t number_to_drop)
       : source_observable_(source_observable),
         number_to_drop_(number_to_drop) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     SubscribeOptions* options = MakeGarbageCollected<SubscribeOptions>();
     options->setSignal(subscriber->signal());
 
@@ -2135,7 +2212,9 @@ class OperatorTakeSubscribeDelegate final
                                 uint64_t number_to_take)
       : source_observable_(source_observable),
         number_to_take_(number_to_take) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     if (number_to_take_ == 0) {
       subscriber->complete(script_state);
       return;
@@ -2211,7 +2290,9 @@ class OperatorFilterSubscribeDelegate final
   OperatorFilterSubscribeDelegate(Observable* source_observable,
                                   V8Predicate* predicate)
       : source_observable_(source_observable), predicate_(predicate) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     SubscribeOptions* options = MakeGarbageCollected<SubscribeOptions>();
     options->setSignal(subscriber->signal());
 
@@ -2250,19 +2331,13 @@ class OperatorFilterSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state_);
-      v8::TryCatch try_catch(script_state_->GetIsolate());
-      v8::Maybe<bool> matches = predicate_->Invoke(nullptr, value, idx_++);
-      if (try_catch.HasCaught()) {
-        subscriber_->error(
-            script_state_,
-            ScriptValue(script_state_->GetIsolate(), try_catch.Exception()));
+      auto matches = predicate_->InvokeAndCatch(nullptr, value, idx_++);
+      if (!matches.has_value()) {
+        subscriber_->error(script_state_, matches.error());
         return;
       }
 
-      // Since we handled the exception case above, `matches` must not be
-      // `v8::Nothing`.
-      if (matches.ToChecked()) {
+      if (matches.value()) {
         subscriber_->next(value);
       }
     }
@@ -2295,7 +2370,9 @@ class OperatorMapSubscribeDelegate final
  public:
   OperatorMapSubscribeDelegate(Observable* source_observable, V8Mapper* mapper)
       : source_observable_(source_observable), mapper_(mapper) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     SubscribeOptions* options = MakeGarbageCollected<SubscribeOptions>();
     options->setSignal(subscriber->signal());
 
@@ -2334,20 +2411,13 @@ class OperatorMapSubscribeDelegate final
         return;
       }
 
-      ScriptState::Scope scope(script_state_);
-      v8::TryCatch try_catch(script_state_->GetIsolate());
-      v8::Maybe<ScriptValue> mapped_value =
-          mapper_->Invoke(nullptr, value, idx_++);
-      if (try_catch.HasCaught()) {
-        subscriber_->error(
-            script_state_,
-            ScriptValue(script_state_->GetIsolate(), try_catch.Exception()));
+      auto mapped_value = mapper_->InvokeAndCatch(nullptr, value, idx_++);
+      if (!mapped_value.has_value()) {
+        subscriber_->error(script_state_, mapped_value.error());
         return;
       }
 
-      // Since we handled the exception case above, `mapped_value` must not be
-      // `v8::Nothing`.
-      subscriber_->next(mapped_value.ToChecked());
+      subscriber_->next(mapped_value.value());
     }
     void Error(ScriptState*, ScriptValue error) override {
       subscriber_->error(script_state_, error);
@@ -2379,7 +2449,9 @@ class OperatorTakeUntilSubscribeDelegate final
   OperatorTakeUntilSubscribeDelegate(Observable* source_observable,
                                      Observable* notifier)
       : source_observable_(source_observable), notifier_(notifier) {}
-  void OnSubscribe(Subscriber* subscriber, ScriptState* script_state) override {
+  void OnSubscribe(Subscriber* subscriber,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) override {
     SubscribeOptions* options = MakeGarbageCollected<SubscribeOptions>();
     options->setSignal(subscriber->signal());
 
@@ -2510,7 +2582,6 @@ Observable::Observable(ExecutionContext* execution_context,
       subscribe_callback_(subscribe_callback) {
   DCHECK(subscribe_callback_);
   DCHECK(!subscribe_delegate_);
-  DCHECK(RuntimeEnabledFeatures::ObservableAPIEnabled(execution_context));
 }
 
 Observable::Observable(ExecutionContext* execution_context,
@@ -2519,7 +2590,6 @@ Observable::Observable(ExecutionContext* execution_context,
       subscribe_delegate_(subscribe_delegate) {
   DCHECK(!subscribe_callback_);
   DCHECK(subscribe_delegate_);
-  DCHECK(RuntimeEnabledFeatures::ObservableAPIEnabled(execution_context));
 }
 
 void Observable::subscribe(ScriptState* script_state,
@@ -2546,7 +2616,16 @@ void Observable::SubscribeInternal(
   // context, because this might involve reporting an exception with the global,
   // which relies on a valid `ScriptState`.
   if (!script_state->ContextIsValid()) {
-    CHECK(!GetExecutionContext());
+    // Note that in this path, we used to have the following CHECK:
+    //
+    // CHECK(!GetExecutionContext());
+    //
+    // ... since this is condition is expected to hold. However, see the commit
+    // description of https://crrev.com/c/7017449, which lists a whole host of
+    // Clusterfuzz bugs and subtle repros that undermine this assumption.
+    // Ideally, we'd have time to go back and use rr or Pernosco to figure out
+    // why they are so hard to reproduce manually, and understand exactly what
+    // conditions are required to break this assumption.
     return;
   }
 
@@ -2563,39 +2642,40 @@ void Observable::SubscribeInternal(
   //      this specific subscription. No `observer_union` is passed in.
   CHECK_NE(!!observer_union, !!internal_observer);
 
-  // Build and initialize a `Subscriber` with a dictionary of `Observer`
-  // callbacks.
-  Subscriber* subscriber = nullptr;
+  ObservableInternalObserver* observer = nullptr;
   if (observer_union) {
     // Case (1) above.
     switch (observer_union->GetContentType()) {
       case V8UnionObserverOrObserverCallback::ContentType::kObserver: {
-        Observer* observer = observer_union->GetAsObserver();
-        ScriptCallbackInternalObserver* constructed_internal_observer =
-            MakeGarbageCollected<ScriptCallbackInternalObserver>(
-                observer->hasNext() ? observer->next() : nullptr,
-                observer->hasError() ? observer->error() : nullptr,
-                observer->hasComplete() ? observer->complete() : nullptr);
-
-        subscriber = MakeGarbageCollected<Subscriber>(
-            PassKey(), script_state, constructed_internal_observer, options);
+        Observer* script_observer = observer_union->GetAsObserver();
+        observer = MakeGarbageCollected<ScriptCallbackInternalObserver>(
+            script_observer->hasNext() ? script_observer->next() : nullptr,
+            script_observer->hasError() ? script_observer->error() : nullptr,
+            script_observer->hasComplete() ? script_observer->complete()
+                                           : nullptr);
         break;
       }
       case V8UnionObserverOrObserverCallback::ContentType::kObserverCallback:
-        ScriptCallbackInternalObserver* constructed_internal_observer =
-            MakeGarbageCollected<ScriptCallbackInternalObserver>(
-                /*next=*/observer_union->GetAsObserverCallback(),
-                /*error_callback=*/nullptr, /*complete_callback=*/nullptr);
-
-        subscriber = MakeGarbageCollected<Subscriber>(
-            PassKey(), script_state, constructed_internal_observer, options);
+        observer = MakeGarbageCollected<ScriptCallbackInternalObserver>(
+            /*next=*/observer_union->GetAsObserverCallback(),
+            /*error_callback=*/nullptr, /*complete_callback=*/nullptr);
         break;
     }
   } else {
     // Case (2) above.
-    subscriber = MakeGarbageCollected<Subscriber>(PassKey(), script_state,
-                                                  internal_observer, options);
+    observer = internal_observer;
   }
+
+  CHECK(observer);
+  if (weak_subscriber_ && weak_subscriber_->active()) {
+    weak_subscriber_->RegisterNewObserver(script_state, observer, options);
+    return;
+  }
+
+  // Construct `weak_subscriber_` for the first subscription. This will take
+  // care of registering `observer` as the first observer.
+  weak_subscriber_ = MakeGarbageCollected<Subscriber>(PassKey(), script_state,
+                                                      observer, options);
 
   // Exactly one of `subscribe_callback_` or `subscribe_delegate_` is non-null.
   // Use whichever is provided.
@@ -2603,7 +2683,11 @@ void Observable::SubscribeInternal(
       << "Exactly one of subscribe_callback_ or subscribe_delegate_ should be "
          "non-null";
   if (subscribe_delegate_) {
-    subscribe_delegate_->OnSubscribe(subscriber, script_state);
+    v8::Isolate* isolate = script_state->GetIsolate();
+    ScriptState* incumbent_script_state =
+        ScriptState::From(isolate, isolate->GetIncumbentContext());
+    subscribe_delegate_->OnSubscribe(weak_subscriber_, script_state,
+                                     incumbent_script_state);
     return;
   }
 
@@ -2623,12 +2707,28 @@ void Observable::SubscribeInternal(
   // control. Therefore, `subscribe()` will never synchronously throw an
   // exception.
 
-  ScriptState::Scope scope(script_state);
-  v8::TryCatch try_catch(script_state->GetIsolate());
-  std::ignore = subscribe_callback_->Invoke(nullptr, subscriber);
-  if (try_catch.HasCaught()) {
-    subscriber->error(script_state, ScriptValue(script_state->GetIsolate(),
-                                                try_catch.Exception()));
+  auto result = subscribe_callback_->InvokeAndCatch(nullptr, weak_subscriber_);
+  if (!result.has_value()) {
+    // There are two cases where we might have a JS exception on the stack here:
+    //   1. The `subscribe_callback_` immediately started pushing values to the
+    //      observer, and somewhere along the way an exception was thrown. In
+    //      this case, `weak_subscriber_` is non-null, and still active. Report
+    //      the exception to it.
+    if (weak_subscriber_->active()) {
+      weak_subscriber_->error(script_state, result.error());
+    } else {
+      // 2. The `subscriber_callback_` immediately closed the subscription, and
+      //    during this, an error was thrown (an exception-throwing `complete()`
+      //    handler for example). In that case, `weak_subscriber_` is non-null
+      //    but inactive. Report the exception to the global instead of the
+      //    subscriber.
+      if (!script_state->ContextIsValid()) {
+        return;
+      }
+      ScriptState::Scope scope(script_state);
+      V8ScriptRunner::ReportException(script_state->GetIsolate(),
+                                      result.error().V8Value());
+    }
   }
 }
 
@@ -2863,26 +2963,50 @@ Observable* Observable::catchImpl(ScriptState*,
   return return_observable;
 }
 
-ScriptPromise<IDLSequence<IDLAny>> Observable::toArray(
-    ScriptState* script_state,
-    SubscribeOptions* options) {
-  ScriptPromiseResolver<IDLSequence<IDLAny>>* resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLSequence<IDLAny>>>(
-          script_state);
-  ScriptPromise<IDLSequence<IDLAny>> promise = resolver->Promise();
+Observable* Observable::finally(ScriptState*, V8VoidFunction* callback) {
+  Observable* return_observable = MakeGarbageCollected<Observable>(
+      GetExecutionContext(),
+      MakeGarbageCollected<OperatorFinallySubscribeDelegate>(this, callback));
+  return return_observable;
+}
 
+namespace {
+
+// Creates and sets up a promise resolver used for the promise returned by
+// Observable methods, taking abort signals passed in options into account
+// and rejecting the promise as necessary.
+template <typename PromisedType>
+std::tuple<ScriptPromiseResolver<PromisedType>*,
+           AbortSignal::AlgorithmHandle*,
+           bool /*aborted=*/>
+CreatePromiseResolverForObservable(ScriptState* script_state,
+                                   SubscribeOptions* options) {
+  ScriptPromiseResolver<PromisedType>* resolver =
+      MakeGarbageCollected<ScriptPromiseResolver<PromisedType>>(script_state);
   AbortSignal::AlgorithmHandle* algorithm_handle = nullptr;
-
   if (options->hasSignal()) {
-    if (options->signal()->aborted()) {
+    if (options->signal()->aborted()) [[unlikely]] {
       resolver->Reject(options->signal()->reason(script_state));
-
-      return promise;
+      return std::make_tuple(resolver, nullptr, true);
     }
-
     algorithm_handle = options->signal()->AddAlgorithm(
         MakeGarbageCollected<RejectPromiseAbortAlgorithm>(resolver,
                                                           options->signal()));
+  }
+  resolver->SuppressDetachCheck();
+  return std::make_tuple(resolver, algorithm_handle, false);
+}
+
+}  // namespace
+
+ScriptPromise<IDLSequence<IDLAny>> Observable::toArray(
+    ScriptState* script_state,
+    SubscribeOptions* options) {
+  auto [resolver, algorithm_handle, aborted] =
+      CreatePromiseResolverForObservable<IDLSequence<IDLAny>>(script_state,
+                                                              options);
+  if (aborted) {
+    return resolver->Promise();
   }
 
   ToArrayInternalObserver* internal_observer =
@@ -2891,16 +3015,12 @@ ScriptPromise<IDLSequence<IDLAny>> Observable::toArray(
   SubscribeInternal(script_state, /*observer_union=*/nullptr, internal_observer,
                     options);
 
-  return promise;
+  return resolver->Promise();
 }
 
 ScriptPromise<IDLUndefined> Observable::forEach(ScriptState* script_state,
                                                 V8Visitor* callback,
                                                 SubscribeOptions* options) {
-  ScriptPromiseResolver<IDLUndefined>* resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLUndefined>>(script_state);
-  ScriptPromise<IDLUndefined> promise = resolver->Promise();
-
   AbortController* visitor_callback_controller =
       AbortController::Create(script_state);
   HeapVector<Member<AbortSignal>> signals;
@@ -2924,15 +3044,12 @@ ScriptPromise<IDLUndefined> Observable::forEach(ScriptState* script_state,
   internal_options->setSignal(
       MakeGarbageCollected<AbortSignal>(script_state, signals));
 
-  if (internal_options->signal()->aborted()) {
-    resolver->Reject(internal_options->signal()->reason(script_state));
-    return promise;
+  auto [resolver, algorithm_handle, aborted] =
+      CreatePromiseResolverForObservable<IDLUndefined>(script_state,
+                                                       internal_options);
+  if (aborted) {
+    return resolver->Promise();
   }
-
-  AbortSignal::AlgorithmHandle* algorithm_handle =
-      internal_options->signal()->AddAlgorithm(
-          MakeGarbageCollected<RejectPromiseAbortAlgorithm>(
-              resolver, internal_options->signal()));
 
   OperatorForEachInternalObserver* internal_observer =
       MakeGarbageCollected<OperatorForEachInternalObserver>(
@@ -2941,15 +3058,11 @@ ScriptPromise<IDLUndefined> Observable::forEach(ScriptState* script_state,
   SubscribeInternal(script_state, /*observer_union=*/nullptr, internal_observer,
                     internal_options);
 
-  return promise;
+  return resolver->Promise();
 }
 
 ScriptPromise<IDLAny> Observable::first(ScriptState* script_state,
                                         SubscribeOptions* options) {
-  ScriptPromiseResolver<IDLAny>* resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLAny>>(script_state);
-  ScriptPromise<IDLAny> promise = resolver->Promise();
-
   AbortController* controller = AbortController::Create(script_state);
   HeapVector<Member<AbortSignal>> signals;
 
@@ -2972,15 +3085,12 @@ ScriptPromise<IDLAny> Observable::first(ScriptState* script_state,
   internal_options->setSignal(
       MakeGarbageCollected<AbortSignal>(script_state, signals));
 
-  if (internal_options->signal()->aborted()) {
-    resolver->Reject(options->signal()->reason(script_state));
-    return promise;
+  auto [resolver, algorithm_handle, aborted] =
+      CreatePromiseResolverForObservable<IDLAny>(script_state,
+                                                 internal_options);
+  if (aborted) {
+    return resolver->Promise();
   }
-
-  AbortSignal::AlgorithmHandle* algorithm_handle =
-      internal_options->signal()->AddAlgorithm(
-          MakeGarbageCollected<RejectPromiseAbortAlgorithm>(
-              resolver, internal_options->signal()));
 
   OperatorFirstInternalObserver* internal_observer =
       MakeGarbageCollected<OperatorFirstInternalObserver>(resolver, controller,
@@ -2989,26 +3099,15 @@ ScriptPromise<IDLAny> Observable::first(ScriptState* script_state,
   SubscribeInternal(script_state, /*observer_union=*/nullptr, internal_observer,
                     internal_options);
 
-  return promise;
+  return resolver->Promise();
 }
 
 ScriptPromise<IDLAny> Observable::last(ScriptState* script_state,
                                        SubscribeOptions* options) {
-  ScriptPromiseResolver<IDLAny>* resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLAny>>(script_state);
-  ScriptPromise<IDLAny> promise = resolver->Promise();
-
-  AbortSignal::AlgorithmHandle* algorithm_handle = nullptr;
-
-  if (options->hasSignal()) {
-    if (options->signal()->aborted()) {
-      resolver->Reject(options->signal()->reason(script_state));
-      return promise;
-    }
-
-    algorithm_handle = options->signal()->AddAlgorithm(
-        MakeGarbageCollected<RejectPromiseAbortAlgorithm>(resolver,
-                                                          options->signal()));
+  auto [resolver, algorithm_handle, aborted] =
+      CreatePromiseResolverForObservable<IDLAny>(script_state, options);
+  if (aborted) {
+    return resolver->Promise();
   }
 
   OperatorLastInternalObserver* internal_observer =
@@ -3018,16 +3117,12 @@ ScriptPromise<IDLAny> Observable::last(ScriptState* script_state,
   SubscribeInternal(script_state, /*observer_union=*/nullptr, internal_observer,
                     options);
 
-  return promise;
+  return resolver->Promise();
 }
 
 ScriptPromise<IDLBoolean> Observable::some(ScriptState* script_state,
                                            V8Predicate* predicate,
                                            SubscribeOptions* options) {
-  ScriptPromiseResolver<IDLBoolean>* resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLBoolean>>(script_state);
-  ScriptPromise<IDLBoolean> promise = resolver->Promise();
-
   AbortController* controller = AbortController::Create(script_state);
   HeapVector<Member<AbortSignal>> signals;
   signals.push_back(controller->signal());
@@ -3039,15 +3134,12 @@ ScriptPromise<IDLBoolean> Observable::some(ScriptState* script_state,
   internal_options->setSignal(
       MakeGarbageCollected<AbortSignal>(script_state, signals));
 
-  if (internal_options->signal()->aborted()) {
-    resolver->Reject(options->signal()->reason(script_state));
-    return promise;
+  auto [resolver, algorithm_handle, aborted] =
+      CreatePromiseResolverForObservable<IDLBoolean>(script_state,
+                                                     internal_options);
+  if (aborted) {
+    return resolver->Promise();
   }
-
-  AbortSignal::AlgorithmHandle* algorithm_handle =
-      internal_options->signal()->AddAlgorithm(
-          MakeGarbageCollected<RejectPromiseAbortAlgorithm>(
-              resolver, internal_options->signal()));
 
   OperatorSomeInternalObserver* internal_observer =
       MakeGarbageCollected<OperatorSomeInternalObserver>(
@@ -3055,16 +3147,12 @@ ScriptPromise<IDLBoolean> Observable::some(ScriptState* script_state,
   SubscribeInternal(script_state, /*observer_union=*/nullptr, internal_observer,
                     internal_options);
 
-  return promise;
+  return resolver->Promise();
 }
 
 ScriptPromise<IDLBoolean> Observable::every(ScriptState* script_state,
                                             V8Predicate* predicate,
                                             SubscribeOptions* options) {
-  ScriptPromiseResolver<IDLBoolean>* resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLBoolean>>(script_state);
-  ScriptPromise<IDLBoolean> promise = resolver->Promise();
-
   AbortController* controller = AbortController::Create(script_state);
   HeapVector<Member<AbortSignal>> signals;
   signals.push_back(controller->signal());
@@ -3076,15 +3164,12 @@ ScriptPromise<IDLBoolean> Observable::every(ScriptState* script_state,
   internal_options->setSignal(
       MakeGarbageCollected<AbortSignal>(script_state, signals));
 
-  if (internal_options->signal()->aborted()) {
-    resolver->Reject(options->signal()->reason(script_state));
-    return promise;
+  auto [resolver, algorithm_handle, aborted] =
+      CreatePromiseResolverForObservable<IDLBoolean>(script_state,
+                                                     internal_options);
+  if (aborted) {
+    return resolver->Promise();
   }
-
-  AbortSignal::AlgorithmHandle* algorithm_handle =
-      internal_options->signal()->AddAlgorithm(
-          MakeGarbageCollected<RejectPromiseAbortAlgorithm>(
-              resolver, internal_options->signal()));
 
   OperatorEveryInternalObserver* internal_observer =
       MakeGarbageCollected<OperatorEveryInternalObserver>(
@@ -3092,16 +3177,12 @@ ScriptPromise<IDLBoolean> Observable::every(ScriptState* script_state,
   SubscribeInternal(script_state, /*observer_union=*/nullptr, internal_observer,
                     internal_options);
 
-  return promise;
+  return resolver->Promise();
 }
 
 ScriptPromise<IDLAny> Observable::find(ScriptState* script_state,
                                        V8Predicate* predicate,
                                        SubscribeOptions* options) {
-  ScriptPromiseResolver<IDLAny>* resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLAny>>(script_state);
-  ScriptPromise<IDLAny> promise = resolver->Promise();
-
   AbortController* controller = AbortController::Create(script_state);
   HeapVector<Member<AbortSignal>> signals;
   signals.push_back(controller->signal());
@@ -3113,15 +3194,12 @@ ScriptPromise<IDLAny> Observable::find(ScriptState* script_state,
   internal_options->setSignal(
       MakeGarbageCollected<AbortSignal>(script_state, signals));
 
-  if (internal_options->signal()->aborted()) {
-    resolver->Reject(options->signal()->reason(script_state));
-    return promise;
+  auto [resolver, algorithm_handle, aborted] =
+      CreatePromiseResolverForObservable<IDLAny>(script_state,
+                                                 internal_options);
+  if (aborted) {
+    return resolver->Promise();
   }
-
-  AbortSignal::AlgorithmHandle* algorithm_handle =
-      internal_options->signal()->AddAlgorithm(
-          MakeGarbageCollected<RejectPromiseAbortAlgorithm>(
-              resolver, internal_options->signal()));
 
   OperatorFindInternalObserver* internal_observer =
       MakeGarbageCollected<OperatorFindInternalObserver>(
@@ -3129,7 +3207,7 @@ ScriptPromise<IDLAny> Observable::find(ScriptState* script_state,
   SubscribeInternal(script_state, /*observer_union=*/nullptr, internal_observer,
                     internal_options);
 
-  return promise;
+  return resolver->Promise();
 }
 
 ScriptPromise<IDLAny> Observable::reduce(ScriptState* script_state,
@@ -3154,10 +3232,6 @@ ScriptPromise<IDLAny> Observable::ReduceInternal(
     V8Reducer* reducer,
     std::optional<ScriptValue> initial_value,
     SubscribeOptions* options) {
-  ScriptPromiseResolver<IDLAny>* resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLAny>>(script_state);
-  ScriptPromise<IDLAny> promise = resolver->Promise();
-
   AbortController* controller = AbortController::Create(script_state);
   HeapVector<Member<AbortSignal>> signals;
   signals.push_back(controller->signal());
@@ -3169,15 +3243,12 @@ ScriptPromise<IDLAny> Observable::ReduceInternal(
   internal_options->setSignal(
       MakeGarbageCollected<AbortSignal>(script_state, signals));
 
-  if (internal_options->signal()->aborted()) {
-    resolver->Reject(options->signal()->reason(script_state));
-    return promise;
+  auto [resolver, algorithm_handle, aborted] =
+      CreatePromiseResolverForObservable<IDLAny>(script_state,
+                                                 internal_options);
+  if (aborted) {
+    return resolver->Promise();
   }
-
-  AbortSignal::AlgorithmHandle* algorithm_handle =
-      internal_options->signal()->AddAlgorithm(
-          MakeGarbageCollected<RejectPromiseAbortAlgorithm>(
-              resolver, internal_options->signal()));
 
   OperatorReduceInternalObserver* internal_observer =
       MakeGarbageCollected<OperatorReduceInternalObserver>(
@@ -3185,12 +3256,13 @@ ScriptPromise<IDLAny> Observable::ReduceInternal(
   SubscribeInternal(script_state, /*observer_union=*/nullptr, internal_observer,
                     internal_options);
 
-  return promise;
+  return resolver->Promise();
 }
 
 void Observable::Trace(Visitor* visitor) const {
   visitor->Trace(subscribe_callback_);
   visitor->Trace(subscribe_delegate_);
+  visitor->Trace(weak_subscriber_);
 
   ScriptWrappable::Trace(visitor);
   ExecutionContextClient::Trace(visitor);

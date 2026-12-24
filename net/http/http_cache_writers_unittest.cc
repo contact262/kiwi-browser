@@ -4,22 +4,26 @@
 
 #include "net/http/http_cache_writers.h"
 
+#include <stdint.h>
+
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
-#include "crypto/secure_hash.h"
+#include "base/strings/strcat.h"
 #include "net/http/http_cache.h"
 #include "net/http/http_cache_transaction.h"
 #include "net/http/http_response_info.h"
 #include "net/http/http_transaction.h"
 #include "net/http/http_transaction_test_util.h"
 #include "net/http/mock_http_cache.h"
+#include "net/http/no_vary_search_cache_storage_file_operations.h"
 #include "net/http/partial_data.h"
 #include "net/test/gtest_util.h"
 #include "net/test/test_with_task_environment.h"
@@ -34,8 +38,8 @@ namespace net {
 namespace {
 // Helper function, generating valid HTTP cache key from `url`.
 // See also: HttpCache::GenerateCacheKey(..)
-std::string GenerateCacheKey(const std::string& url) {
-  return "1/0/" + url;
+std::string GenerateCacheKey(const std::string_view url) {
+  return base::StrCat({"1/0/", url});
 }
 }  // namespace
 
@@ -56,7 +60,9 @@ class TestHttpCache : public HttpCache {
  public:
   TestHttpCache(std::unique_ptr<HttpTransactionFactory> network_layer,
                 std::unique_ptr<BackendFactory> backend_factory)
-      : HttpCache(std::move(network_layer), std::move(backend_factory)) {}
+      : HttpCache(std::move(network_layer),
+                  std::move(backend_factory),
+                  /*file_operations=*/nullptr) {}
 
   void WritersDoneWritingToEntry(scoped_refptr<ActiveEntry> entry,
                                  bool success,
@@ -111,10 +117,8 @@ class WritersTest : public TestWithTaskEnvironment {
   }
 
   std::unique_ptr<HttpTransaction> CreateNetworkTransaction() {
-    std::unique_ptr<HttpTransaction> transaction;
     MockNetworkLayer* network_layer = cache_.network_layer();
-    network_layer->CreateTransaction(DEFAULT_PRIORITY, &transaction);
-    return transaction;
+    return network_layer->CreateTransaction(DEFAULT_PRIORITY);
   }
 
   void CreateWritersAddTransaction(
@@ -211,7 +215,6 @@ class WritersTest : public TestWithTaskEnvironment {
     TestHttpCacheTransaction* transaction = transactions_.begin()->get();
     TestCompletionCallback callback;
 
-    std::string content;
     int rv = 0;
     auto buf = base::MakeRefCounted<IOBufferWithSize>(5);
     rv = writers_->Read(buf.get(), 5, callback.callback(), transaction);
@@ -737,7 +740,6 @@ TEST_F(WritersTest, ReadMultipleDeleteWaitingTransaction) {
   AddTransactionToExistingWriters();
   AddTransactionToExistingWriters();
 
-  std::vector<std::string> contents(4);
   ReadAllDeleteTransaction(DeleteTransactionType::WAITING);
 }
 
@@ -750,7 +752,6 @@ TEST_F(WritersTest, ReadMultipleDeleteIdleTransaction) {
   AddTransactionToExistingWriters();
   AddTransactionToExistingWriters();
 
-  std::vector<std::string> contents(3);
   ReadAllDeleteTransaction(DeleteTransactionType::IDLE);
 }
 
