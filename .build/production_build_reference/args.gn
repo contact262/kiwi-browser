@@ -14,7 +14,7 @@ exclude_unwind_tables = false
 use_unofficial_version_number = false
 android_default_version_code = "1"
 android_keystore_name = "dev"
-android_keystore_password = "public_password"
+android_keystore_password = ""  # redacted before public build
 android_keystore_path = "../../keystore.jks"
 android_default_version_name = "Git"
 
@@ -22,9 +22,9 @@ fieldtrial_testing_like_official_build = true
 icu_use_data_file = false
 enable_iterator_debugging = false
 
-google_api_key = "KIWIBROWSER"
+google_api_key = ""  # redacted before public build
 google_default_client_id = "42.apps.kiwibrowser.com"
-google_default_client_secret = "KIWIBROWSER_NOT_SO_SECRET"
+google_default_client_secret = ""  # redacted before public build
 use_official_google_api_keys = false
 
 ffmpeg_branding = "Chrome"
