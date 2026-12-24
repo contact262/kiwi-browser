@@ -65,7 +65,13 @@ public class UrlUtilities {
             Set.of(
                     UrlConstants.CHROME_SCHEME,
                     UrlConstants.CHROME_NATIVE_SCHEME,
-                    UrlConstants.ABOUT_SCHEME);
+                    UrlConstants.ABOUT_SCHEME,
+                    "chrome-search",
+                    "kiwi",
+                    "kiwi-search",
+                    "devtools",
+                    "chrome-extension",
+                    "kiwi-extension");
 
     private static final String TEL_SCHEME = "tel";
 
@@ -325,6 +331,7 @@ public class UrlUtilities {
      */
     public static boolean isNtpUrl(GURL gurl) {
         if (!gurl.isValid() || !isInternalScheme(gurl)) return false;
+        if (gurl.getSpec().startsWith("kiwi-search://local-ntp/")) return true;
         return UrlConstants.NTP_HOST.equals(gurl.getHost())
                 || UrlConstants.NEW_TAB_PAGE_HOST.equals(gurl.getHost())
                 || UrlConstants.NEW_TAB_PAGE_THIRD_PARTY_HOST.equals(gurl.getHost())
