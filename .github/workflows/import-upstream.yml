@@ -14,4 +14,4 @@ jobs:
           git clone --mirror https://github.com/kiwibrowser/src.next.git upstream.git
           cd upstream.git
           git filter-repo --force --path .github/workflows --invert-paths
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" 'refs/heads/*:refs/heads/*'
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" 'refs/heads/*:refs/heads/*'
