@@ -51,7 +51,7 @@ generate_grd("build_grd") {
     "$target_gen_dir/mojo/resources.grdp",
   ]
 
-  if (!is_android && !is_ios) {
+  if (!is_android && !is_ios || true) {  # Kiwi: WebUI on Android
     public_deps += [
       "cr_components/app_management:build_grdp",
       "cr_components/cr_lottie:build_grdp",
@@ -66,7 +66,7 @@ generate_grd("build_grd") {
     ]
   }
 
-  if ((!is_android && !is_ios) || is_desktop_android) {
+  if ((!is_android && !is_ios) || is_desktop_android || true) {  # Kiwi: WebUI on Android
     public_deps += [
       "cr_components/cr_shortcut_input:build_grdp",
       "cr_components/customize_color_scheme_mode:build_grdp",

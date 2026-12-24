@@ -167,7 +167,7 @@ build_webui("build") {
     ]
   }
 
-  if (!is_android && !is_ios) {
+  if (!is_android && !is_ios || true) {  # Kiwi: WebUI on Android
     ts_files += [ "i18n_mixin.ts" ]
 
     # Polymer style modules.
@@ -178,7 +178,7 @@ build_webui("build") {
     ]
   }
 
-  if ((!is_android && !is_ios) || is_desktop_android) {
+  if ((!is_android && !is_ios) || is_desktop_android || true) {  # Kiwi: WebUI on Android
     ts_files += [
       "find_shortcut_manager.ts",
       "find_shortcut_mixin_lit.ts",
@@ -230,7 +230,7 @@ build_webui("build") {
     "../js:build_ts",
     "//third_party/lit/v3_0:build_ts",
   ]
-  if (!is_android && !is_ios) {
+  if (!is_android && !is_ios || true) {  # Kiwi: WebUI on Android
     ts_deps += [ "//third_party/polymer/v3_0:library" ]
   }
 
