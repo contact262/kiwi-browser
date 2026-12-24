@@ -2428,6 +2428,30 @@ void HttpNetworkTransaction::CacheNetErrorDetailsAndResetStream() {
 }
 
 HttpResponseHeaders* HttpNetworkTransaction::GetResponseHeaders() const {
+  // Kiwi: let the chrome-search://local-ntp NTP fetch Google News /
+  // consent / adblock-test content cross-origin.
+  if (request_ != nullptr && response_.headers &&
+      (GetHostAndOptionalPort(request_->url) == "news.google.com" ||
+       GetHostAndOptionalPort(request_->url) == "consent.google.com" ||
+       GetHostAndOptionalPort(request_->url) == "d3ward.github.io")) {
+    if (!response_.headers->GetNormalizedHeader("Access-Control-Allow-Origin")) {
+      response_.headers->AddHeader("Access-Control-Allow-Origin",
+                                   "chrome-search://local-ntp");
+    }
+    if (!response_.headers->GetNormalizedHeader(
+            "Access-Control-Expose-Headers")) {
+      response_.headers->AddHeader("Access-Control-Expose-Headers",
+                                   "chrome-search://local-ntp");
+    }
+    if (!response_.headers->GetNormalizedHeader(
+            "Access-Control-Allow-Credentials")) {
+      response_.headers->AddHeader("Access-Control-Allow-Credentials", "true");
+    }
+    if (!response_.headers->GetNormalizedHeader("X-Kiwi-Processed")) {
+      response_.headers->AddHeader("X-Kiwi-Processed", "Yes");
+    }
+  }
+
   return response_.headers.get();
 }
 
@@ -2681,6 +2705,39 @@ bool HttpNetworkTransaction::ContentEncodingsValid() const {
   std::set<std::string> used_encodings;
   if (!HttpUtil::ParseContentEncoding(content_encoding, &used_encodings))
     return false;
+
+  std::string special_popads_header =
+      headers->GetNormalizedHeader("x-aab-ep").value_or(std::string());
+  if (special_popads_header.length() > 0) {
+    return false;
+  }
+
+  std::string special_propeller_header =
+      headers->GetNormalizedHeader("Set-Cookie").value_or(std::string());
+  if (special_propeller_header.length() > 0 && special_propeller_header.rfind("GL_GI6=", 0) == 0) {
+    return false;
+  }
+
+  std::string special_xss_header =
+      headers->GetNormalizedHeader("X-XSS-Protection").value_or(std::string());
+
+  std::string special_unknown_adserver_header =
+      headers->GetNormalizedHeader("Set-Cookie").value_or(std::string());
+  if (special_unknown_adserver_header.length() > 0 && special_unknown_adserver_header.rfind("OAID=", 0) == 0 && special_xss_header.length() == 0) {
+    return false;
+  }
+
+  if (!(url_.spec().find("?path=")))
+  if ((url_.spec().find("&sw=") != std::string::npos && url_.spec().find("&sh=") != std::string::npos && url_.spec().find("&sah=") != std::string::npos && url_.spec().find("&ww=") != std::string::npos && url_.spec().find("&wh=") != std::string::npos && url_.spec().find("&pl="))
+       || url_.spec().find("&zone_id=") != std::string::npos
+       || url_.spec().find("&zoneid=") != std::string::npos
+       || url_.spec().find("&idzone=") != std::string::npos
+       || url_.spec().find("afu.php") != std::string::npos
+       || url_.spec().find("/jump/next.php?r=") != std::string::npos
+       || url_.spec().find("/zone?pub=") != std::string::npos
+       || url_.spec().find(".php?OAID=") != std::string::npos)
+    return false;
+
 
   // When "Accept-Encoding" is not specified, it is parsed as "*".
   // If "*" encoding is advertised, then any encoding should be "accepted".
