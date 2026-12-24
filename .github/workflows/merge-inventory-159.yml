@@ -1,0 +1,26 @@
+name: merge-inventory-159
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: kiwi
+          fetch-depth: 0
+      - name: Attempt merge chromium-159 into kiwi
+        run: |
+          git config user.email "github@actions"
+          git config user.name "Repository manager"
+          git fetch origin chromium-159 chromium
+          git merge-base HEAD origin/chromium-159 || true
+          set +e
+          git merge --no-commit --no-ff origin/chromium-159 > /tmp/merge.log 2>&1
+          echo "merge exit: $?"
+          git diff --name-only --diff-filter=U > /tmp/conflicts.txt
+          wc -l /tmp/conflicts.txt
+          cut -d/ -f1 /tmp/conflicts.txt | sort | uniq -c | sort -rn
+          head -100 /tmp/conflicts.txt
+          git status --short | wc -l
