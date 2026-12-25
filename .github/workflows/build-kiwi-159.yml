@@ -170,6 +170,7 @@ jobs:
             symbol_level = 0
             blink_symbol_level = 0
             enable_desktop_android_extensions = true
+          is_desktop_android = true
             proprietary_codecs = true
             ffmpeg_branding = "Chrome"
             cc_wrapper = "/usr/local/bin/sccache"
@@ -333,6 +334,7 @@ jobs:
           symbol_level = 0
           blink_symbol_level = 0
           enable_desktop_android_extensions = true
+          is_desktop_android = true
           proprietary_codecs = true
           ffmpeg_branding = "Chrome"
           cc_wrapper = "/usr/local/bin/sccache"
