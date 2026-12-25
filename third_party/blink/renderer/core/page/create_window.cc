@@ -438,18 +438,18 @@ Frame* CreateNewWindow(LocalFrame& opener_frame,
           network::mojom::blink::WebSandboxFlags::kPopups)) {
     shouldBlockWindow = true;
   }
-  if (opener_window.IsCrossSiteSubframe() && !(url.Host().Contains("google"))
-      && !(url.Host().Contains("paypal"))
-      && !(url.Host().Contains("pay"))
-      && !(url.Host().Contains("bank"))
-      && !(url.Host().Contains("id"))
-      && !(url.Host().Contains("ikano"))
-      && !(url.Host().Contains("klarna"))
-      && !(url.Host().Contains("pank"))
-      && !(url.Host().Contains("oauth"))
-      && !(url.Host().Contains("twitter"))
-      && !(url.Host().Contains("facebook"))
-      && !(url.Host().Contains("disqus")))
+  if (opener_window.IsCrossSiteSubframe() && !(url.Host().find("google") != kNotFound)
+      && !(url.Host().find("paypal") != kNotFound)
+      && !(url.Host().find("pay") != kNotFound)
+      && !(url.Host().find("bank") != kNotFound)
+      && !(url.Host().find("id") != kNotFound)
+      && !(url.Host().find("ikano") != kNotFound)
+      && !(url.Host().find("klarna") != kNotFound)
+      && !(url.Host().find("pank") != kNotFound)
+      && !(url.Host().find("oauth") != kNotFound)
+      && !(url.Host().find("twitter") != kNotFound)
+      && !(url.Host().find("facebook") != kNotFound)
+      && !(url.Host().find("disqus") != kNotFound))
     shouldBlockWindow = true;
   if (shouldBlockWindow) {
     // FIXME: This message should be moved off the console once a solution to

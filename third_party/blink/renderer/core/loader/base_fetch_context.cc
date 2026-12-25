@@ -228,49 +228,49 @@ BaseFetchContext::CanRequestInternal(
   const auto request_mode = resource_request.GetMode();
 
   if (!(url.IsNull()) && !(url.Host().IsNull()) && !(url.GetPath()).IsNull() && !(url.GetString().IsNull()))
-  if (url.GetString().Contains("sentry.io"))
+  if (url.GetString().find("sentry.io") != kNotFound)
       return ResourceRequestBlockedReason::kInspector;
 
   if (!(url.IsNull()) && !(url.Host().IsNull()) && !(url.Query().IsNull()) && !(url.GetPath()).IsNull() && !(url.GetString().IsNull()))
-  if (url.GetString().Contains("serve.popads.net/c") || url.GetPath().Contains("watch.xml") || url.Query().Contains("&vastref=") || (url.Host().Contains("flashx") && url.GetPath().length() == 45 && url.GetPath().Contains(".js")))
+  if (url.GetString().find("serve.popads.net/c") != kNotFound || url.GetPath().find("watch.xml") != kNotFound || url.Query().find("&vastref=") != kNotFound || (url.Host().find("flashx") != kNotFound && url.GetPath().length() == 45 && url.GetPath().find(".js") != kNotFound))
       return ResourceRequestBlockedReason::kInspector;
 
   if (!(url.IsNull()) && !(url.Host().IsNull()) && !(url.GetPath()).IsNull() && !(url.GetString().IsNull()))
-  if (url.GetPath().Contains("ds2/js/1.min.js")) // anti-adblock
+  if (url.GetPath().find("ds2/js/1.min.js") != kNotFound) // anti-adblock
       return ResourceRequestBlockedReason::kInspector;
 
   if (!(url.IsNull()) && !(url.Host().IsNull()))
-  if (url.Host().Contains("dev-nano.com"))
+  if (url.Host().find("dev-nano.com") != kNotFound)
       return ResourceRequestBlockedReason::kInspector;
 
   if (type == ResourceType::kScript)
   {
     if (!(url.IsNull()) && !(url.GetPath()).IsNull())
     {
-    if (url.GetPath().Contains("cast_sender.js"))
+    if (url.GetPath().find("cast_sender.js") != kNotFound)
     {
        return std::nullopt;
     }
-    if (url.GetPath().Contains(".ico"))
+    if (url.GetPath().find(".ico") != kNotFound)
     {
        return std::nullopt;
     }
-    if (url.GetPath().Contains("adblock.js"))
+    if (url.GetPath().find("adblock.js") != kNotFound)
     {
        return std::nullopt;
     }
-    if (url.GetPath().Contains("ads.js"))
+    if (url.GetPath().find("ads.js") != kNotFound)
     {
        return std::nullopt;
     }
-    if (url.GetPath().Contains("trustguard.js"))
+    if (url.GetPath().find("trustguard.js") != kNotFound)
     {
        return std::nullopt;
     }
     }
   }
   if (!(url.IsNull()) && !(url.GetPath()).IsNull())
-  if (url.GetPath().Contains("videojs.ads."))
+  if (url.GetPath().find("videojs.ads.") != kNotFound)
   {
      return std::nullopt;
   }
@@ -283,13 +283,13 @@ BaseFetchContext::CanRequestInternal(
    || url.Host() == "serve.adtrackers.net"
    || url.Host() == "crunchyroll.adtrackers.net"
 */
-   || url.Host().Contains(".bannertrack.net")
-   || url.Host().Contains(".adtrackers.net")
-   || url.Host().Contains(".adclixx.net")
-   || url.Host().Contains(".adnetasia.com")
-   || url.Host().Contains(".foxnetworks.com")
-   || url.Host().Contains(".clickability.com")
-   || url.Host().Contains("torrentz.")
+   || url.Host().find(".bannertrack.net") != kNotFound
+   || url.Host().find(".adtrackers.net") != kNotFound
+   || url.Host().find(".adclixx.net") != kNotFound
+   || url.Host().find(".adnetasia.com") != kNotFound
+   || url.Host().find(".foxnetworks.com") != kNotFound
+   || url.Host().find(".clickability.com") != kNotFound
+   || url.Host().find("torrentz.") != kNotFound
    || url.Host() == "partnerads.ysm.yahoo.com"
    || url.Host() == "a.livesportmedia.eu"
    || url.Host() == "promote.pair.com"
@@ -309,15 +309,15 @@ BaseFetchContext::CanRequestInternal(
   }
 
   if (!(url.IsNull()) && !(url.Host().IsNull())) {
-  if (url.Host().Contains("imasdk.googleapis.com")) {
+  if (url.Host().find("imasdk.googleapis.com") != kNotFound) {
      return std::nullopt;
   }
 
-  if (url.Host().Contains("translate.googleapis.com")) {
+  if (url.Host().find("translate.googleapis.com") != kNotFound) {
      return std::nullopt;
   }
 
-  if (url.Host().Contains(".google-analytics.com")) {
+  if (url.Host().find(".google-analytics.com") != kNotFound) {
      return std::nullopt;
   }
   }
@@ -325,8 +325,8 @@ BaseFetchContext::CanRequestInternal(
   if (type == ResourceType::kImage)
   {
     if (!(url.IsNull()) && !(url.Host().IsNull())) {
-    if (url.Host().Contains(".cloudfront.net")
-     || url.Host().Contains("push"))
+    if (url.Host().find(".cloudfront.net") != kNotFound
+     || url.Host().find("push") != kNotFound)
      return std::nullopt;
     }
   }
@@ -335,70 +335,70 @@ BaseFetchContext::CanRequestInternal(
   if (type == ResourceType::kImage)
   {
     if (!(url.IsNull()) && !(url.Host().IsNull())) {
-    if (url.Host().Contains("adn.ebay.com")
-     || url.Host().Contains("ad.mail.ru")
-     || url.Host().Contains("juicyads.com")
-     || url.Host().Contains("ad.foxnetworks.com")
-     || url.Host().Contains("partnerads.ysm.yahoo.com")
-     || url.Host().Contains("a.livesportmedia.eu")
-     || url.Host().Contains("agoda.net")
-     || url.Host().Contains("advertising.aol.com")
-     || url.Host().Contains("cas.clickability.com")
-     || url.Host().Contains("promote.pair.com")
-     || url.Host().Contains("ads.yahoo.com")
-     || url.Host().Contains("ads.zynga.com")
-     || url.Host().Contains("adsatt.abcnews.starwave.com")
-     || url.Host().Contains("adsatt.espn.starwave.com")
-     || url.Host().Contains("as.inbox.com")
-     || url.Host().Contains("partnerads.ysm.yahoo.com")
+    if (url.Host().find("adn.ebay.com") != kNotFound
+     || url.Host().find("ad.mail.ru") != kNotFound
+     || url.Host().find("juicyads.com") != kNotFound
+     || url.Host().find("ad.foxnetworks.com") != kNotFound
+     || url.Host().find("partnerads.ysm.yahoo.com") != kNotFound
+     || url.Host().find("a.livesportmedia.eu") != kNotFound
+     || url.Host().find("agoda.net") != kNotFound
+     || url.Host().find("advertising.aol.com") != kNotFound
+     || url.Host().find("cas.clickability.com") != kNotFound
+     || url.Host().find("promote.pair.com") != kNotFound
+     || url.Host().find("ads.yahoo.com") != kNotFound
+     || url.Host().find("ads.zynga.com") != kNotFound
+     || url.Host().find("adsatt.abcnews.starwave.com") != kNotFound
+     || url.Host().find("adsatt.espn.starwave.com") != kNotFound
+     || url.Host().find("as.inbox.com") != kNotFound
+     || url.Host().find("partnerads.ysm.yahoo.com") != kNotFound
      )
      return std::nullopt;
     }
   }
 
   if (!(url.IsNull()) && !(Url().Host().IsNull()) && (
-         Url().Host().Contains("google.")
-      || Url().Host().Contains("kiwibrowser.org")
-      || Url().Host().Contains("find.kiwi")
-      || Url().Host().Contains("ecosia.org")
-      || Url().Host().Contains("kiwisearchservices.com")
-      || Url().Host().Contains("kiwisearchservices.net")
-      || Url().Host().Contains("bing.com")
-      || Url().Host().Contains("bing.net")
-      || Url().Host().Contains("msn.com")
-      || Url().Host().Contains("lastpass.com")
-      || Url().Host().Contains("qwant.com")
-      || Url().Host().Contains("grammarly.com")
-      || Url().Host().Contains("yandex.ru")
-      || Url().Host().Contains(".amazon.")
-      || Url().Host().Contains("yandex.com")
-      || Url().Host().Contains("flashx")
-      || Url().Host().Contains("startpage.com")
-      || Url().Host().Contains(".ebay.")
-      || Url().Host().Contains("search.yahoo.")
-      || Url().Host().Contains("geo.yahoo.")
-      || Url().Host().Contains("doubleclick.net")))
+         Url().Host().find("google.") != kNotFound
+      || Url().Host().find("kiwibrowser.org") != kNotFound
+      || Url().Host().find("find.kiwi") != kNotFound
+      || Url().Host().find("ecosia.org") != kNotFound
+      || Url().Host().find("kiwisearchservices.com") != kNotFound
+      || Url().Host().find("kiwisearchservices.net") != kNotFound
+      || Url().Host().find("bing.com") != kNotFound
+      || Url().Host().find("bing.net") != kNotFound
+      || Url().Host().find("msn.com") != kNotFound
+      || Url().Host().find("lastpass.com") != kNotFound
+      || Url().Host().find("qwant.com") != kNotFound
+      || Url().Host().find("grammarly.com") != kNotFound
+      || Url().Host().find("yandex.ru") != kNotFound
+      || Url().Host().find(".amazon.") != kNotFound
+      || Url().Host().find("yandex.com") != kNotFound
+      || Url().Host().find("flashx") != kNotFound
+      || Url().Host().find("startpage.com") != kNotFound
+      || Url().Host().find(".ebay.") != kNotFound
+      || Url().Host().find("search.yahoo.") != kNotFound
+      || Url().Host().find("geo.yahoo.") != kNotFound
+      || Url().Host().find("doubleclick.net") != kNotFound))
      return std::nullopt;
 
   if (!(url.IsNull()) && !(url.Host().IsNull()) && !(url.IsNull()) && !(Url().Host().IsNull()))
-  if (url.Host().Contains("google.") || url.Host().Contains("kiwibrowser.org") || url.Host().Contains("find.kiwi")
-   || Url().Host().Contains("kiwisearchservices.com")
-   || Url().Host().Contains("kiwisearchservices.net")
-   || url.Host().Contains("ecosia.org")
-   || url.Host().Contains("bing.com")
-   || url.Host().Contains("bing.net")
-   || url.Host().Contains("search.yahoo.")
-   || url.Host().Contains("geo.yahoo.")
-   || url.Host().Contains("msn.com")
-   || url.Host().Contains("qwant.com")
-   || url.Host().Contains("yandex.ru")
-   || url.Host().Contains(".amazon.")
-   || url.Host().Contains("yandex.com")
-   || url.Host().Contains("lastpass.com")
-   || url.Host().Contains("grammarly.com")
-   || url.Host().Contains("flashx")
-   || url.Host().Contains("startpage.com")
-   || url.Host().Contains(".ebay.")
+  if (url.Host().find("google.") != kNotFound || url.Host().find("kiwibrowser.org") != kNotFound || url.Host().find("find.kiwi") != kNotFound
+   || Url().Host().find("kiwisearchservices.com") != kNotFound
+   || Url().Host().find("kiwisearchservices.net") != kNotFound
+   || url.Host().find("ecosia.org") != kNotFound
+   || url.Host().find("bing.com") != kNotFound
+   || url.Host().find("bing.net") != kNotFound
+   || url.Host().find("search.yahoo.") != kNotFound
+   || url.Host().find("geo.yahoo.") != kNotFound
+   || url.Host().find("msn.com") != kNotFound
+   || url.Host().find("qwant.com") != kNotFound
+   || url.Host().find("yandex.ru") != kNotFound
+   || url.Host().find(".amazon.") != kNotFound
+   || url.Host().find("yandex.com") != kNotFound
+   || url.Host().find("lastpass.com") != kNotFound
+   || url.Host().find("grammarly.com") != kNotFound
+   || url.Host().find("flashx") != kNotFound
+   || url.Host().find("startpage.com") != kNotFound
+   || url.Host().find(".ebay.") != kNotFound
    )
      return std::nullopt;
 
@@ -580,499 +580,499 @@ BaseFetchContext::CanRequestInternal(
   } else {
       shouldBlockAds = false;
   }
-  if (url.Host().Contains("eviltracker.net") || url.Host().Contains("trackersimulator.org") || url.Host().Contains("do-not-tracker.org") || url.Host().Contains("ad.aloodo.com") || url.Host().Contains("extremetracking.com") || url.Host().Contains("extreme-dm.com") || url.Query().Contains("&vastref=") || url.GetPath().Contains("ads.xml"))
+  if (url.Host().find("eviltracker.net") != kNotFound || url.Host().find("trackersimulator.org") != kNotFound || url.Host().find("do-not-tracker.org") != kNotFound || url.Host().find("ad.aloodo.com") != kNotFound || url.Host().find("extremetracking.com") != kNotFound || url.Host().find("extreme-dm.com") != kNotFound || url.Query().find("&vastref=") != kNotFound || url.GetPath().find("ads.xml") != kNotFound)
       return ResourceRequestBlockedReason::kInspector;
   // for type see third_party/blink/renderer/platform/loader/fetch/resource.h
   if (type >= ResourceType::kImage) {
        if (!(url.IsNull()) && !(url.Host().IsNull()))
-       if (url.Host().Contains("cookieinformation.com")
-        || url.Host().Contains("cookie-script.com")
-        || url.Host().Contains("cookieassistant.com")
-        || url.Host().Contains("cookieconsent.com")
-        || url.Host().Contains("cookieconsent.silktide.com")
-        || url.Host().Contains("cookieq.com")
-        || url.Host().Contains("cookiereports.com")
-        || url.Host().Contains("consent.truste.com"))
+       if (url.Host().find("cookieinformation.com") != kNotFound
+        || url.Host().find("cookie-script.com") != kNotFound
+        || url.Host().find("cookieassistant.com") != kNotFound
+        || url.Host().find("cookieconsent.com") != kNotFound
+        || url.Host().find("cookieconsent.silktide.com") != kNotFound
+        || url.Host().find("cookieq.com") != kNotFound
+        || url.Host().find("cookiereports.com") != kNotFound
+        || url.Host().find("consent.truste.com") != kNotFound)
           return ResourceRequestBlockedReason::kInspector;
   }
   if (shouldBlockAds && type >= ResourceType::kImage) {
     if (type == ResourceType::kScript || type == ResourceType::kImage)
     {
       if (!(url.IsNull()) && !(url.Host().IsNull()) && !(url.Query().IsNull()) && !(url.GetPath()).IsNull() && !(url.GetString().IsNull()))
-      if (url.Host().Contains("addthis")
-       || url.Host().Contains("chatango")
-       || url.Host().Contains("sharethis")
-       || url.Host().Contains("consensu.org")
-       || url.Host().Contains("cookieinformation.com")
-       || url.Host().Contains("consent.truste.com")
-       || url.Host().Contains("consent")
-       || url.Host().Contains("iubenda.com")
-       || url.Host().Contains("r42tag.com")
-       || url.Host().Contains("tm.tradetracker.net")
-       || url.Host().Contains("cookieq.com")
-       || url.Host().Contains("abtasty")
-       || url.Host().Contains("scorecardresearch")
-       || url.Host().Contains("cedexis")
-       || url.Host().Contains("api.amplitude.com")
-       || url.Host().Contains("krxd.net")
-       || url.Host().Contains("acpm.fr")
-       || url.Host().Contains(".plista.com")
-       || url.Host().Contains(".hotjar.com")
-       || url.Host().Contains("trustarc")
-       || url.Host().Contains("cxense")
-       || url.Host().Contains("chartbeat")
-       || url.Host().Contains("quantserve")
-       || url.Host().Contains("crwdcntrl")
-       || url.Host().Contains("gemius")
-       || url.Host().Contains("aticdn")
-       || url.Host().Contains("xiti")
-       || url.Host().Contains("ati-host")
-       || url.Host().Contains("tiqcdn")
-       || url.Host().Contains("floodprincipal.com")
-       || url.Host().Contains("newrelic")
-       || url.Host().Contains(".vntsm.com")
-       || url.Host().Contains("ownpage")
-       || url.Host().Contains("nuggad")
-       || url.Host().Contains("exelate")
-       || url.Host().Contains("goutee.top")
-       || url.Host().Contains("digidip.net")
-       || url.Host().Contains("tradelab.fr")
-       || url.Host().Contains("tr.snapchat.com")
-       || url.Host().Contains("exelator")
-       || url.Host().Contains("minute.ly")
-       || url.Host().Contains("ligatus")
-       || url.Host().Contains("hubvisor")
-       || url.Host().Contains("outbrain")
-       || url.Host().Contains("taboola")
-       || url.Host().Contains("mediavoice")
-       || url.Host().Contains("criteo")
-       || url.Host().Contains("demdex")
-       || url.Host().Contains("viglink")
-//       || url.Host().Contains("gigya.com")
-       || url.Host().Contains("segment.com")
-       || url.Host().Contains("tagcommander")
-       || url.Host().Contains("edigitalsurvey")
-       || url.Host().Contains("cookiematch")
-       || url.Host().Contains("seedtag")
-       || url.Host().Contains("estat.com")
-       || url.Host().Contains("zebestof.com")
-       || url.Host().Contains("kxcdn.com")
-       || url.Host().Contains("ccmbg.com")
-       || url.Host().Contains("push")
-       || url.Host().Contains("exosrv.com")
-       || url.Host().Contains("tubecorporate")
-       || url.Host().Contains("evidon")
-       || url.Host().Contains("optimizely.com")
-       || url.Host().Contains("edigitalsurvey.com")
-       || url.Host().Contains("condenastdigital.com")
-       || url.Host().Contains("bounceexchange.com")
-       || url.Host().Contains("zqtk.net")
-       || url.Host().Contains("yuyue")
-       || url.Host().Contains("ytdksb.com")
-       || url.Host().Contains("demdex.net")
-       || url.Host().Contains("adobedtm.com")
-       || url.Host().Contains("tvsquared.com")
-       || url.Host().Contains("metric")
-       || url.Host().Contains("lijit")
-       || url.Host().Contains("analytics")
-       || url.Host().Contains("adsco.re")
-       || url.Host().Contains("akstat")
-       || url.Host().Contains("onthe.io")
-       || url.Host().Contains("tns-counter.ru")
-       || url.Host().Contains("onesignal")
-       || url.Host().Contains("mgid")
-       || url.Host().Contains("adblockanalytics")
-       || url.Host().Contains("an.yandex.ru")
-       || url.Host().Contains("browsiprod")
-       || (url.Host().Contains(".cloudfront.net") && !url.GetPath().Contains("jwplayer") && !url.GetPath().Contains("app-min.js") && !url.GetPath().Contains("jquery"))
-       || url.GetPath().Contains("aabv121.php")
-       || url.GetPath().Contains("apu.php")
-       || url.GetPath().Contains("adlift")
-       || url.GetPath().Contains("smartbanner")
-       || url.GetPath().Contains("gampad/ads")
-       || url.GetPath().Contains("gpt/pubads")
-       || url.GetPath().Contains("notice.php")
-       || url.GetPath().Contains("gampad/ads")
-       || url.GetPath().Contains("interstitial.php")
-       || url.GetPath().Contains("1234.js")
-       || url.GetPath().Contains("ama.js")
-       || url.GetPath().Contains("/adServe/banners")
-       || (url.Host().Contains(".porn555.com") && url.GetPath().Contains("sw.js"))
-       || url.GetPath().Contains("afu.php")
-       || url.GetPath().Contains("speed.php")
-       || url.GetPath().Contains("nwm-dbh.min3.js")
-       || url.GetPath().Contains("prebid")
-       || url.GetPath().Contains("stats.php")
-       || url.GetPath().Contains("zcredirect")
-       || url.GetPath().Contains(".pop.js")
-       || (url.Host().length() == 14 && url.GetPath().length() == 45 && url.GetPath().Contains(".js"))
+      if (url.Host().find("addthis") != kNotFound
+       || url.Host().find("chatango") != kNotFound
+       || url.Host().find("sharethis") != kNotFound
+       || url.Host().find("consensu.org") != kNotFound
+       || url.Host().find("cookieinformation.com") != kNotFound
+       || url.Host().find("consent.truste.com") != kNotFound
+       || url.Host().find("consent") != kNotFound
+       || url.Host().find("iubenda.com") != kNotFound
+       || url.Host().find("r42tag.com") != kNotFound
+       || url.Host().find("tm.tradetracker.net") != kNotFound
+       || url.Host().find("cookieq.com") != kNotFound
+       || url.Host().find("abtasty") != kNotFound
+       || url.Host().find("scorecardresearch") != kNotFound
+       || url.Host().find("cedexis") != kNotFound
+       || url.Host().find("api.amplitude.com") != kNotFound
+       || url.Host().find("krxd.net") != kNotFound
+       || url.Host().find("acpm.fr") != kNotFound
+       || url.Host().find(".plista.com") != kNotFound
+       || url.Host().find(".hotjar.com") != kNotFound
+       || url.Host().find("trustarc") != kNotFound
+       || url.Host().find("cxense") != kNotFound
+       || url.Host().find("chartbeat") != kNotFound
+       || url.Host().find("quantserve") != kNotFound
+       || url.Host().find("crwdcntrl") != kNotFound
+       || url.Host().find("gemius") != kNotFound
+       || url.Host().find("aticdn") != kNotFound
+       || url.Host().find("xiti") != kNotFound
+       || url.Host().find("ati-host") != kNotFound
+       || url.Host().find("tiqcdn") != kNotFound
+       || url.Host().find("floodprincipal.com") != kNotFound
+       || url.Host().find("newrelic") != kNotFound
+       || url.Host().find(".vntsm.com") != kNotFound
+       || url.Host().find("ownpage") != kNotFound
+       || url.Host().find("nuggad") != kNotFound
+       || url.Host().find("exelate") != kNotFound
+       || url.Host().find("goutee.top") != kNotFound
+       || url.Host().find("digidip.net") != kNotFound
+       || url.Host().find("tradelab.fr") != kNotFound
+       || url.Host().find("tr.snapchat.com") != kNotFound
+       || url.Host().find("exelator") != kNotFound
+       || url.Host().find("minute.ly") != kNotFound
+       || url.Host().find("ligatus") != kNotFound
+       || url.Host().find("hubvisor") != kNotFound
+       || url.Host().find("outbrain") != kNotFound
+       || url.Host().find("taboola") != kNotFound
+       || url.Host().find("mediavoice") != kNotFound
+       || url.Host().find("criteo") != kNotFound
+       || url.Host().find("demdex") != kNotFound
+       || url.Host().find("viglink") != kNotFound
+//       || url.Host().find("gigya.com") != kNotFound
+       || url.Host().find("segment.com") != kNotFound
+       || url.Host().find("tagcommander") != kNotFound
+       || url.Host().find("edigitalsurvey") != kNotFound
+       || url.Host().find("cookiematch") != kNotFound
+       || url.Host().find("seedtag") != kNotFound
+       || url.Host().find("estat.com") != kNotFound
+       || url.Host().find("zebestof.com") != kNotFound
+       || url.Host().find("kxcdn.com") != kNotFound
+       || url.Host().find("ccmbg.com") != kNotFound
+       || url.Host().find("push") != kNotFound
+       || url.Host().find("exosrv.com") != kNotFound
+       || url.Host().find("tubecorporate") != kNotFound
+       || url.Host().find("evidon") != kNotFound
+       || url.Host().find("optimizely.com") != kNotFound
+       || url.Host().find("edigitalsurvey.com") != kNotFound
+       || url.Host().find("condenastdigital.com") != kNotFound
+       || url.Host().find("bounceexchange.com") != kNotFound
+       || url.Host().find("zqtk.net") != kNotFound
+       || url.Host().find("yuyue") != kNotFound
+       || url.Host().find("ytdksb.com") != kNotFound
+       || url.Host().find("demdex.net") != kNotFound
+       || url.Host().find("adobedtm.com") != kNotFound
+       || url.Host().find("tvsquared.com") != kNotFound
+       || url.Host().find("metric") != kNotFound
+       || url.Host().find("lijit") != kNotFound
+       || url.Host().find("analytics") != kNotFound
+       || url.Host().find("adsco.re") != kNotFound
+       || url.Host().find("akstat") != kNotFound
+       || url.Host().find("onthe.io") != kNotFound
+       || url.Host().find("tns-counter.ru") != kNotFound
+       || url.Host().find("onesignal") != kNotFound
+       || url.Host().find("mgid") != kNotFound
+       || url.Host().find("adblockanalytics") != kNotFound
+       || url.Host().find("an.yandex.ru") != kNotFound
+       || url.Host().find("browsiprod") != kNotFound
+       || (url.Host().find(".cloudfront.net") != kNotFound && !url.GetPath().find("jwplayer") != kNotFound && !url.GetPath().find("app-min.js") != kNotFound && !url.GetPath().find("jquery") != kNotFound)
+       || url.GetPath().find("aabv121.php") != kNotFound
+       || url.GetPath().find("apu.php") != kNotFound
+       || url.GetPath().find("adlift") != kNotFound
+       || url.GetPath().find("smartbanner") != kNotFound
+       || url.GetPath().find("gampad/ads") != kNotFound
+       || url.GetPath().find("gpt/pubads") != kNotFound
+       || url.GetPath().find("notice.php") != kNotFound
+       || url.GetPath().find("gampad/ads") != kNotFound
+       || url.GetPath().find("interstitial.php") != kNotFound
+       || url.GetPath().find("1234.js") != kNotFound
+       || url.GetPath().find("ama.js") != kNotFound
+       || url.GetPath().find("/adServe/banners") != kNotFound
+       || (url.Host().find(".porn555.com") != kNotFound && url.GetPath().find("sw.js") != kNotFound)
+       || url.GetPath().find("afu.php") != kNotFound
+       || url.GetPath().find("speed.php") != kNotFound
+       || url.GetPath().find("nwm-dbh.min3.js") != kNotFound
+       || url.GetPath().find("prebid") != kNotFound
+       || url.GetPath().find("stats.php") != kNotFound
+       || url.GetPath().find("zcredirect") != kNotFound
+       || url.GetPath().find(".pop.js") != kNotFound
+       || (url.Host().length() == 14 && url.GetPath().length() == 45 && url.GetPath().find(".js") != kNotFound)
 // Generated by gen_base_fetch_context.php
-       || url.GetString().Contains("sleeknotestaticcontent.sleeknote.com") // newsletter
-       || url.GetString().Contains("js.driftt.com/include/") // newsletter
-       || url.GetString().Contains("assets.ubembed.com/universalscript/") // newsletter
-       || url.GetString().Contains("lightboxcdn.com/vendor/") // newsletter
-       || url.GetString().Contains("mailocator.net/_/") // newsletter
-       || url.GetString().Contains("cdn1.pdmntn.com") // newsletter
-       || url.GetString().Contains("static.mailerlite.com/js") // newsletter
-       || url.GetString().Contains("pmdstatic.net/bundle.php") // newsletter
-       || url.GetString().Contains("front.optimonk.com/public/") // newsletter
-       || url.GetString().Contains("/wp-content/plugins/newsletter-leads") // newsletter
-       || url.GetString().Contains("downloads.mailchimp.com/js/signup-forms") // newsletter
-       || url.GetString().Contains("conduit.mailchimpapp.com/js/stores") // newsletter
-       || url.GetString().Contains("a.optmnstr.com/app/js/") // newsletter
-       || url.GetString().Contains("getsocial.io/client/") // newsletter
-       || url.GetString().Contains("static.ctctcdn.com/js/signup-form-widget") // newsletter
-       || url.GetString().Contains("cdn.justuno.com/mwgt") // newsletter
-       || url.GetString().Contains("a.mailmunch.co/app/") // newsletter
-       || url.GetString().Contains("/newsletterPopup.js") // newsletter
-       || url.GetString().Contains("/pmgnews/overlay/newsletter") // newsletter
-       || url.GetString().Contains("dotmailer-surveys.com/scripts/survey.js") // newsletter
-       || url.GetString().Contains("yieldify.com/yieldify/code.js") // newsletter
-       || url.GetString().Contains("widget.privy.com/assets/widget.js") // newsletter
-       || url.GetString().Contains("sumo.b-cdn.net") // newsletter
-       || url.GetString().Contains("chimpstatic.com/mcjs-connected/js/users") // newsletter
-       || url.GetString().Contains("assets.pcrl.co/js/") // newsletter
-       || url.GetString().Contains("/wp-content/plugins/email-subscribers/widget/es-widget-page.js") // newsletter
-       || url.GetString().Contains("youlead.pl/Scripts/Dynamic.js") // newsletter
-       || url.GetString().Contains("m8.mailplus.nl/genericservice") // newsletter
-       || url.GetString().Contains("restapi.mailplus.nl/integrationservice") // newsletter
-       || url.GetString().Contains("snrcdn.net/sdk/") // newsletter
-       || url.GetString().Contains("static.dynamicyield.com/scripts/") // newsletter
-       || url.GetString().Contains("static.newsletter2go.com/utils.js") // newsletter
-       || url.GetString().Contains("/widget/ecNewsletterPopup/") // newsletter
-       || url.GetString().Contains("a.optmstr.com/app/js/") // newsletter
-       || url.GetString().Contains("api.autopilothq.com/anywhere/") // newsletter
-       || url.GetString().Contains("c.salecycle.com/osr/config") // newsletter
-       || url.GetString().Contains("/wp-content/plugins/thrive-leads/") // newsletter
-       || url.GetString().Contains("/wp-content/plugins/bloom/") // newsletter
-       || url.GetString().Contains("js.hsleadflows.net/leadflows.js") // newsletter
-       || url.GetString().Contains("/clientlib-newsletter.js") // newsletter
-       || url.GetString().Contains("c.lytics.io/static/pathfora") // newsletter
-       || url.GetString().Contains("email-signup-form-popup.js") // newsletter
-       || url.GetString().Contains("netpeak.cloud/source/js") // newsletter
-       || url.GetString().Contains("bunting.com/call") // newsletter
-       || url.GetString().Contains("cdn.connectif.cloud/cl1/client-script/") // newsletter
-       || url.GetString().Contains("/essb-optin-booster.js") // newsletter
-       || url.GetString().Contains("f.convertkit.com") // newsletter
-       || url.GetString().Contains("assets.bounceexchange.com/assets/smart-tags") // newsletter
-       || url.GetString().Contains("api.morningcatch.net") // newsletter
-       || url.GetString().Contains("shopify.privy.com/widget.js") // newsletter
-       || url.GetString().Contains("static.klaviyo.com/onsite/js/vendors~signupForms") // newsletter
-       || url.GetString().Contains("load.sumo.com") // newsletter
-       || url.GetString().Contains("cdn.listrakbi.com/scripts/script.js") // newsletter
-       || url.GetString().Contains("/wp-content/plugins/dreamgrow-scroll-triggered-box/") // newsletter
-       || url.GetString().Contains("d3bo67muzbfgtl.cloudfront.net/edrone") // newsletter
-       || url.GetString().Contains("/newsletter_modals.min.") // newsletter
-       || ((url.Host() == "m3medical.com" || url.Host().Contains(".m3medical.com")) && url.GetString().Contains("s.m3medical.com/popup/popup.production.js")) // newsletter
-       || ((url.Host() == "hessnatur.com" || url.Host().Contains(".hessnatur.com")) && url.GetString().Contains("ajax-open-layer?layerID=/nlsublay")) // newsletter
-       || ((url.Host() == "vontobel.com" || url.Host().Contains(".vontobel.com")) && url.GetString().Contains("NotificationDisclaimerControl.js")) // newsletter
-       || ((url.Host() == "wanderlust.co.uk" || url.Host().Contains(".wanderlust.co.uk")) && url.GetString().Contains("list-builder.js")) // newsletter
-       || ((url.Host() == "webmd.com" || url.Host().Contains(".webmd.com")) && url.GetString().Contains("/amd_modules/newsletter-hover")) // newsletter
-       || ((url.Host() == "toysrus.pt" || url.Host().Contains(".toysrus.pt")) && url.GetString().Contains("/politica-privacidade/lightbox")) // newsletter
-       || url.GetString().Contains("nebula-cdn.kampyle.com") // survey
-       || url.GetString().Contains("turbo.qualaroo.com/c.js") // survey
-       || url.GetString().Contains("scripts.psyma.com/layer_question.php") // survey
-       || url.GetString().Contains("w.usabilla.com") // survey
-       || url.GetString().Contains("static.hotjar.com/c/hotjar") // survey
-       || url.GetString().Contains("scripts.psyma.com/html/layer/json_question.php") // survey
-       || url.GetString().Contains("visualwebsiteoptimizer.com/va_survey") // survey
-       || url.GetString().Contains("gateway.answerscloud.com") // survey
-       || url.GetString().Contains("st.getsitecontrol.com/main/runtime/") // survey
-       || url.GetString().Contains("survey.g.doubleclick.net/survey") // survey
-       || url.GetString().Contains("/opiniac.js") // survey
-       || url.GetString().Contains("ssl.ceneo.pl/shops/") // survey
-       || url.GetString().Contains("cloud.netquest.sk/scripts/widget") // survey
-       || url.GetString().Contains("storage.googleapis.com/outfox/ocs/surveys/") // survey
-       || url.GetString().Contains("kameleoon.eu/kameleoon.js") // survey
-       || url.GetString().Contains("invitation.opinionbar.com/wit/popups") // survey
-       || url.GetString().Contains("neads.delivery/opinion-seed-embed.js") // survey
-       || url.GetString().Contains("collect.mopinion.com/assets/surveys/") // survey
-       || url.GetString().Contains("/runtimejs/dist/survey/js/survey.js") // survey
-       || url.GetString().Contains("surveygizmobeacon.s3.amazonaws.com/beaconconfigs/") // survey
-       || url.GetString().Contains("cpx.smind.hr/Log/LogData") // survey
-       || url.GetString().Contains("widget.surveymonkey.com/collect") // survey
-       || url.GetString().Contains("cdn.feedbackify.com/f.js") // survey
-       || url.GetString().Contains("invitation.opinionbar.com/popups") // survey
-       || url.GetString().Contains("/bundles/Scripts/OpinionLab.js") // survey
-       || url.GetString().Contains("survey.nuggad.net/c/layer-html") // survey
-       || url.GetString().Contains("ips-invite.iperceptions.com/invitations") // survey
-       || url.GetString().Contains("/oo_engine.min.js") // survey
-       || url.GetString().Contains("userzoom.com/feedback") // survey
-       || url.GetString().Contains("invite.leanlab.co/invite/invite.js") // survey
-       || url.GetString().Contains("userreport.com/newsquest/launcher.js") // survey
-       || url.GetString().Contains("siteintercept.qualtrics.com") // survey
-       || ((url.Host() == "lenovo.com" || url.Host().Contains(".lenovo.com")) && url.GetString().Contains("/vendor/opinionlab/")) // survey
-       || url.GetString().Contains("widget.manychat.com") // chat
-       || url.GetString().Contains("vivocha.com/a/") // chat
-       || url.GetString().Contains("altocloud-sdk.com/ac.js") // chat
-       || url.GetString().Contains("cdn.datahub.sempro.ai") // chat
-       || url.GetString().Contains("whatshelp.io/widget-send-button") // chat
-       || url.GetString().Contains("smartsuppchat.com/loader.js") // chat
-       || url.GetString().Contains("chat.wmy.io/widget") // chat
-       || url.GetString().Contains("crdx-feedback.appspot.com") // chat
-       || url.GetString().Contains("widget.whisbi.com") // chat
-       || url.GetString().Contains("mylivechat.com/chatinline") // chat
-       || url.GetString().Contains("static.zdassets.com/web_widget/") // chat
-       || url.GetString().Contains("cdn-widget.callpage.io") // chat
-       || url.GetString().Contains("/wp-content/plugins/makleraccess/assets/js/chat.") // chat
-       || url.GetString().Contains("widget.replain.cc/dist/client.js") // chat
-       || url.GetString().Contains("image.providesupport.com") // chat
-       || url.GetString().Contains("tinka.t-mobile.at") // chat
-       || url.GetString().Contains("userlike-cdn-widgets.s3-eu-west-1.amazonaws.com") // chat
-       || url.GetString().Contains("static.helloumi.com/umiwebcha") // chat
-       || url.GetString().Contains("embed.tawk.to") // chat
-       || url.GetString().Contains("widget.uservoice.com") // chat
-       || url.GetString().Contains("static.olark.com/jsclient") // chat
-       || url.GetString().Contains("xfbml.customerchat.js") // chat
-       || url.GetString().Contains("v2.zopim.com") // chat
-       || url.GetString().Contains("widget.intercom.io/widget") // chat
-       || url.GetString().Contains("/lz/server.php") // chat
-       || url.GetString().Contains("cdn.livechatinc.com/tracking.js") // chat
-       || url.GetString().Contains("widgets.trustedshops.com") // chat
-       || url.GetString().Contains("comm100.com/chatserver") // chat
-       || url.GetString().Contains("salesiq.zoho.com/widget") // chat
-       || url.GetString().Contains("www.czater.pl/assets/modules/chat/js/chat.js") // chat
-       || url.GetString().Contains("node.unifiedfactory.com") // chat
-       || url.GetString().Contains("cdn.kustomerapp.com/cw") // chat
-       || url.GetString().Contains("f01.inbenta.com") // chat
-       || url.GetString().Contains("static.classistatic.de/oplab/oo-v") // chat
-       || url.GetString().Contains("lc.iadvize.com/js/dist/livechat.js") // chat
-       || url.GetString().Contains("chatboxes.doyoudreamup.com/Prod/") // chat
-       || url.GetString().Contains("chat.kundo.se/chat/") // chat
-       || url.GetString().Contains(".vo.msecnd.net/ius-") // chat
-       || url.GetString().Contains("robincontentdesktop.blob.core.windows.net/external/robin/") // chat
-       || url.GetString().Contains("code.jivosite.com") // chat
-       || url.GetString().Contains("widgets.mango-office.ru") // chat
-       || url.GetString().Contains("firebaseapp.com/cfc/chat.js") // chat
-       || url.GetString().Contains("static-ssl.kundo.se/embed.js") // chat
-       || url.GetString().Contains("lc.iadvize.com/iadvize.js") // chat
-       || url.GetString().Contains("s.acquire.io") // chat
-       || url.GetString().Contains("assets.livecall.io/assets/livecall-widget.js") // chat
-       || url.GetString().Contains("/chatlio/chatlio.js") // chat
-       || url.GetString().Contains("app.purechat.com/VisitorWidget") // chat
-       || url.GetString().Contains("widget.customerly.io/widget") // chat
-       || url.GetString().Contains("limetalk.com/js/widget.js") // chat
-       || url.GetString().Contains("code.snapengage.com/js") // chat
-       || url.GetString().Contains("chatbot.api.nn-group.com") // chat
-       || url.GetString().Contains("wchat.freshchat.com") // chat
-       || url.GetString().Contains("lpcdn.lpsnmedia.net/le_re/") // chat
-       || url.GetString().Contains("static.userback.io/widget") // chat
-       || url.GetString().Contains("track.freecallinc.com/freecall.js") // chat
-       || url.GetString().Contains("addthis.com/static/layers") // chat
-       || url.GetString().Contains("asset.gomoxie.solutions/concierge/synnex/client/") // chat
-       || url.GetString().Contains("gateway.foresee.com/code/") // chat
-       || url.GetString().Contains("tbcdnwidgetsprod.azureedge.net/widget/") // chat
-       || url.GetString().Contains("/onlinechat/js_chat/chat_functions.js") // chat
-       || url.GetString().Contains("/onlinechat/chat_live_interface.php") // chat
-       || url.GetString().Contains("app.five9.com/consoles/SocialWidget/") // chat
-       || url.GetString().Contains("dragoman.com/livechat/") // chat
-       || url.GetString().Contains("js.usemessages.com/conversations-embed.js") // chat
-       || url.GetString().Contains(".tidiochat.com") // chat
-       || url.GetString().Contains("cdn.chatio-static.com/widget/") // chat
-       || url.GetString().Contains("smilee.io/assets/javascripts/cobrowse.js") // chat
-       || url.GetString().Contains("/javascript/livechat.js") // chat
-       || url.GetString().Contains("vmss.boldchat.com/aid/") // chat
-       || url.GetString().Contains("cdn.elev.io/sdk/bootloader/v4/elevio-bootloader.js") // chat
-       || url.GetString().Contains("service.force.com/embeddedservice/") // chat
-       || url.GetString().Contains("my.salesforce.com/embeddedservice/") // chat
-       || url.GetString().Contains("sidecar.gitter.im/dist/") // chat
-       || url.GetString().Contains("client.crisp.chat") // chat
-       || url.GetString().Contains("snapengage.com/cdn/js/") // chat
-       || url.GetString().Contains("static.goqubit.com/smartserve") // chat
-       || url.GetString().Contains("/jquery.livehelp.js") // chat
-       || url.GetString().Contains("config.gorgias.io") // chat
-       || url.GetString().Contains("chatserver.comm100.com") // chat
-       || url.GetString().Contains("sb.monetate.net/img/") // chat
-       || url.GetString().Contains("realperson.de/system/scripts/loadchatmodul.js") // chat
-       || url.GetString().Contains("beacon-v2.helpscout.net") // chat
-       || url.GetString().Contains("wm-livechat-prod-dot-watermelonmessenger.appspot.com") // chat
-       || url.GetString().Contains("widget.destygo.com/destygo-webchat.js") // chat
-       || url.GetString().Contains("assets.freshservice.com/widget") // chat
-       || url.GetString().Contains("calendly.com/assets/external/widget.js") // chat
-       || url.GetString().Contains("/uisdk/botchat.js") // chat
-       || url.GetString().Contains("chat-widget.thulium.com/app/chat-loader.js") // chat
-       || url.GetString().Contains("assets.kayako.com/messenger") // chat
-       || url.GetString().Contains("static.landbot.io/landbot-widget") // chat
-       || url.GetString().Contains("projects.elitechnology.com/jsprojects/pggm/client") // chat
-       || url.GetString().Contains("humany.net/default/embed.js") // chat
-       || url.GetString().Contains("/js/common/tokywoky-") // chat
-       || url.GetString().Contains("widget.dixa.io/assets/scripts") // chat
-       || url.GetString().Contains("support.qualityunit.com/scripts/button.php") // chat
-       || url.GetString().Contains("/kapturesupport.nojquery.min.js") // chat
-       || url.GetString().Contains("/chat-widget/clientLibs.min.") // chat
-       || url.GetString().Contains("call.chatra.io/chatra.js") // chat
-       || url.GetString().Contains("api.asksid.ai/akzo-webchat") // chat
-       || url.GetString().Contains("/js/chatPanel.js") // chat
-       || url.GetString().Contains("videocall.te-ex.ru/js/richcall.widget.js") // chat
-       || url.GetString().Contains("chatbot.inbenta.com") // chat
-       || url.GetString().Contains("wm-livechat-2-prod-dot-watermelonmessenger.appspot.com") // chat
-       || url.GetString().Contains("static.triptease.io/client-integrations") // chat
-       || url.GetString().Contains("freshdesk.com/widget/freshwidget.js") // chat
-       || url.GetString().Contains("/livehelperchat-master/lhc_web/") // chat
-       || url.GetString().Contains("verbox.ru/support/support.js") // chat
-       || url.GetString().Contains("storage.googleapis.com/livezhat") // chat
-       || url.GetString().Contains("subiz.com/static/js/app.js") // chat
-       || url.GetString().Contains("w.usabilla.com") // chat
-       || url.GetString().Contains("cdn.rlets.com/capture_configs") // chat
-       || url.GetString().Contains("reachlocallivechat.com/scripts/dyns.js") // chat
-       || url.GetString().Contains("webchat.big-box.net/chat") // chat
-       || url.GetString().Contains("cdn.gubagoo.io/toolbars") // chat
-       || url.GetString().Contains("userreport.com/userreport.js") // chat
-       || url.GetString().Contains("widget.alphablues.com/widget/alphachat.js") // chat
-       || url.GetString().Contains("inbenta.com/assets/js/inbenta") // chat
-       || url.GetString().Contains("sdk.inbenta.io/chatbot") // chat
-       || url.GetString().Contains("liveagent.se/scripts/track.js") // chat
-       || url.GetString().Contains("/NetworkContacts.AskMeSEM.WebChat/") // chat
-       || url.GetString().Contains("googleapis.com/snapengage-eu/js") // chat
-       || url.GetString().Contains("messenger.ngageics.com") // chat
-       || url.GetString().Contains("justanswer.com/js/ja-gadget-virtual-assistant") // chat
-       || url.GetString().Contains("par.salesforceliveagent.com") // chat
-       || ((url.Host() == "plaisio.gr" || url.Host().Contains(".plaisio.gr")) && url.GetString().Contains("scripts/pls.chat")) // chat
-       || ((url.Host() == "sainsburysbank.co.uk" || url.Host().Contains(".sainsburysbank.co.uk")) && url.GetString().Contains("sa_emb/va.min.js")) // chat
-       || ((url.Host() == "vocabulix.com" || url.Host().Contains(".vocabulix.com")) && url.GetString().Contains("/contact-us.js")) // chat
-       || ((url.Host() == "ibm.com" || url.Host().Contains(".ibm.com")) && url.GetString().Contains("/cm-app/latest/cm-app.min.js")) // chat
-       || ((url.Host() == "ibm.com" || url.Host().Contains(".ibm.com")) && url.GetString().Contains("/common/digitaladvisor/cm-app/")) // chat
-       || ((url.Host() == "redmineup.com" || url.Host().Contains(".redmineup.com")) && url.GetString().Contains("/helpdesk_widget/widget.js")) // chat
-       || ((url.Host() == "ter.sncf.com" || url.Host().Contains(".ter.sncf.com")) && url.GetString().Contains("snap.snapcall.io")) // chat
-       || ((url.Host() == "website-bereinigung.de" || url.Host().Contains(".website-bereinigung.de")) && url.GetString().Contains("chat.website-bereinigung.de/resource.php")) // chat
-       || ((url.Host() == "muziker.nl" || url.Host().Contains(".muziker.nl")) && url.GetString().Contains("support.muziker.com/scripts/track.js")) // chat
-       || ((url.Host() == "digistar.vn" || url.Host().Contains(".digistar.vn")) && url.GetString().Contains("/crm/site_button")) // chat
-       || ((url.Host() == "analog.com" || url.Host().Contains(".analog.com")) && url.GetString().Contains("custom-content-collection")) // chat
-       || url.GetString().Contains("ssl.heureka.cz/direct/i/gjs.php") // rating
-       || url.GetString().Contains("opineo.pl/shop/slider.js") // rating
-       || url.GetString().Contains("https://static.arukereso.hu/widget/presenter.js") // rating
-       || url.GetString().Contains("cpx.smind.si/Log/") // rating
-       || url.GetString().Contains("widget.trustpilot.com") // rating
-       || url.GetString().Contains("dash.reviews.co.uk/widget/float.js") // rating
-       || url.GetString().Contains("dashboard.webwinkelkeur.nl/webshops/sidebar.js") // rating
-       || url.GetString().Contains("staticw2.yotpo.com") // rating
-       || url.GetString().Contains("cdn.trustami.com/widgetapi") // rating
-       || url.GetString().Contains("cdn.ywxi.net/js/") // rating
-       || url.GetString().Contains("monaviscompte.fr/widget") // rating
-       || url.GetString().Contains("nsg.symantec.com/Web/Seal/") // rating
-       || url.GetString().Contains("widget.reviews.co.uk/rich-snippet-reviews-widgets/dist.js") // rating
-       || url.GetString().Contains("static.pazaruvaj.com/widget") // rating
-       || url.GetString().Contains("avis-verifies.com/js/widget") // rating
-       || url.GetString().Contains("cdn.p-n.io/pushly") // push
-       || url.GetString().Contains("app3.emlgrid.com/static/sm.js") // push
-       || url.GetString().Contains("webpush-desktop.chunk.js") // push
-       || url.GetString().Contains("push4site.com/Static/Script/") // push
-       || url.GetString().Contains("cdn.ghostmonitor.com") // push
-       || url.GetString().Contains("notify.hindustantimes.com") // push
-       || url.GetString().Contains("webpush.interia.pl") // push
-       || url.GetString().Contains("cdn.izooto.com/scripts/") // push
-       || url.GetString().Contains("js.pusher.com/") // push
-       || url.GetString().Contains("push-ad.com/integration.php") // push
-       || url.GetString().Contains("cdn.pushassist.com/account/assets/") // push
-       || url.GetString().Contains("gadgets.ndtv.com/static/desktop/js/notification_popup-min.js") // push
-       || url.GetString().Contains("pusherism.com") // push
-       || url.GetString().Contains("pushnest.com") // push
-       || url.GetString().Contains("getpushmonkey.com/sdk/config") // push
-       || url.GetString().Contains("cdn.onesignal.com/sdks/OneSignalSDK.js") // push
-       || url.GetString().Contains("pushpushgo.com/js") // push
-       || url.GetString().Contains("cdn.sendpulse.com") // push
-       || url.GetString().Contains("salesmanago.pl/static/sm.js") // push
-       || url.GetString().Contains("cdn.pushcrew.com") // push
-       || url.GetString().Contains("/streamlined-push-plugin.production.min.js") // push
-       || url.GetString().Contains("app.push-ad.com") // push
-       || url.GetString().Contains("/pushnotification/service-worker-script.js") // push
-       || url.GetString().Contains("/sp-push-worker.js") // push
-       || url.GetString().Contains("95p5qep4aq.com") // push
-       || url.GetString().Contains("snrcdn.net/sdk/") // push
-       || url.GetString().Contains("via.batch.com") // push
-       || url.GetString().Contains("wonderpush.com/sdk/") // push
-       || url.GetString().Contains("clientcdn.pushengage.com") // push
-       || url.GetString().Contains("web-sdk.urbanairship.com/notify/") // push
-       || url.GetString().Contains("api.sociaplus.com") // push
-       || url.GetString().Contains("/plugins/tmx-push/") // push
-       || url.GetString().Contains("/firebase-messaging.js") // push
-       || url.GetString().Contains("pushno.com") // push
-       || url.GetString().Contains("pushwhy.com") // push
-       || url.GetString().Contains("pushame.com") // push
-       || url.GetString().Contains("voirfilms.ws/sw.js") // push
-       || url.GetString().Contains("siteswithcontent.com/js/push") // push
-       || url.GetString().Contains("cdn.moengage.com/webpush") // push
-       || url.GetString().Contains("brandflow.net/static/general/push-init-code.js") // push
-       || url.GetString().Contains("static.cleverpush.com/channel/loader") // push
-       || url.GetString().Contains("static.getback.ch/clients") // push
-       || url.GetString().Contains("/PushNotifications.") // push
-       || url.GetString().Contains("cdn.pushowl.com/sdks") // push
-       || url.GetString().Contains("accengage.net/pushweb/") // push
-       || url.GetString().Contains("cdn.foxpush.net/sdk/foxpush_SDK") // push
-       || url.GetString().Contains("js.appboycdn.com/web-sdk/") // push
-       || url.GetString().Contains("cdn.taboola.com/libtrc/tmg-network/loader.js") // push
-       || url.GetString().Contains("/js/push_subscription.js") // push
-       || url.GetString().Contains("pushwoosh.com/webpush") // push
-       || url.GetString().Contains("push_service-worker.js") // push
-       || url.GetString().Contains("0_ghpush_client.js") // push
-       || url.GetString().Contains("pastoupt.com/ntfc.php") // push
-       || url.GetString().Contains("pushsar.com/ntfc.php") // push
-       || url.GetString().Contains("sdk.jeeng.com") // push
-       || url.GetString().Contains("gstatic.com/firebasejs/") // push
-       || url.GetString().Contains("d3bo67muzbfgtl.cloudfront.net/edrone") // push
-       || ((url.Host() == "pinterest.com" || url.Host().Contains(".pinterest.com")) && url.GetString().Contains("/sw.js")) // push
-       || ((url.Host() == "spartanien.de" || url.Host().Contains(".spartanien.de")) && url.GetString().Contains("/public/spartanien/js/sw_handler")) // push
-       || ((url.Host() == "rt.com" || url.Host().Contains(".rt.com")) && url.GetString().Contains("/pushes/notification.js")) // push
-       || ((url.Host() == "mitula.pt" || url.Host().Contains(".mitula.pt")) && url.GetString().Contains("/js/subscriber")) // push
-       || ((url.Host() == "alibaba.com" || url.Host().Contains(".alibaba.com")) && url.GetString().Contains("/firebase.js")) // push
-       || ((url.Host() == "1337x.is" || url.Host().Contains(".1337x.is")) && url.GetString().Contains("/sw.js")) // push
-       || ((url.Host() == "1337x.to" || url.Host().Contains(".1337x.to")) && url.GetString().Contains("/sw.js")) // push
-       || ((url.Host() == "ndtv.com" || url.Host().Contains(".ndtv.com")) && url.GetString().Contains("push-main.js")) // push
-       || ((url.Host() == "hardwarezone.com.sg" || url.Host().Contains(".hardwarezone.com.sg")) && url.GetString().Contains("/js/adNotice.js")) // push
-       || ((url.Host() == "tut.by" || url.Host().Contains(".tut.by")) && url.GetString().Contains("/push/")) // push
-       || ((url.Host() == "azoresgetaways.com" || url.Host().Contains(".azoresgetaways.com")) && url.GetString().Contains("/firebase.min.js")) // push
-       || ((url.Host() == "hoerbuch.us" || url.Host().Contains(".hoerbuch.us")) && url.GetString().Contains("client-.js")) // push
-       || url.GetString().Contains("/geoPosition.min.js") // location
-       || url.GetString().Contains("stat.profession.hu/static/js/geoPosition.js") // location
-       || url.GetString().Contains("nero.live/tags/mwa.min.js") // location
-       || url.GetString().Contains("z.moatads.com") // location
-       || url.GetString().Contains("wonderpush.com/sdk/") // location
-       || url.GetString().Contains("abs.proxistore.com") // location
-       || url.GetString().Contains("cdn.hexago.io/tag/js/hexago.min.js") // location
-       || url.GetString().Contains("/typo3temp/compressor/geoloc-") // location
-       || url.GetString().Contains("/wp-content/plugins/strathcom-personalization/") // location
-       || url.GetString().Contains("/web/modules/gps_location.js") // location
-       || url.GetString().Contains("/lib/geoPosition/geoPosition.js") // location
-       || ((url.Host() == "byggmax.no" || url.Host().Contains(".byggmax.no")) && url.GetString().Contains("/Byggmax_Geolocation/js/closest-store-selector.js")) // location
-       || ((url.Host() == "dhl.de" || url.Host().Contains(".dhl.de")) && url.GetString().Contains("/clientlibs/foundation/personalization/")) // location
-       || ((url.Host() == "sat24.com" || url.Host().Contains(".sat24.com")) && url.GetString().Contains("/sat24mylocation.")) // location
-       || ((url.Host() == "mcdonalds.ru" || url.Host().Contains(".mcdonalds.ru")) && url.GetString().Contains("api-maps.yandex.ru")) // location
-       || ((url.Host() == "magniflex.cz" || url.Host().Contains(".magniflex.cz")) && url.GetString().Contains("nearest-place.js")) // location
-       || ((url.Host() == "intesasanpaolo.com" || url.Host().Contains(".intesasanpaolo.com")) && url.GetString().Contains("nearestFilialeService.js")) // location
-       || ((url.Host() == "reseau-canope.fr" || url.Host().Contains(".reseau-canope.fr")) && url.GetString().Contains("/atelier.min.js")) // location
-       || url.GetString().Contains("advinapps.com/ads-async.js") // app
-       || url.GetString().Contains("cdn.branch.io/branch-latest.min.js") // app
-       || url.GetString().Contains("browser-update.org/update.show.min.js") // app
-       || url.GetString().Contains("js.convertflow.co/production/websites") // app
-       || ((url.Host() == "mosalingua.com" || url.Host().Contains(".mosalingua.com")) && url.GetString().Contains("/jquery.bxSlider.min.js")) // app
-       || ((url.Host() == "vontobel.com" || url.Host().Contains(".vontobel.com")) && url.GetString().Contains("NotificationDisclaimerControl.js")) // app
-       || ((url.Host() == "designtaxi.com" || url.Host().Contains(".designtaxi.com")) && url.GetString().Contains("fancy-bar.js")) // app
-       || url.GetString().Contains("translate.googleapis.com/element/TE_") // translation
-       || url.GetString().Contains("/wp-content/plugins/google-language-translator/") // translation
-       || url.GetString().Contains("/back-to-top.js") // top
-       || url.GetString().Contains("/wp-content/plugins/hms-navigationarrows/") // top
-       || url.GetString().Contains("/scroll-to-top.min.js") // top
-       || url.GetString().Contains("/catchresponsive-scrollup.min.js") // top
-       || url.GetString().Contains("/wp-content/plugins/jcwp-scroll-to-top/") // top
-       || url.GetString().Contains("apps.veedio.it/js/videobox") // video
-       || url.GetString().Contains("/responsive-player/video-feature-sticky.js") // video
-       || url.GetString().Contains("s-pt.ppstatic.pl/p/js/regionalne/plywajace_wideo.js") // video
-       || url.GetString().Contains("/js/compiled/atoms/article/sticky-video.js") // video
-       || url.GetString().Contains("sdk.digitalbees.it/jssdk.js") // video
-       || ((url.Host() == "dailymail.co.uk" || url.Host().Contains(".dailymail.co.uk")) && url.GetString().Contains("mol-adverts.js")) // video
-       || url.GetString().Contains("w.usabilla.com") // signup
-       || url.GetString().Contains("cdn.tinypass.com/api/tinypass.min.js") // subscribe
-       || url.GetString().Contains("tag.rightmessage.com") // subscribe
-       || (url.GetString().Contains("&sw=") && url.GetString().Contains("&sh=") && url.GetString().Contains("&sah=") && url.GetString().Contains("&ww=") && url.GetString().Contains("&wh=") && url.GetString().Contains("&pl="))
-       || url.GetString().Contains("&zone_id=")
-       || url.GetString().Contains("/zone?pub=")
-       || url.GetString().Contains(".php?OAID=")
-       || url.GetString().Contains("/jump/next.php?r=")
-       || url.GetString().Contains("improving.duckduckgo.com")
-       || (url.GetString().Contains("?key=") && url.GetString().Contains("&uuid="))
-       || (url.GetString().Contains("&id=") && url.GetString().Contains("&lm=") && url.GetString().Contains("&ts=") && url.GetString().Contains("&dn="))
-       || (url.GetString().Contains("&id=") && url.GetString().Contains("&dn=") && url.GetString().Contains("&c=") && url.GetString().Contains("&r="))
-       || ((url.Host() == "latimes.com" || url.Host().Contains(".latimes.com")) && url.GetString().Contains("tribdss.com/meter/assets/latarc-reaction")) // subscribe
+       || url.GetString().find("sleeknotestaticcontent.sleeknote.com") != kNotFound // newsletter
+       || url.GetString().find("js.driftt.com/include/") != kNotFound // newsletter
+       || url.GetString().find("assets.ubembed.com/universalscript/") != kNotFound // newsletter
+       || url.GetString().find("lightboxcdn.com/vendor/") != kNotFound // newsletter
+       || url.GetString().find("mailocator.net/_/") != kNotFound // newsletter
+       || url.GetString().find("cdn1.pdmntn.com") != kNotFound // newsletter
+       || url.GetString().find("static.mailerlite.com/js") != kNotFound // newsletter
+       || url.GetString().find("pmdstatic.net/bundle.php") != kNotFound // newsletter
+       || url.GetString().find("front.optimonk.com/public/") != kNotFound // newsletter
+       || url.GetString().find("/wp-content/plugins/newsletter-leads") != kNotFound // newsletter
+       || url.GetString().find("downloads.mailchimp.com/js/signup-forms") != kNotFound // newsletter
+       || url.GetString().find("conduit.mailchimpapp.com/js/stores") != kNotFound // newsletter
+       || url.GetString().find("a.optmnstr.com/app/js/") != kNotFound // newsletter
+       || url.GetString().find("getsocial.io/client/") != kNotFound // newsletter
+       || url.GetString().find("static.ctctcdn.com/js/signup-form-widget") != kNotFound // newsletter
+       || url.GetString().find("cdn.justuno.com/mwgt") != kNotFound // newsletter
+       || url.GetString().find("a.mailmunch.co/app/") != kNotFound // newsletter
+       || url.GetString().find("/newsletterPopup.js") != kNotFound // newsletter
+       || url.GetString().find("/pmgnews/overlay/newsletter") != kNotFound // newsletter
+       || url.GetString().find("dotmailer-surveys.com/scripts/survey.js") != kNotFound // newsletter
+       || url.GetString().find("yieldify.com/yieldify/code.js") != kNotFound // newsletter
+       || url.GetString().find("widget.privy.com/assets/widget.js") != kNotFound // newsletter
+       || url.GetString().find("sumo.b-cdn.net") != kNotFound // newsletter
+       || url.GetString().find("chimpstatic.com/mcjs-connected/js/users") != kNotFound // newsletter
+       || url.GetString().find("assets.pcrl.co/js/") != kNotFound // newsletter
+       || url.GetString().find("/wp-content/plugins/email-subscribers/widget/es-widget-page.js") != kNotFound // newsletter
+       || url.GetString().find("youlead.pl/Scripts/Dynamic.js") != kNotFound // newsletter
+       || url.GetString().find("m8.mailplus.nl/genericservice") != kNotFound // newsletter
+       || url.GetString().find("restapi.mailplus.nl/integrationservice") != kNotFound // newsletter
+       || url.GetString().find("snrcdn.net/sdk/") != kNotFound // newsletter
+       || url.GetString().find("static.dynamicyield.com/scripts/") != kNotFound // newsletter
+       || url.GetString().find("static.newsletter2go.com/utils.js") != kNotFound // newsletter
+       || url.GetString().find("/widget/ecNewsletterPopup/") != kNotFound // newsletter
+       || url.GetString().find("a.optmstr.com/app/js/") != kNotFound // newsletter
+       || url.GetString().find("api.autopilothq.com/anywhere/") != kNotFound // newsletter
+       || url.GetString().find("c.salecycle.com/osr/config") != kNotFound // newsletter
+       || url.GetString().find("/wp-content/plugins/thrive-leads/") != kNotFound // newsletter
+       || url.GetString().find("/wp-content/plugins/bloom/") != kNotFound // newsletter
+       || url.GetString().find("js.hsleadflows.net/leadflows.js") != kNotFound // newsletter
+       || url.GetString().find("/clientlib-newsletter.js") != kNotFound // newsletter
+       || url.GetString().find("c.lytics.io/static/pathfora") != kNotFound // newsletter
+       || url.GetString().find("email-signup-form-popup.js") != kNotFound // newsletter
+       || url.GetString().find("netpeak.cloud/source/js") != kNotFound // newsletter
+       || url.GetString().find("bunting.com/call") != kNotFound // newsletter
+       || url.GetString().find("cdn.connectif.cloud/cl1/client-script/") != kNotFound // newsletter
+       || url.GetString().find("/essb-optin-booster.js") != kNotFound // newsletter
+       || url.GetString().find("f.convertkit.com") != kNotFound // newsletter
+       || url.GetString().find("assets.bounceexchange.com/assets/smart-tags") != kNotFound // newsletter
+       || url.GetString().find("api.morningcatch.net") != kNotFound // newsletter
+       || url.GetString().find("shopify.privy.com/widget.js") != kNotFound // newsletter
+       || url.GetString().find("static.klaviyo.com/onsite/js/vendors~signupForms") != kNotFound // newsletter
+       || url.GetString().find("load.sumo.com") != kNotFound // newsletter
+       || url.GetString().find("cdn.listrakbi.com/scripts/script.js") != kNotFound // newsletter
+       || url.GetString().find("/wp-content/plugins/dreamgrow-scroll-triggered-box/") != kNotFound // newsletter
+       || url.GetString().find("d3bo67muzbfgtl.cloudfront.net/edrone") != kNotFound // newsletter
+       || url.GetString().find("/newsletter_modals.min.") != kNotFound // newsletter
+       || ((url.Host() == "m3medical.com" || url.Host().find(".m3medical.com") != kNotFound) && url.GetString().find("s.m3medical.com/popup/popup.production.js") != kNotFound) // newsletter
+       || ((url.Host() == "hessnatur.com" || url.Host().find(".hessnatur.com") != kNotFound) && url.GetString().find("ajax-open-layer?layerID=/nlsublay") != kNotFound) // newsletter
+       || ((url.Host() == "vontobel.com" || url.Host().find(".vontobel.com") != kNotFound) && url.GetString().find("NotificationDisclaimerControl.js") != kNotFound) // newsletter
+       || ((url.Host() == "wanderlust.co.uk" || url.Host().find(".wanderlust.co.uk") != kNotFound) && url.GetString().find("list-builder.js") != kNotFound) // newsletter
+       || ((url.Host() == "webmd.com" || url.Host().find(".webmd.com") != kNotFound) && url.GetString().find("/amd_modules/newsletter-hover") != kNotFound) // newsletter
+       || ((url.Host() == "toysrus.pt" || url.Host().find(".toysrus.pt") != kNotFound) && url.GetString().find("/politica-privacidade/lightbox") != kNotFound) // newsletter
+       || url.GetString().find("nebula-cdn.kampyle.com") != kNotFound // survey
+       || url.GetString().find("turbo.qualaroo.com/c.js") != kNotFound // survey
+       || url.GetString().find("scripts.psyma.com/layer_question.php") != kNotFound // survey
+       || url.GetString().find("w.usabilla.com") != kNotFound // survey
+       || url.GetString().find("static.hotjar.com/c/hotjar") != kNotFound // survey
+       || url.GetString().find("scripts.psyma.com/html/layer/json_question.php") != kNotFound // survey
+       || url.GetString().find("visualwebsiteoptimizer.com/va_survey") != kNotFound // survey
+       || url.GetString().find("gateway.answerscloud.com") != kNotFound // survey
+       || url.GetString().find("st.getsitecontrol.com/main/runtime/") != kNotFound // survey
+       || url.GetString().find("survey.g.doubleclick.net/survey") != kNotFound // survey
+       || url.GetString().find("/opiniac.js") != kNotFound // survey
+       || url.GetString().find("ssl.ceneo.pl/shops/") != kNotFound // survey
+       || url.GetString().find("cloud.netquest.sk/scripts/widget") != kNotFound // survey
+       || url.GetString().find("storage.googleapis.com/outfox/ocs/surveys/") != kNotFound // survey
+       || url.GetString().find("kameleoon.eu/kameleoon.js") != kNotFound // survey
+       || url.GetString().find("invitation.opinionbar.com/wit/popups") != kNotFound // survey
+       || url.GetString().find("neads.delivery/opinion-seed-embed.js") != kNotFound // survey
+       || url.GetString().find("collect.mopinion.com/assets/surveys/") != kNotFound // survey
+       || url.GetString().find("/runtimejs/dist/survey/js/survey.js") != kNotFound // survey
+       || url.GetString().find("surveygizmobeacon.s3.amazonaws.com/beaconconfigs/") != kNotFound // survey
+       || url.GetString().find("cpx.smind.hr/Log/LogData") != kNotFound // survey
+       || url.GetString().find("widget.surveymonkey.com/collect") != kNotFound // survey
+       || url.GetString().find("cdn.feedbackify.com/f.js") != kNotFound // survey
+       || url.GetString().find("invitation.opinionbar.com/popups") != kNotFound // survey
+       || url.GetString().find("/bundles/Scripts/OpinionLab.js") != kNotFound // survey
+       || url.GetString().find("survey.nuggad.net/c/layer-html") != kNotFound // survey
+       || url.GetString().find("ips-invite.iperceptions.com/invitations") != kNotFound // survey
+       || url.GetString().find("/oo_engine.min.js") != kNotFound // survey
+       || url.GetString().find("userzoom.com/feedback") != kNotFound // survey
+       || url.GetString().find("invite.leanlab.co/invite/invite.js") != kNotFound // survey
+       || url.GetString().find("userreport.com/newsquest/launcher.js") != kNotFound // survey
+       || url.GetString().find("siteintercept.qualtrics.com") != kNotFound // survey
+       || ((url.Host() == "lenovo.com" || url.Host().find(".lenovo.com") != kNotFound) && url.GetString().find("/vendor/opinionlab/") != kNotFound) // survey
+       || url.GetString().find("widget.manychat.com") != kNotFound // chat
+       || url.GetString().find("vivocha.com/a/") != kNotFound // chat
+       || url.GetString().find("altocloud-sdk.com/ac.js") != kNotFound // chat
+       || url.GetString().find("cdn.datahub.sempro.ai") != kNotFound // chat
+       || url.GetString().find("whatshelp.io/widget-send-button") != kNotFound // chat
+       || url.GetString().find("smartsuppchat.com/loader.js") != kNotFound // chat
+       || url.GetString().find("chat.wmy.io/widget") != kNotFound // chat
+       || url.GetString().find("crdx-feedback.appspot.com") != kNotFound // chat
+       || url.GetString().find("widget.whisbi.com") != kNotFound // chat
+       || url.GetString().find("mylivechat.com/chatinline") != kNotFound // chat
+       || url.GetString().find("static.zdassets.com/web_widget/") != kNotFound // chat
+       || url.GetString().find("cdn-widget.callpage.io") != kNotFound // chat
+       || url.GetString().find("/wp-content/plugins/makleraccess/assets/js/chat.") != kNotFound // chat
+       || url.GetString().find("widget.replain.cc/dist/client.js") != kNotFound // chat
+       || url.GetString().find("image.providesupport.com") != kNotFound // chat
+       || url.GetString().find("tinka.t-mobile.at") != kNotFound // chat
+       || url.GetString().find("userlike-cdn-widgets.s3-eu-west-1.amazonaws.com") != kNotFound // chat
+       || url.GetString().find("static.helloumi.com/umiwebcha") != kNotFound // chat
+       || url.GetString().find("embed.tawk.to") != kNotFound // chat
+       || url.GetString().find("widget.uservoice.com") != kNotFound // chat
+       || url.GetString().find("static.olark.com/jsclient") != kNotFound // chat
+       || url.GetString().find("xfbml.customerchat.js") != kNotFound // chat
+       || url.GetString().find("v2.zopim.com") != kNotFound // chat
+       || url.GetString().find("widget.intercom.io/widget") != kNotFound // chat
+       || url.GetString().find("/lz/server.php") != kNotFound // chat
+       || url.GetString().find("cdn.livechatinc.com/tracking.js") != kNotFound // chat
+       || url.GetString().find("widgets.trustedshops.com") != kNotFound // chat
+       || url.GetString().find("comm100.com/chatserver") != kNotFound // chat
+       || url.GetString().find("salesiq.zoho.com/widget") != kNotFound // chat
+       || url.GetString().find("www.czater.pl/assets/modules/chat/js/chat.js") != kNotFound // chat
+       || url.GetString().find("node.unifiedfactory.com") != kNotFound // chat
+       || url.GetString().find("cdn.kustomerapp.com/cw") != kNotFound // chat
+       || url.GetString().find("f01.inbenta.com") != kNotFound // chat
+       || url.GetString().find("static.classistatic.de/oplab/oo-v") != kNotFound // chat
+       || url.GetString().find("lc.iadvize.com/js/dist/livechat.js") != kNotFound // chat
+       || url.GetString().find("chatboxes.doyoudreamup.com/Prod/") != kNotFound // chat
+       || url.GetString().find("chat.kundo.se/chat/") != kNotFound // chat
+       || url.GetString().find(".vo.msecnd.net/ius-") != kNotFound // chat
+       || url.GetString().find("robincontentdesktop.blob.core.windows.net/external/robin/") != kNotFound // chat
+       || url.GetString().find("code.jivosite.com") != kNotFound // chat
+       || url.GetString().find("widgets.mango-office.ru") != kNotFound // chat
+       || url.GetString().find("firebaseapp.com/cfc/chat.js") != kNotFound // chat
+       || url.GetString().find("static-ssl.kundo.se/embed.js") != kNotFound // chat
+       || url.GetString().find("lc.iadvize.com/iadvize.js") != kNotFound // chat
+       || url.GetString().find("s.acquire.io") != kNotFound // chat
+       || url.GetString().find("assets.livecall.io/assets/livecall-widget.js") != kNotFound // chat
+       || url.GetString().find("/chatlio/chatlio.js") != kNotFound // chat
+       || url.GetString().find("app.purechat.com/VisitorWidget") != kNotFound // chat
+       || url.GetString().find("widget.customerly.io/widget") != kNotFound // chat
+       || url.GetString().find("limetalk.com/js/widget.js") != kNotFound // chat
+       || url.GetString().find("code.snapengage.com/js") != kNotFound // chat
+       || url.GetString().find("chatbot.api.nn-group.com") != kNotFound // chat
+       || url.GetString().find("wchat.freshchat.com") != kNotFound // chat
+       || url.GetString().find("lpcdn.lpsnmedia.net/le_re/") != kNotFound // chat
+       || url.GetString().find("static.userback.io/widget") != kNotFound // chat
+       || url.GetString().find("track.freecallinc.com/freecall.js") != kNotFound // chat
+       || url.GetString().find("addthis.com/static/layers") != kNotFound // chat
+       || url.GetString().find("asset.gomoxie.solutions/concierge/synnex/client/") != kNotFound // chat
+       || url.GetString().find("gateway.foresee.com/code/") != kNotFound // chat
+       || url.GetString().find("tbcdnwidgetsprod.azureedge.net/widget/") != kNotFound // chat
+       || url.GetString().find("/onlinechat/js_chat/chat_functions.js") != kNotFound // chat
+       || url.GetString().find("/onlinechat/chat_live_interface.php") != kNotFound // chat
+       || url.GetString().find("app.five9.com/consoles/SocialWidget/") != kNotFound // chat
+       || url.GetString().find("dragoman.com/livechat/") != kNotFound // chat
+       || url.GetString().find("js.usemessages.com/conversations-embed.js") != kNotFound // chat
+       || url.GetString().find(".tidiochat.com") != kNotFound // chat
+       || url.GetString().find("cdn.chatio-static.com/widget/") != kNotFound // chat
+       || url.GetString().find("smilee.io/assets/javascripts/cobrowse.js") != kNotFound // chat
+       || url.GetString().find("/javascript/livechat.js") != kNotFound // chat
+       || url.GetString().find("vmss.boldchat.com/aid/") != kNotFound // chat
+       || url.GetString().find("cdn.elev.io/sdk/bootloader/v4/elevio-bootloader.js") != kNotFound // chat
+       || url.GetString().find("service.force.com/embeddedservice/") != kNotFound // chat
+       || url.GetString().find("my.salesforce.com/embeddedservice/") != kNotFound // chat
+       || url.GetString().find("sidecar.gitter.im/dist/") != kNotFound // chat
+       || url.GetString().find("client.crisp.chat") != kNotFound // chat
+       || url.GetString().find("snapengage.com/cdn/js/") != kNotFound // chat
+       || url.GetString().find("static.goqubit.com/smartserve") != kNotFound // chat
+       || url.GetString().find("/jquery.livehelp.js") != kNotFound // chat
+       || url.GetString().find("config.gorgias.io") != kNotFound // chat
+       || url.GetString().find("chatserver.comm100.com") != kNotFound // chat
+       || url.GetString().find("sb.monetate.net/img/") != kNotFound // chat
+       || url.GetString().find("realperson.de/system/scripts/loadchatmodul.js") != kNotFound // chat
+       || url.GetString().find("beacon-v2.helpscout.net") != kNotFound // chat
+       || url.GetString().find("wm-livechat-prod-dot-watermelonmessenger.appspot.com") != kNotFound // chat
+       || url.GetString().find("widget.destygo.com/destygo-webchat.js") != kNotFound // chat
+       || url.GetString().find("assets.freshservice.com/widget") != kNotFound // chat
+       || url.GetString().find("calendly.com/assets/external/widget.js") != kNotFound // chat
+       || url.GetString().find("/uisdk/botchat.js") != kNotFound // chat
+       || url.GetString().find("chat-widget.thulium.com/app/chat-loader.js") != kNotFound // chat
+       || url.GetString().find("assets.kayako.com/messenger") != kNotFound // chat
+       || url.GetString().find("static.landbot.io/landbot-widget") != kNotFound // chat
+       || url.GetString().find("projects.elitechnology.com/jsprojects/pggm/client") != kNotFound // chat
+       || url.GetString().find("humany.net/default/embed.js") != kNotFound // chat
+       || url.GetString().find("/js/common/tokywoky-") != kNotFound // chat
+       || url.GetString().find("widget.dixa.io/assets/scripts") != kNotFound // chat
+       || url.GetString().find("support.qualityunit.com/scripts/button.php") != kNotFound // chat
+       || url.GetString().find("/kapturesupport.nojquery.min.js") != kNotFound // chat
+       || url.GetString().find("/chat-widget/clientLibs.min.") != kNotFound // chat
+       || url.GetString().find("call.chatra.io/chatra.js") != kNotFound // chat
+       || url.GetString().find("api.asksid.ai/akzo-webchat") != kNotFound // chat
+       || url.GetString().find("/js/chatPanel.js") != kNotFound // chat
+       || url.GetString().find("videocall.te-ex.ru/js/richcall.widget.js") != kNotFound // chat
+       || url.GetString().find("chatbot.inbenta.com") != kNotFound // chat
+       || url.GetString().find("wm-livechat-2-prod-dot-watermelonmessenger.appspot.com") != kNotFound // chat
+       || url.GetString().find("static.triptease.io/client-integrations") != kNotFound // chat
+       || url.GetString().find("freshdesk.com/widget/freshwidget.js") != kNotFound // chat
+       || url.GetString().find("/livehelperchat-master/lhc_web/") != kNotFound // chat
+       || url.GetString().find("verbox.ru/support/support.js") != kNotFound // chat
+       || url.GetString().find("storage.googleapis.com/livezhat") != kNotFound // chat
+       || url.GetString().find("subiz.com/static/js/app.js") != kNotFound // chat
+       || url.GetString().find("w.usabilla.com") != kNotFound // chat
+       || url.GetString().find("cdn.rlets.com/capture_configs") != kNotFound // chat
+       || url.GetString().find("reachlocallivechat.com/scripts/dyns.js") != kNotFound // chat
+       || url.GetString().find("webchat.big-box.net/chat") != kNotFound // chat
+       || url.GetString().find("cdn.gubagoo.io/toolbars") != kNotFound // chat
+       || url.GetString().find("userreport.com/userreport.js") != kNotFound // chat
+       || url.GetString().find("widget.alphablues.com/widget/alphachat.js") != kNotFound // chat
+       || url.GetString().find("inbenta.com/assets/js/inbenta") != kNotFound // chat
+       || url.GetString().find("sdk.inbenta.io/chatbot") != kNotFound // chat
+       || url.GetString().find("liveagent.se/scripts/track.js") != kNotFound // chat
+       || url.GetString().find("/NetworkContacts.AskMeSEM.WebChat/") != kNotFound // chat
+       || url.GetString().find("googleapis.com/snapengage-eu/js") != kNotFound // chat
+       || url.GetString().find("messenger.ngageics.com") != kNotFound // chat
+       || url.GetString().find("justanswer.com/js/ja-gadget-virtual-assistant") != kNotFound // chat
+       || url.GetString().find("par.salesforceliveagent.com") != kNotFound // chat
+       || ((url.Host() == "plaisio.gr" || url.Host().find(".plaisio.gr") != kNotFound) && url.GetString().find("scripts/pls.chat") != kNotFound) // chat
+       || ((url.Host() == "sainsburysbank.co.uk" || url.Host().find(".sainsburysbank.co.uk") != kNotFound) && url.GetString().find("sa_emb/va.min.js") != kNotFound) // chat
+       || ((url.Host() == "vocabulix.com" || url.Host().find(".vocabulix.com") != kNotFound) && url.GetString().find("/contact-us.js") != kNotFound) // chat
+       || ((url.Host() == "ibm.com" || url.Host().find(".ibm.com") != kNotFound) && url.GetString().find("/cm-app/latest/cm-app.min.js") != kNotFound) // chat
+       || ((url.Host() == "ibm.com" || url.Host().find(".ibm.com") != kNotFound) && url.GetString().find("/common/digitaladvisor/cm-app/") != kNotFound) // chat
+       || ((url.Host() == "redmineup.com" || url.Host().find(".redmineup.com") != kNotFound) && url.GetString().find("/helpdesk_widget/widget.js") != kNotFound) // chat
+       || ((url.Host() == "ter.sncf.com" || url.Host().find(".ter.sncf.com") != kNotFound) && url.GetString().find("snap.snapcall.io") != kNotFound) // chat
+       || ((url.Host() == "website-bereinigung.de" || url.Host().find(".website-bereinigung.de") != kNotFound) && url.GetString().find("chat.website-bereinigung.de/resource.php") != kNotFound) // chat
+       || ((url.Host() == "muziker.nl" || url.Host().find(".muziker.nl") != kNotFound) && url.GetString().find("support.muziker.com/scripts/track.js") != kNotFound) // chat
+       || ((url.Host() == "digistar.vn" || url.Host().find(".digistar.vn") != kNotFound) && url.GetString().find("/crm/site_button") != kNotFound) // chat
+       || ((url.Host() == "analog.com" || url.Host().find(".analog.com") != kNotFound) && url.GetString().find("custom-content-collection") != kNotFound) // chat
+       || url.GetString().find("ssl.heureka.cz/direct/i/gjs.php") != kNotFound // rating
+       || url.GetString().find("opineo.pl/shop/slider.js") != kNotFound // rating
+       || url.GetString().find("https://static.arukereso.hu/widget/presenter.js") != kNotFound // rating
+       || url.GetString().find("cpx.smind.si/Log/") != kNotFound // rating
+       || url.GetString().find("widget.trustpilot.com") != kNotFound // rating
+       || url.GetString().find("dash.reviews.co.uk/widget/float.js") != kNotFound // rating
+       || url.GetString().find("dashboard.webwinkelkeur.nl/webshops/sidebar.js") != kNotFound // rating
+       || url.GetString().find("staticw2.yotpo.com") != kNotFound // rating
+       || url.GetString().find("cdn.trustami.com/widgetapi") != kNotFound // rating
+       || url.GetString().find("cdn.ywxi.net/js/") != kNotFound // rating
+       || url.GetString().find("monaviscompte.fr/widget") != kNotFound // rating
+       || url.GetString().find("nsg.symantec.com/Web/Seal/") != kNotFound // rating
+       || url.GetString().find("widget.reviews.co.uk/rich-snippet-reviews-widgets/dist.js") != kNotFound // rating
+       || url.GetString().find("static.pazaruvaj.com/widget") != kNotFound // rating
+       || url.GetString().find("avis-verifies.com/js/widget") != kNotFound // rating
+       || url.GetString().find("cdn.p-n.io/pushly") != kNotFound // push
+       || url.GetString().find("app3.emlgrid.com/static/sm.js") != kNotFound // push
+       || url.GetString().find("webpush-desktop.chunk.js") != kNotFound // push
+       || url.GetString().find("push4site.com/Static/Script/") != kNotFound // push
+       || url.GetString().find("cdn.ghostmonitor.com") != kNotFound // push
+       || url.GetString().find("notify.hindustantimes.com") != kNotFound // push
+       || url.GetString().find("webpush.interia.pl") != kNotFound // push
+       || url.GetString().find("cdn.izooto.com/scripts/") != kNotFound // push
+       || url.GetString().find("js.pusher.com/") != kNotFound // push
+       || url.GetString().find("push-ad.com/integration.php") != kNotFound // push
+       || url.GetString().find("cdn.pushassist.com/account/assets/") != kNotFound // push
+       || url.GetString().find("gadgets.ndtv.com/static/desktop/js/notification_popup-min.js") != kNotFound // push
+       || url.GetString().find("pusherism.com") != kNotFound // push
+       || url.GetString().find("pushnest.com") != kNotFound // push
+       || url.GetString().find("getpushmonkey.com/sdk/config") != kNotFound // push
+       || url.GetString().find("cdn.onesignal.com/sdks/OneSignalSDK.js") != kNotFound // push
+       || url.GetString().find("pushpushgo.com/js") != kNotFound // push
+       || url.GetString().find("cdn.sendpulse.com") != kNotFound // push
+       || url.GetString().find("salesmanago.pl/static/sm.js") != kNotFound // push
+       || url.GetString().find("cdn.pushcrew.com") != kNotFound // push
+       || url.GetString().find("/streamlined-push-plugin.production.min.js") != kNotFound // push
+       || url.GetString().find("app.push-ad.com") != kNotFound // push
+       || url.GetString().find("/pushnotification/service-worker-script.js") != kNotFound // push
+       || url.GetString().find("/sp-push-worker.js") != kNotFound // push
+       || url.GetString().find("95p5qep4aq.com") != kNotFound // push
+       || url.GetString().find("snrcdn.net/sdk/") != kNotFound // push
+       || url.GetString().find("via.batch.com") != kNotFound // push
+       || url.GetString().find("wonderpush.com/sdk/") != kNotFound // push
+       || url.GetString().find("clientcdn.pushengage.com") != kNotFound // push
+       || url.GetString().find("web-sdk.urbanairship.com/notify/") != kNotFound // push
+       || url.GetString().find("api.sociaplus.com") != kNotFound // push
+       || url.GetString().find("/plugins/tmx-push/") != kNotFound // push
+       || url.GetString().find("/firebase-messaging.js") != kNotFound // push
+       || url.GetString().find("pushno.com") != kNotFound // push
+       || url.GetString().find("pushwhy.com") != kNotFound // push
+       || url.GetString().find("pushame.com") != kNotFound // push
+       || url.GetString().find("voirfilms.ws/sw.js") != kNotFound // push
+       || url.GetString().find("siteswithcontent.com/js/push") != kNotFound // push
+       || url.GetString().find("cdn.moengage.com/webpush") != kNotFound // push
+       || url.GetString().find("brandflow.net/static/general/push-init-code.js") != kNotFound // push
+       || url.GetString().find("static.cleverpush.com/channel/loader") != kNotFound // push
+       || url.GetString().find("static.getback.ch/clients") != kNotFound // push
+       || url.GetString().find("/PushNotifications.") != kNotFound // push
+       || url.GetString().find("cdn.pushowl.com/sdks") != kNotFound // push
+       || url.GetString().find("accengage.net/pushweb/") != kNotFound // push
+       || url.GetString().find("cdn.foxpush.net/sdk/foxpush_SDK") != kNotFound // push
+       || url.GetString().find("js.appboycdn.com/web-sdk/") != kNotFound // push
+       || url.GetString().find("cdn.taboola.com/libtrc/tmg-network/loader.js") != kNotFound // push
+       || url.GetString().find("/js/push_subscription.js") != kNotFound // push
+       || url.GetString().find("pushwoosh.com/webpush") != kNotFound // push
+       || url.GetString().find("push_service-worker.js") != kNotFound // push
+       || url.GetString().find("0_ghpush_client.js") != kNotFound // push
+       || url.GetString().find("pastoupt.com/ntfc.php") != kNotFound // push
+       || url.GetString().find("pushsar.com/ntfc.php") != kNotFound // push
+       || url.GetString().find("sdk.jeeng.com") != kNotFound // push
+       || url.GetString().find("gstatic.com/firebasejs/") != kNotFound // push
+       || url.GetString().find("d3bo67muzbfgtl.cloudfront.net/edrone") != kNotFound // push
+       || ((url.Host() == "pinterest.com" || url.Host().find(".pinterest.com") != kNotFound) && url.GetString().find("/sw.js") != kNotFound) // push
+       || ((url.Host() == "spartanien.de" || url.Host().find(".spartanien.de") != kNotFound) && url.GetString().find("/public/spartanien/js/sw_handler") != kNotFound) // push
+       || ((url.Host() == "rt.com" || url.Host().find(".rt.com") != kNotFound) && url.GetString().find("/pushes/notification.js") != kNotFound) // push
+       || ((url.Host() == "mitula.pt" || url.Host().find(".mitula.pt") != kNotFound) && url.GetString().find("/js/subscriber") != kNotFound) // push
+       || ((url.Host() == "alibaba.com" || url.Host().find(".alibaba.com") != kNotFound) && url.GetString().find("/firebase.js") != kNotFound) // push
+       || ((url.Host() == "1337x.is" || url.Host().find(".1337x.is") != kNotFound) && url.GetString().find("/sw.js") != kNotFound) // push
+       || ((url.Host() == "1337x.to" || url.Host().find(".1337x.to") != kNotFound) && url.GetString().find("/sw.js") != kNotFound) // push
+       || ((url.Host() == "ndtv.com" || url.Host().find(".ndtv.com") != kNotFound) && url.GetString().find("push-main.js") != kNotFound) // push
+       || ((url.Host() == "hardwarezone.com.sg" || url.Host().find(".hardwarezone.com.sg") != kNotFound) && url.GetString().find("/js/adNotice.js") != kNotFound) // push
+       || ((url.Host() == "tut.by" || url.Host().find(".tut.by") != kNotFound) && url.GetString().find("/push/") != kNotFound) // push
+       || ((url.Host() == "azoresgetaways.com" || url.Host().find(".azoresgetaways.com") != kNotFound) && url.GetString().find("/firebase.min.js") != kNotFound) // push
+       || ((url.Host() == "hoerbuch.us" || url.Host().find(".hoerbuch.us") != kNotFound) && url.GetString().find("client-.js") != kNotFound) // push
+       || url.GetString().find("/geoPosition.min.js") != kNotFound // location
+       || url.GetString().find("stat.profession.hu/static/js/geoPosition.js") != kNotFound // location
+       || url.GetString().find("nero.live/tags/mwa.min.js") != kNotFound // location
+       || url.GetString().find("z.moatads.com") != kNotFound // location
+       || url.GetString().find("wonderpush.com/sdk/") != kNotFound // location
+       || url.GetString().find("abs.proxistore.com") != kNotFound // location
+       || url.GetString().find("cdn.hexago.io/tag/js/hexago.min.js") != kNotFound // location
+       || url.GetString().find("/typo3temp/compressor/geoloc-") != kNotFound // location
+       || url.GetString().find("/wp-content/plugins/strathcom-personalization/") != kNotFound // location
+       || url.GetString().find("/web/modules/gps_location.js") != kNotFound // location
+       || url.GetString().find("/lib/geoPosition/geoPosition.js") != kNotFound // location
+       || ((url.Host() == "byggmax.no" || url.Host().find(".byggmax.no") != kNotFound) && url.GetString().find("/Byggmax_Geolocation/js/closest-store-selector.js") != kNotFound) // location
+       || ((url.Host() == "dhl.de" || url.Host().find(".dhl.de") != kNotFound) && url.GetString().find("/clientlibs/foundation/personalization/") != kNotFound) // location
+       || ((url.Host() == "sat24.com" || url.Host().find(".sat24.com") != kNotFound) && url.GetString().find("/sat24mylocation.") != kNotFound) // location
+       || ((url.Host() == "mcdonalds.ru" || url.Host().find(".mcdonalds.ru") != kNotFound) && url.GetString().find("api-maps.yandex.ru") != kNotFound) // location
+       || ((url.Host() == "magniflex.cz" || url.Host().find(".magniflex.cz") != kNotFound) && url.GetString().find("nearest-place.js") != kNotFound) // location
+       || ((url.Host() == "intesasanpaolo.com" || url.Host().find(".intesasanpaolo.com") != kNotFound) && url.GetString().find("nearestFilialeService.js") != kNotFound) // location
+       || ((url.Host() == "reseau-canope.fr" || url.Host().find(".reseau-canope.fr") != kNotFound) && url.GetString().find("/atelier.min.js") != kNotFound) // location
+       || url.GetString().find("advinapps.com/ads-async.js") != kNotFound // app
+       || url.GetString().find("cdn.branch.io/branch-latest.min.js") != kNotFound // app
+       || url.GetString().find("browser-update.org/update.show.min.js") != kNotFound // app
+       || url.GetString().find("js.convertflow.co/production/websites") != kNotFound // app
+       || ((url.Host() == "mosalingua.com" || url.Host().find(".mosalingua.com") != kNotFound) && url.GetString().find("/jquery.bxSlider.min.js") != kNotFound) // app
+       || ((url.Host() == "vontobel.com" || url.Host().find(".vontobel.com") != kNotFound) && url.GetString().find("NotificationDisclaimerControl.js") != kNotFound) // app
+       || ((url.Host() == "designtaxi.com" || url.Host().find(".designtaxi.com") != kNotFound) && url.GetString().find("fancy-bar.js") != kNotFound) // app
+       || url.GetString().find("translate.googleapis.com/element/TE_") != kNotFound // translation
+       || url.GetString().find("/wp-content/plugins/google-language-translator/") != kNotFound // translation
+       || url.GetString().find("/back-to-top.js") != kNotFound // top
+       || url.GetString().find("/wp-content/plugins/hms-navigationarrows/") != kNotFound // top
+       || url.GetString().find("/scroll-to-top.min.js") != kNotFound // top
+       || url.GetString().find("/catchresponsive-scrollup.min.js") != kNotFound // top
+       || url.GetString().find("/wp-content/plugins/jcwp-scroll-to-top/") != kNotFound // top
+       || url.GetString().find("apps.veedio.it/js/videobox") != kNotFound // video
+       || url.GetString().find("/responsive-player/video-feature-sticky.js") != kNotFound // video
+       || url.GetString().find("s-pt.ppstatic.pl/p/js/regionalne/plywajace_wideo.js") != kNotFound // video
+       || url.GetString().find("/js/compiled/atoms/article/sticky-video.js") != kNotFound // video
+       || url.GetString().find("sdk.digitalbees.it/jssdk.js") != kNotFound // video
+       || ((url.Host() == "dailymail.co.uk" || url.Host().find(".dailymail.co.uk") != kNotFound) && url.GetString().find("mol-adverts.js") != kNotFound) // video
+       || url.GetString().find("w.usabilla.com") != kNotFound // signup
+       || url.GetString().find("cdn.tinypass.com/api/tinypass.min.js") != kNotFound // subscribe
+       || url.GetString().find("tag.rightmessage.com") != kNotFound // subscribe
+       || (url.GetString().find("&sw=") != kNotFound && url.GetString().find("&sh=") != kNotFound && url.GetString().find("&sah=") != kNotFound && url.GetString().find("&ww=") != kNotFound && url.GetString().find("&wh=") != kNotFound && url.GetString().find("&pl=") != kNotFound)
+       || url.GetString().find("&zone_id=") != kNotFound
+       || url.GetString().find("/zone?pub=") != kNotFound
+       || url.GetString().find(".php?OAID=") != kNotFound
+       || url.GetString().find("/jump/next.php?r=") != kNotFound
+       || url.GetString().find("improving.duckduckgo.com") != kNotFound
+       || (url.GetString().find("?key=") != kNotFound && url.GetString().find("&uuid=") != kNotFound)
+       || (url.GetString().find("&id=") != kNotFound && url.GetString().find("&lm=") != kNotFound && url.GetString().find("&ts=") != kNotFound && url.GetString().find("&dn=") != kNotFound)
+       || (url.GetString().find("&id=") != kNotFound && url.GetString().find("&dn=") != kNotFound && url.GetString().find("&c=") != kNotFound && url.GetString().find("&r=") != kNotFound)
+       || ((url.Host() == "latimes.com" || url.Host().find(".latimes.com") != kNotFound) && url.GetString().find("tribdss.com/meter/assets/latarc-reaction") != kNotFound) // subscribe
       )
       {
         return ResourceRequestBlockedReason::kInspector;
@@ -1082,17 +1082,17 @@ BaseFetchContext::CanRequestInternal(
   if (GetSubresourceFilter()) {
     if (!GetSubresourceFilter()->AllowLoad(url, request_destination,
                                            reporting_disposition)) {
-       if (!Url().IsNull() && !Url().Host().IsNull() && (Url().Host().Contains("bild.de")
-           || Url().Host().Contains("postimees.ee")
-           || Url().Host().Contains("grammarly.com")
-           || Url().Host().Contains("espn.com")))
+       if (!Url().IsNull() && !Url().Host().IsNull() && (Url().Host().find("bild.de") != kNotFound
+           || Url().Host().find("postimees.ee") != kNotFound
+           || Url().Host().find("grammarly.com") != kNotFound
+           || Url().Host().find("espn.com") != kNotFound))
           return std::nullopt;
       if (!(url.IsNull()) && !(url.Host().IsNull()) && !(url.Query().IsNull()) && !(url.GetPath()).IsNull() && !(url.GetString().IsNull())) {
-      if (url.Host().Contains("api.ero-advertising.com") && url.GetPath().Contains("get.php"))
+      if (url.Host().find("api.ero-advertising.com") != kNotFound && url.GetPath().find("get.php") != kNotFound)
       {
           return std::nullopt;
       }
-      if (url.Host().Contains("xvideos-cdn.com"))
+      if (url.Host().find("xvideos-cdn.com") != kNotFound)
       {
           return std::nullopt;
       }
