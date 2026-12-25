@@ -1823,6 +1823,16 @@ if (_is_default_toolchain) {
   android_resources("chrome_public_apk_base_module_resources") {
     resource_overlay = true
     sources = [
+      "java/res_chromium_base/mipmap-mdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-mdpi/ic_foreground.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-hdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-hdpi/ic_foreground.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xhdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xhdpi/ic_foreground.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xxhdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xxhdpi/ic_foreground.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xxxhdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xxxhdpi/ic_foreground.png",  # Kiwi launcher icon
       "java/res_chromium_base/drawable/themed_app_icon.xml",
       "java/res_chromium_base/mipmap-hdpi/app_icon.png",
       "java/res_chromium_base/mipmap-hdpi/layered_app_icon.png",

@@ -23,7 +23,6 @@ import java.lang.annotation.RetentionPolicy;
 import android.content.SharedPreferences.Editor;
 
 import org.chromium.base.ContextUtils;
-import org.chromium.chrome.browser.preferences.SharedPreferencesManager;
 import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.base.Log;
 import org.chromium.base.SysUtils;
@@ -228,7 +227,7 @@ public class WebContentsDarkModeController {
         else
           nightModeSettings += "isDarkUi=0";
 
-        SharedPreferencesManager.getInstance().writeStringUnchecked("night_mode_settings", nightModeSettings);
+        ContextUtils.getAppSharedPreferences().edit().putString("night_mode_settings", nightModeSettings).apply();
         Log.i("Kiwi", "SetContentCommandLineFlags - Setting new dark mode settings to [" + nightModeSettings + "]");
     }
 }

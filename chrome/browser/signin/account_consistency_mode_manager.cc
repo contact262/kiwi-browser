@@ -167,7 +167,7 @@ bool AccountConsistencyModeManager::IsDiceEnabledForProfile(Profile* profile) {
   return GetMethodForProfile(profile) == AccountConsistencyMethod::kDice;
 }
 
-#if BUILDFLAG(ENABLE_DICE_SUPPORT) || true
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
 // static
 bool AccountConsistencyModeManager::IsDiceSignInAllowed(
     ProfileAttributesEntry* entry) {
