@@ -637,7 +637,7 @@ std::u16string DownloadUIModel::GetDownloadDomainForDisplay() const {
   return std::u16string();
 }
 
-#if !BUILDFLAG(IS_ANDROID) || true
+#if !BUILDFLAG(IS_ANDROID)
 bool DownloadUIModel::IsCommandEnabled(
     const DownloadCommands* download_commands,
     DownloadCommands::Command command) const {

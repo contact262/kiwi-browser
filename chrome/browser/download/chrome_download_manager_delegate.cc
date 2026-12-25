@@ -781,7 +781,7 @@ void ChromeDownloadManagerDelegate::ShowDownloadDialog(
   download_dialog_bridge_->ShowDialog(
       web_contents ? web_contents->GetTopLevelNativeWindow() : nullptr,
       total_bytes, connection_type, dialog_type, suggested_path, profile_,
-      std::move(callback));
+      std::move(callback), download);
 }
 
 void ChromeDownloadManagerDelegate::SetDownloadDialogBridgeForTesting(
@@ -1787,7 +1787,7 @@ void ChromeDownloadManagerDelegate::RequestConfirmation(
 
   ShowDownloadDialog(
       web_contents, download->GetTotalBytes(), dialog_type, suggested_path,
-      base::BindOnce(&OnDownloadDialogClosed, std::move(callback)));
+      base::BindOnce(&OnDownloadDialogClosed, std::move(callback)), download);
   return;
 
 #else   // BUILDFLAG(IS_ANDROID)
@@ -1926,7 +1926,7 @@ void ChromeDownloadManagerDelegate::GenerateUniqueFileNameDone(
       ShowDownloadDialog(
           web_contents, 0 /* total_bytes */,
           DownloadLocationDialogType::NAME_CONFLICT, target_path,
-          base::BindOnce(&OnDownloadDialogClosed, std::move(callback)), last_download_item_);
+          base::BindOnce(&OnDownloadDialogClosed, std::move(callback)), download);
       return;
     }
 
@@ -2836,7 +2836,8 @@ void ChromeDownloadManagerDelegate::RequestIncognitoSavePackageConfirmationDone(
         web_contents.get(), 0 /* total_bytes */,
         DownloadLocationDialogType::FORCE_PROMPT, mhtml_path,
         base::BindOnce(&OnSavePackageDownloadDialogClosed,
-                       web_contents->GetURL(), std::move(callback)));
+                       web_contents->GetURL(), std::move(callback)),
+        nullptr);
     return;
   }
 

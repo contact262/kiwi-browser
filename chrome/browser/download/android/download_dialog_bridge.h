@@ -17,6 +17,10 @@
 
 class Profile;
 
+namespace download {
+class DownloadItem;
+}  // namespace download
+
 // Contains all the user selection from download dialogs.
 struct DownloadDialogResult {
   DownloadDialogResult();

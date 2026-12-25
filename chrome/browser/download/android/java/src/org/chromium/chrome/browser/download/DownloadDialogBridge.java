@@ -143,7 +143,8 @@ public class DownloadDialogBridge implements DownloadLocationDialogController {
             @ConnectionType int connectionType,
             @DownloadLocationDialogType int dialogType,
             @JniType("std::string") String suggestedPath,
-            Profile profile) {
+            Profile profile,
+            @JniType("std::string") String urlToDownload) {
         mWindowAndroid = windowAndroid;
         mProfile = profile;
         Activity activity = windowAndroid.getActivity().get();

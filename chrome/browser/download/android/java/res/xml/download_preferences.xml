@@ -22,4 +22,8 @@ found in the LICENSE file.
         android:key="auto_open_pdf_enabled"
         android:title="@string/auto_open_pdf_enabled_title"
         android:summaryOff="@string/text_off"/>
+    <org.chromium.components.browser_ui.settings.ChromeSwitchPreference
+        android:key="enable_external_download_manager"
+        android:title="@string/download_preferences_enable_external_download_manager_title"
+        android:summary="@string/download_preferences_enable_external_download_manager_summary" />
 </PreferenceScreen>

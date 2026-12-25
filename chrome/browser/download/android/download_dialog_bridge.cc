@@ -85,7 +85,7 @@ void DownloadDialogBridge::ShowDialog(
       env, java_obj_, native_window->GetJavaObject(),
       static_cast<long>(total_bytes), static_cast<int>(connection_type),
       static_cast<int>(dialog_type), suggested_path.AsUTF8Unsafe(),
-      profile->GetJavaObject());
+      profile->GetJavaObject(), url_to_download);
 }
 
 void DownloadDialogBridge::OnComplete(JNIEnv* env,

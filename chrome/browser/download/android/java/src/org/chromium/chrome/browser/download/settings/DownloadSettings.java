@@ -4,12 +4,25 @@
 
 package org.chromium.chrome.browser.download.settings;
 
+import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
+import android.text.TextUtils;
 import android.os.Bundle;
 
 import androidx.preference.Preference;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+import org.chromium.base.ContextUtils;
 import org.chromium.base.DeviceInfo;
+import org.chromium.base.Log;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
@@ -45,6 +58,7 @@ public class DownloadSettings extends ChromeBaseSettingsFragment
     private ChromeSwitchPreference mLocationPromptEnabledPref;
     private ManagedPreferenceDelegate mLocationPromptEnabledPrefDelegate;
     private ChromeSwitchPreference mAutoOpenPdfEnabledPref;
+    private ChromeSwitchPreference mExternalDownloadManager;
     private final SettableMonotonicObservableSupplier<String> mPageTitle =
             ObservableSuppliers.createMonotonic();
 
@@ -88,6 +102,8 @@ public class DownloadSettings extends ChromeBaseSettingsFragment
             mAutoOpenPdfEnabledPref.setSummaryOn(summary);
         }
 
+        mExternalDownloadManager =
+                (ChromeSwitchPreference) findPreference("enable_external_download_manager");
         if (mExternalDownloadManager != null) {
             mExternalDownloadManager.setOnPreferenceChangeListener(this);
             mExternalDownloadManager.setChecked(ContextUtils.getAppSharedPreferences().getBoolean("enable_external_download_manager", false));
