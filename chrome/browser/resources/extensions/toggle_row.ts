@@ -30,8 +30,8 @@ export class ExtensionsToggleRowElement extends CrLitElement {
     return 'extensions-toggle-row';
   }
 
-  override ready() {
-    super.ready();
+  override connectedCallback() {
+    super.connectedCallback();
     var _incognitoToggle = this;
     if (this.id == 'allow-incognito' && document.location.hash == '#enable_incognito') {
       console.log('Executing Kiwi additions: ' + document.location.hash + ' on element: ' + this.id);

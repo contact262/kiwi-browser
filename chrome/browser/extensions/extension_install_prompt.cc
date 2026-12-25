@@ -325,7 +325,16 @@ void ExtensionInstallPrompt::ShowConfirmation() {
       bool ignored;
       javascript_dialogs::AppModalDialogManager::GetInstance()->RunJavaScriptDialog(
           contents_, contents_->GetPrimaryMainFrame(), content::JAVASCRIPT_DIALOG_TYPE_CONFIRM,
-          prompt_->GetPermissionsAsString(), std::u16string(),
+          [this]() {
+            std::u16string text = prompt_->GetDialogTitle();
+            text += u"\n";
+            text += prompt_->GetPermissionsHeading();
+            for (size_t i = 0; i < prompt_->GetPermissionCount(); ++i) {
+              text += u"\n- ";
+              text += prompt_->GetPermission(i);
+            }
+            return text;
+          }(), std::u16string(),
                    base::BindOnce(&CloseDialogCallbackWrapper::Run, wrapper, false),
                    &ignored);
       return;

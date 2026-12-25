@@ -753,7 +753,6 @@ void ExtensionService::SetReadyAndNotifyListeners() {
 
 void ExtensionService::OnExtensionManagementSettingsChanged() {
   error_controller_->ShowErrorIfNeeded();
-#endif
 
   // Revokes blocked permissions from active_permissions for all extensions.
   ExtensionManagement* settings =
