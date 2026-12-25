@@ -17,7 +17,7 @@
 namespace blink {
 namespace {
 
-const int kMaxSampledPixels = 1000;
+const int kMaxSampledPixels = 5000;
 const int kMaxBlocks = 10;
 const float kMinOpaquePixelPercentageForForeground = 0.2;
 // Color is considered light if its luma is above this threshold.

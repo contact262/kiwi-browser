@@ -19,7 +19,7 @@ namespace blink {
 namespace {
 
 // Default values for dark mode settings.
-const constexpr int kDefaultForegroundBrightnessThreshold = 150;
+const constexpr int kDefaultForegroundBrightnessThreshold = 127;
 const constexpr int kDefaultBackgroundBrightnessThreshold = 205;
 
 template <typename T>

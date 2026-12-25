@@ -21,6 +21,13 @@ struct DarkModeSettings {
   //
   // Warning: This behavior is the opposite of foreground_brightness_threshold!
   int background_brightness_threshold = 0;
+
+  // Kiwi night-mode settings (re-added; upstream removed these fields
+  // after Chromium 105 when simplifying DarkModeSettings).
+  bool grayscale = false;
+  float image_grayscale_percent = 0.0;  // Valid range from 0.0 to 1.0
+  float contrast = 0.0;                 // Valid range from -1.0 to 1.0
+  bool is_dark_ui = false;
 };
 
 }  // namespace blink

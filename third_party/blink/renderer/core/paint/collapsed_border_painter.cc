@@ -360,6 +360,9 @@ void CollapsedBorderPainter::PaintCollapsedBorders(
   AutoDarkMode auto_dark_mode(PaintAutoDarkMode(
       cell_.StyleRef(), DarkModeFilter::ElementRole::kBorder));
 
+  AutoDarkMode auto_dark_mode(PaintAutoDarkMode(
+      cell_.StyleRef(), DarkModeFilter::ElementRole::kBackground));
+
   // We never paint diagonals at the joins.  We simply let the border with the
   // highest precedence paint on top of borders with lower precedence.
   if (before_.value) {

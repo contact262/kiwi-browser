@@ -136,6 +136,9 @@ void FrameSetPainter::PaintColumnBorder(const PaintInfo& paint_info,
   if (!paint_info.GetCullRect().Intersects(border_rect))
     return;
 
+  AutoDarkMode auto_dark_mode(PaintAutoDarkMode(
+      layout_frame_set_.StyleRef(), DarkModeFilter::ElementRole::kBackground));
+
   // Fill first.
   GraphicsContext& context = paint_info.context;
   context.FillRect(border_rect, fill_color, auto_dark_mode);
