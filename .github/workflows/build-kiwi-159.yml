@@ -248,7 +248,7 @@ jobs:
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
           # Bootstrap depot_tools (creates python3_bin_reldir.txt); without
           # this the gn wrapper fails in the gn gen step.
-          DEPOT_TOOLS_UPDATE=1 depot_tools/update_depot_tools
+          (cd depot_tools && DEPOT_TOOLS_UPDATE=1 ./update_depot_tools)
           ls -l depot_tools/python3_bin_reldir.txt
           echo "$PWD/depot_tools" >> "$GITHUB_PATH"
           export PATH="$PWD/depot_tools:$PATH"
@@ -482,7 +482,7 @@ jobs:
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
           # Bootstrap depot_tools (creates python3_bin_reldir.txt); without
           # this the gn wrapper fails in the gn gen step.
-          DEPOT_TOOLS_UPDATE=1 depot_tools/update_depot_tools
+          (cd depot_tools && DEPOT_TOOLS_UPDATE=1 ./update_depot_tools)
           ls -l depot_tools/python3_bin_reldir.txt
           echo "$PWD/depot_tools" >> "$GITHUB_PATH"
           export PATH="$PWD/depot_tools:$PATH"
