@@ -177,6 +177,7 @@ jobs:
             use_clang_modules = false
             clang_use_chrome_plugins = false
             use_alloc_token = false
+            android_static_analysis = "off"
             use_remoteexec = false
             dcheck_always_on = false
             treat_warnings_as_errors = false
@@ -344,6 +345,7 @@ jobs:
           use_clang_modules = false
           clang_use_chrome_plugins = false
           use_alloc_token = false
+          android_static_analysis = "off"
           use_remoteexec = false
           dcheck_always_on = false
           treat_warnings_as_errors = false
