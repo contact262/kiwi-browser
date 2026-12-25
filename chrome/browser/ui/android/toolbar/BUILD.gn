@@ -470,6 +470,38 @@ android_resources("java_resources") {
     "java/res/values/values.xml",
     "java/res/xml/adaptive_toolbar_preference.xml",
     "java/res/xml/address_bar_settings.xml",
+    "java/res/drawable-hdpi/btn_tabswitcher_modern.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/btn_toolbar_home.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/btn_toolbar_reload.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/incognito_simple.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/incognito_switch.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/popup_bg_bottom.9.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/btn_tabswitcher_modern.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/btn_toolbar_home.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/btn_toolbar_reload.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/incognito_simple.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/incognito_switch.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/popup_bg_bottom.9.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/btn_tabswitcher_modern.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/btn_toolbar_home.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/btn_toolbar_reload.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/incognito_simple.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/incognito_switch.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/popup_bg_bottom.9.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/btn_tabswitcher_modern.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/btn_toolbar_home.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/btn_toolbar_reload.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/incognito_simple.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/incognito_switch.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/popup_bg_bottom.9.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/btn_tabswitcher_modern.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/btn_toolbar_home.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/btn_toolbar_reload.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/incognito_simple.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/incognito_switch.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/popup_bg_bottom.9.png",  # Kiwi legacy resource
+    "java/res/layout/start_top_toolbar.xml",  # Kiwi legacy resource
+    "java/res/layout/tab_switcher_toolbar.xml",  # Kiwi legacy resource
   ]
 
   deps = [

@@ -498,6 +498,36 @@ android_resources("java_resources") {
     "java/res/values/drawables.xml",
     "java/res/values/ids.xml",
     "java/res/values/styles.xml",
+    "java/res/drawable-hdpi/bookmark_edit_active.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/btn_mic.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/btn_star.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/btn_suggestion_refine.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/ic_history_googblue_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/ic_suggestion_magnifier.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/bookmark_edit_active.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/btn_mic.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/btn_star.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/btn_suggestion_refine.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/ic_history_googblue_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/ic_suggestion_magnifier.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/bookmark_edit_active.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/btn_mic.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/btn_star.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/btn_suggestion_refine.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/ic_history_googblue_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/ic_suggestion_magnifier.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/bookmark_edit_active.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/btn_mic.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/btn_star.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/btn_suggestion_refine.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/ic_history_googblue_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/ic_suggestion_magnifier.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/bookmark_edit_active.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/btn_mic.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/btn_star.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/btn_suggestion_refine.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/ic_history_googblue_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/ic_suggestion_magnifier.png",  # Kiwi legacy resource
   ]
 
   deps = [

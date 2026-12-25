@@ -378,6 +378,21 @@ android_resources("java_resources") {
     "java/res/values/ids.xml",
     "java/res/values/styles.xml",
     "java/res/values/values.xml",
+    "java/res/drawable-hdpi/btn_delete_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/btn_info.png",  # Kiwi legacy resource
+    "java/res/drawable-hdpi/ic_drag_handle_grey600_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/btn_delete_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/btn_info.png",  # Kiwi legacy resource
+    "java/res/drawable-mdpi/ic_drag_handle_grey600_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/btn_delete_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/btn_info.png",  # Kiwi legacy resource
+    "java/res/drawable-xhdpi/ic_drag_handle_grey600_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/btn_delete_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/btn_info.png",  # Kiwi legacy resource
+    "java/res/drawable-xxhdpi/ic_drag_handle_grey600_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/btn_delete_24dp.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/btn_info.png",  # Kiwi legacy resource
+    "java/res/drawable-xxxhdpi/ic_drag_handle_grey600_24dp.png",  # Kiwi legacy resource
   ]
   deps = [
     "shared_with_webview:java_resources",
