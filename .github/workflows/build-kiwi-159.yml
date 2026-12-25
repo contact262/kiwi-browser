@@ -60,7 +60,7 @@ env:
   SCCACHE_DIR: ${{ github.workspace }}/.sccache
   SCCACHE_CACHE_SIZE: 5G
   SCCACHE_IDLE_TIMEOUT: "0"
-  DEPOT_TOOLS_UPDATE: "0"
+  DEPOT_TOOLS_UPDATE: "1"
   # Epoch tetap untuk normalisasi mtime source (lihat langkah overlay).
   SOURCE_EPOCH: "1577836800" # 2020-01-01T00:00:00Z
 
@@ -248,7 +248,8 @@ jobs:
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
           # Bootstrap depot_tools (creates python3_bin_reldir.txt); without
           # this the gn wrapper fails in the gn gen step.
-          depot_tools/ensure_bootstrap || depot_tools/update_depot_tools || true
+          DEPOT_TOOLS_UPDATE=1 depot_tools/update_depot_tools
+          ls -l depot_tools/python3_bin_reldir.txt
           echo "$PWD/depot_tools" >> "$GITHUB_PATH"
           export PATH="$PWD/depot_tools:$PATH"
           mkdir -p chromium
@@ -481,7 +482,8 @@ jobs:
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
           # Bootstrap depot_tools (creates python3_bin_reldir.txt); without
           # this the gn wrapper fails in the gn gen step.
-          depot_tools/ensure_bootstrap || depot_tools/update_depot_tools || true
+          DEPOT_TOOLS_UPDATE=1 depot_tools/update_depot_tools
+          ls -l depot_tools/python3_bin_reldir.txt
           echo "$PWD/depot_tools" >> "$GITHUB_PATH"
           export PATH="$PWD/depot_tools:$PATH"
           mkdir -p chromium
