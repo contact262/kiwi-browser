@@ -10,6 +10,8 @@
 #include "base/notreached.h"
 #include "cc/paint/color_filter.h"
 #include "third_party/blink/renderer/platform/graphics/dark_mode_lab_color_space.h"
+#include "third_party/blink/renderer/platform/graphics/dark_mode_settings.h"
+#include "third_party/blink/renderer/platform/graphics/dark_mode_settings_builder.h"
 #include "third_party/skia/include/effects/SkHighContrastFilter.h"
 #include "ui/gfx/color_utils.h"
 
@@ -23,11 +25,13 @@ bool IsWithinEpsilon(float a, float b) {
 
 class LABColorFilter : public DarkModeColorFilter {
  public:
-  LABColorFilter() : transformer_(lab::DarkModeSRGBLABTransformer()) {
+  LABColorFilter()
+      : settings_(GetCurrentDarkModeSettings()),
+        transformer_(lab::DarkModeSRGBLABTransformer()) {
     SkHighContrastConfig config;
     config.fInvertStyle = SkHighContrastConfig::InvertStyle::kInvertLightness;
-    config.fGrayscale = settings.grayscale;
-    config.fContrast = 0.0;
+    config.fGrayscale = settings_.grayscale;
+    config.fContrast = settings_.contrast;
     filter_ = cc::ColorFilter::MakeHighContrast(config);
   }
 
@@ -129,6 +133,7 @@ class LABColorFilter : public DarkModeColorFilter {
     return transformer_.SRGBToLAB(rgb);
   }
 
+  const DarkModeSettings settings_;
   const lab::DarkModeSRGBLABTransformer transformer_;
   sk_sp<cc::ColorFilter> filter_;
 };
