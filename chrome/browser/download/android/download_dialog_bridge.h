@@ -50,7 +50,8 @@ class DownloadDialogBridge {
       DownloadLocationDialogType dialog_type,
       const base::FilePath& suggested_path,
       Profile* profile,
-      DialogCallback dialog_callback);
+      DialogCallback dialog_callback,
+      download::DownloadItem* download);
 
   void OnComplete(JNIEnv* env,
                   const std::string& returned_path,

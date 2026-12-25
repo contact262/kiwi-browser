@@ -39,10 +39,13 @@
 #include "url/gurl.h"
 #include "url/origin.h"
 
+#if 0
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/device_info.h"
 #include "chrome/browser/flags/android/chrome_feature_list.h"
 #endif
+#endif
+    const GURL local_url("chrome-search://local-ntp/local-ntp.html");
 
 #if BUILDFLAG(ENABLE_WEBUI_NTP)
 #include "chrome/browser/search/instant_service.h"
@@ -223,7 +226,10 @@ struct NewTabURLDetails {
       return NewTabURLDetails(local_url, NEW_TAB_URL_BLOCKED);
     }
 
+#if 0
     return NewTabURLDetails(search_provider_url, NEW_TAB_URL_VALID);
+#endif
+    return NewTabURLDetails(local_url, NEW_TAB_URL_VALID);
   }
 
   const GURL url;
@@ -399,6 +405,8 @@ GURL GetNewTabPageURL(Profile* profile) {
 }
 
 bool ShouldAssignURLToInstantRenderer(const GURL& url, Profile* profile) {
+  if (url.SchemeIs(chrome::kChromeSearchScheme))
+    return true;
   if (!url.is_valid() || !profile || !IsInstantExtendedAPIEnabled() ||
       url.SchemeIs(content::kChromeUIScheme)) {
     return false;

@@ -166,6 +166,8 @@ class ExtensionInstallPrompt : public extensions::ExtensionInstallPromptClient {
   // The object responsible for doing the UI specific actions.
   std::unique_ptr<ExtensionInstallUI> install_ui_;
 
+  content::WebContents* contents_;
+
   // Parameters to show the confirmation UI.
   std::unique_ptr<ExtensionInstallPromptShowParams> show_params_;
 

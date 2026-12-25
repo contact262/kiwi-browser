@@ -46,6 +46,8 @@ public interface TabList extends Iterable<Tab> {
      */
     boolean isIncognitoBranded();
 
+    int getLastNonExtensionActiveIndex();
+
     /**
      * Returns the index of the current (active) tab, or {@link #INVALID_TAB_INDEX} if there are no
      * tabs.

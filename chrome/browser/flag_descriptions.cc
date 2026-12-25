@@ -5005,8 +5005,6 @@ const char kOpenXRDescription[] =
 
 // Non-Android -----------------------------------------------------------------
 
-#else  // BUILDFLAG(IS_ANDROID)
-
 const char kAllowAllSitesToInitiateMirroringName[] =
     "Allow all sites to initiate mirroring";
 const char kAllowAllSitesToInitiateMirroringDescription[] =

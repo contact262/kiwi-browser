@@ -156,7 +156,7 @@ public class SearchEngineLogoUtils {
         // If TemplateUrlService is available and the default search engine is Google,
         // then we serve the Google icon we have locally.
         // Otherwise, the search engine is non-Google and we go to the network to fetch it.
-        if (profile == null || templateUrlService == null || needToCheckForSearchEnginePromo()) {
+        if (true || profile == null || templateUrlService == null || needToCheckForSearchEnginePromo()) {
             return Promise.fulfilled(getSearchLoupeResource(brandedColorScheme));
         } else if (templateUrlService.isDefaultSearchEngineGoogle()) {
             return Promise.fulfilled(new StatusIconResource(R.drawable.ic_logo_googleg_20dp, 0));

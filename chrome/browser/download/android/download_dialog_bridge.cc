@@ -18,6 +18,8 @@
 #include "components/prefs/pref_service.h"
 #include "ui/android/window_android.h"
 
+#include "components/download/public/common/download_item.h"
+
 // -----------------------------------------------------------------------------
 // DownloadDialogResult
 DownloadDialogResult::DownloadDialogResult() = default;
@@ -48,7 +50,8 @@ void DownloadDialogBridge::ShowDialog(
     DownloadLocationDialogType dialog_type,
     const base::FilePath& suggested_path,
     Profile* profile,
-    DialogCallback dialog_callback) {
+    DialogCallback dialog_callback,
+    download::DownloadItem* download) {
   if (!native_window)
     return;
 
@@ -72,6 +75,10 @@ void DownloadDialogBridge::ShowDialog(
   }
 
   is_dialog_showing_ = true;
+
+  std::string url_to_download = "";
+  if (download && !(download->GetURL().is_empty()))
+      url_to_download = download->GetURL().spec();
 
   JNIEnv* env = base::android::AttachCurrentThread();
   Java_DownloadDialogBridge_showDialog(

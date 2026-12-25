@@ -66,6 +66,28 @@ import org.chromium.ui.widget.RectProvider;
 
 import java.util.List;
 
+import android.util.Log;
+import android.graphics.Bitmap;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+
+import android.app.Activity;
+import java.util.Hashtable;
+
+import org.chromium.chrome.browser.app.ChromeActivity;
+
+import org.chromium.base.annotations.NativeMethods;
+
+import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.ui.mojom.WindowOpenDisposition;
+import org.chromium.base.ContextUtils;
+import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.base.ThreadUtils;
+import org.chromium.base.annotations.CalledByNative;
+import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.content_public.browser.WebContents;
+
 /**
  * Shows a popup of menu items anchored to a host view.
  *
@@ -420,6 +442,8 @@ class AppMenu implements OnKeyListener {
                                     ? R.style.EndIconMenuAnimBottom
                                     : R.style.EndIconMenuAnim));
         }
+
+        if (ContextUtils.getAppSharedPreferences().getBoolean("enable_bottom_toolbar", false)) mPopup.setAnimationStyle(R.style.EndIconMenuAnimBottom);
 
         // Turn off window animations for low end devices.
         if (SysUtils.isLowEndDevice()) popup.setAnimationStyle(0);
@@ -1150,6 +1174,7 @@ class AppMenu implements OnKeyListener {
                     Gravity.NO_GRAVITY,
                     popupPosition[0],
                     popupPosition[1]);
+        }
         } catch (WindowManager.BadTokenException e) {
             // Intentionally ignore BadTokenException. This can happen in a real
             // edge case where parent.getWindowToken is not valid. See

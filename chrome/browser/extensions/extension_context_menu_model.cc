@@ -551,6 +551,8 @@ void ExtensionContextMenuModel::ExecuteCommand(int command_id,
       CHECK(OptionsPageInfo::HasOptionsPage(extension),
             base::NotFatalUntil::M161);
       ExtensionTabUtil::OpenOptionsPage(extension, browser_);
+#endif
+      ExtensionTabUtil::OpenOptionsPage(extension, GetActiveWebContents());
       break;
     case TOGGLE_VISIBILITY: {
       bool visible = !is_pinned_;

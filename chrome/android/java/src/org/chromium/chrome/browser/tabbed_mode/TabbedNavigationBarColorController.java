@@ -282,6 +282,8 @@ class TabbedNavigationBarColorController
         if (mNavbarColorTransitionAnimation != null) {
             mNavbarColorTransitionAnimation.cancel();
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && (ContextUtils.getAppSharedPreferences().getBoolean("darken_websites_enabled", false) || ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0) == 2 || (ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0) == 0 && GlobalNightModeStateProviderHolder.getInstance().isInNightMode())))
+            mWindow.setNavigationBarDividerColor(Color.parseColor("#FF000000"));
     }
 
     @Override
@@ -311,6 +313,8 @@ class TabbedNavigationBarColorController
         if (mLayoutManager != null) {
             mLayoutManager.removeObserver(assumeNonNull(mLayoutStateObserver));
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && (ContextUtils.getAppSharedPreferences().getBoolean("darken_websites_enabled", false) || ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0) == 2 || (ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0) == 0 && GlobalNightModeStateProviderHolder.getInstance().isInNightMode())))
+            mWindow.setNavigationBarDividerColor(Color.parseColor("#FF000000"));
 
         mLayoutManager = layoutManager;
         mLayoutStateObserver =

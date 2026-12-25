@@ -497,7 +497,9 @@ void ExtensionService::PerformActionBasedOnOmahaAttributes(
                                                                 attributes);
   allowlist_->PerformActionBasedOnOmahaAttributes(extension_id, attributes);
   // Show an error for the newly blocklisted extension.
+#if 0
   error_controller_->ShowErrorIfNeeded();
+#endif
 }
 
 void ExtensionService::PerformActionBasedOnExtensionTelemetryServiceVerdicts(
@@ -751,6 +753,7 @@ void ExtensionService::SetReadyAndNotifyListeners() {
 
 void ExtensionService::OnExtensionManagementSettingsChanged() {
   error_controller_->ShowErrorIfNeeded();
+#endif
 
   // Revokes blocked permissions from active_permissions for all extensions.
   ExtensionManagement* settings =
@@ -913,7 +916,10 @@ void ExtensionService::ManageBlocklist(
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
 
   safe_browsing_verdict_handler_.ManageBlocklist(state_map);
+
+#if 0
   error_controller_->ShowErrorIfNeeded();
+#endif
 }
 
 bool ExtensionService::UserCanDisableInstalledExtension(
@@ -996,3 +1002,17 @@ void ExtensionService::LogExtensionsOnChromeUrlsSwitchWarningIfNeeded() {
 }
 
 }  // namespace extensions
+
+// Kiwi 159 port: definition for the hook declared in
+// extensions/browser/extension_registrar.cc. The original native
+// AppMenuBridge is not in the public Kiwi overlay, so this currently
+// returns an empty running-extensions list (see AppMenuBridge.java).
+class Profile;
+namespace content {
+class WebContents;
+}  // namespace content
+std::string AppMenuBridge_GetRunningExtensionsInternal(
+    Profile* /*profile*/,
+    content::WebContents* /*web_contents*/) {
+  return std::string();
+}

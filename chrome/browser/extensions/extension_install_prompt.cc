@@ -34,6 +34,9 @@
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/image/image_skia_rep.h"
 
+#include "content/public/browser/javascript_dialog_manager.h"
+#include "components/javascript_dialogs/app_modal_dialog_manager.h"
+
 static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
 
 using extensions::Extension;
@@ -237,7 +240,7 @@ void ExtensionInstallPrompt::OnImageLoaded(const gfx::Image& image) {
 void ExtensionInstallPrompt::LoadImageIfNeeded() {
   // Don't override an icon that was passed in. Also, |profile_| can be null in
   // unit tests.
-  if (!icon_.empty() || !profile_) {
+  if (!icon_.empty() || !profile_ || true) {
     ShowConfirmation();
     return;
   }
@@ -257,6 +260,33 @@ void ExtensionInstallPrompt::LoadImageIfNeeded() {
                           base::BindOnce(&ExtensionInstallPrompt::OnImageLoaded,
                                          weak_factory_.GetWeakPtr()));
 }
+
+// Ensures that OnDialogClosed is only called once.
+class CloseDialogCallbackWrapper
+    : public base::RefCountedThreadSafe<CloseDialogCallbackWrapper> {
+ public:
+
+  explicit CloseDialogCallbackWrapper(ExtensionInstallPrompt::DoneCallback callback)
+      : callback_(std::move(callback)) {}
+
+  void Run(bool dialog_was_suppressed,
+           bool success,
+           const std::u16string& user_input) {
+    if (success) {
+      LOG(INFO) << "[EXTENSIONS] We received result from extension dialog (ACCEPTED)";
+      std::move(callback_).Run(ExtensionInstallPrompt::DoneCallbackPayload(ExtensionInstallPrompt::Result::ACCEPTED));
+    } else {
+      LOG(INFO) << "[EXTENSIONS] We received result from extension dialog (REJECTED)";
+      std::move(callback_).Run(ExtensionInstallPrompt::DoneCallbackPayload(ExtensionInstallPrompt::Result::USER_CANCELED));
+    }
+  }
+
+ private:
+  friend class base::RefCountedThreadSafe<CloseDialogCallbackWrapper>;
+  ~CloseDialogCallbackWrapper() {}
+
+  ExtensionInstallPrompt::DoneCallback callback_;
+};
 
 void ExtensionInstallPrompt::ShowConfirmation() {
   std::unique_ptr<const PermissionSet> permissions_to_display;
@@ -286,6 +316,21 @@ void ExtensionInstallPrompt::ShowConfirmation() {
 
   // Notify observers.
   prompt_->OnDialogOpened();
+
+  if (contents_ && contents_->GetPrimaryMainFrame() != nullptr) {
+    LOG(INFO) << "[EXTENSIONS] contents_ is not empty, displaying prompt";
+    scoped_refptr<CloseDialogCallbackWrapper> wrapper = new CloseDialogCallbackWrapper(std::move(done_callback_));
+
+    if (permissions_to_display) {
+      bool ignored;
+      javascript_dialogs::AppModalDialogManager::GetInstance()->RunJavaScriptDialog(
+          contents_, contents_->GetPrimaryMainFrame(), content::JAVASCRIPT_DIALOG_TYPE_CONFIRM,
+          prompt_->GetPermissionsAsString(), std::u16string(),
+                   base::BindOnce(&CloseDialogCallbackWrapper::Run, wrapper, false),
+                   &ignored);
+      return;
+    }
+  }
 
   // If true, auto confirm is enabled and already handled the result.
   if (AutoConfirmPromptIfEnabled())

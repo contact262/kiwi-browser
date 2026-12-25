@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #include "chrome/browser/icon_loader.h"
+#include "content/public/browser/browser_task_traits.h"
+#include "content/public/browser/browser_thread.h"
 
 #include <utility>
 

@@ -62,6 +62,9 @@ import org.chromium.ui.animation.AnimationHandler;
 import org.chromium.ui.modelutil.PropertyKey;
 import org.chromium.ui.modelutil.PropertyModel;
 
+import org.chromium.base.ContextUtils;
+import android.content.res.Resources;
+
 import java.util.function.Supplier;
 
 /** ViewBinder for {@link TabListRecyclerView}. */

@@ -84,7 +84,7 @@
 #include "chrome/browser/ui/signin/signin_view_controller.h"
 #endif
 
-#if !BUILDFLAG(IS_ANDROID)
+#if !BUILDFLAG(IS_ANDROID) || true
 #include "base/metrics/histogram_functions.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/web_applications/web_app_utils.h"
@@ -163,6 +163,7 @@ void ShowHelpImpl(BrowserWindowInterface* browser,
                    << static_cast<std::underlying_type<HelpSource>::type>(
                           source);
   }
+#endif
 
   ash::SystemAppLaunchParams params;
   params.launch_source = app_launch_source;

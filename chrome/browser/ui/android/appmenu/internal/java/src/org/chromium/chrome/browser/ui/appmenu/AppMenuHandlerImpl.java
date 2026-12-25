@@ -65,6 +65,8 @@ import java.util.Objects;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
+import org.chromium.base.Log;
+
 /**
  * Object responsible for handling the creation, showing, hiding of the AppMenu and notifying the
  * AppMenuObservers about these actions.
@@ -523,7 +525,21 @@ class AppMenuHandlerImpl
             mTestOptionsItemSelectedListener.onResult(itemId);
             return;
         }
-
+        String lastItemTitle = "";
+        String lastVisibleItemTitle = "";
+        int menuSize = mModelList.size();
+        for (int i = 0; i < menuSize; i++) {
+            if (mModelList.get(i).model.get(AppMenuItemProperties.MENU_ITEM_ID) == itemId) {
+                Log.d("Kiwi", "Comparing Menu Size of Size: " + menuSize + " and ID: " + mModelList.get(i).model.get(AppMenuItemProperties.MENU_ITEM_ID) + " and itemId: " + itemId);
+                CharSequence titleCondensed = mModelList.get(i).model.get(AppMenuItemProperties.TITLE_CONDENSED);
+                lastItemTitle = titleCondensed.toString();
+                CharSequence title = mModelList.get(i).model.get(AppMenuItemProperties.TITLE);
+                lastVisibleItemTitle = title.toString();
+                break;
+            }
+        }
+        mAppMenuDelegate.setLastItemTitle(lastItemTitle);
+        mAppMenuDelegate.setLastVisibleItemTitle(lastVisibleItemTitle);
         mAppMenuDelegate.onOptionsItemSelected(
                 itemId, mDelegate.getBundleForMenuItem(model), triggeringMotion);
     }

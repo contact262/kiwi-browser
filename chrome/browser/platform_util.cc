@@ -48,6 +48,7 @@ void VerifyAndOpenItemOnBlockingThread(const base::FilePath& path,
     content::GetUIThreadTaskRunner({})->PostTask(
         FROM_HERE, base::BindOnce(std::move(callback), OPEN_SUCCEEDED));
 }
+#endif
 
 }  // namespace
 

@@ -52,7 +52,7 @@ class StatusTray;
 class SystemNetworkContextManager;
 class WebRtcLogUploader;
 
-#if !BUILDFLAG(IS_ANDROID)
+#if !BUILDFLAG(IS_ANDROID) || true
 class HidSystemTrayIcon;
 class UsbSystemTrayIcon;
 #endif

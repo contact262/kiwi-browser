@@ -65,6 +65,7 @@ public class ThemeSettingsFragment extends ChromeBaseSettingsFragment
                     return true;
                 });
 
+        if (false)
         if (ChromeFeatureList.isEnabled(
                 ChromeFeatureList.DARKEN_WEBSITES_CHECKBOX_IN_THEMES_SETTING)) {
             WebContentsDarkModeMessageController.notifyEventSettingsOpened(getProfile());

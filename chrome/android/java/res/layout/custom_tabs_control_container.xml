@@ -19,7 +19,9 @@ found in the LICENSE file.
         <ViewStub
             android:id="@+id/toolbar_stub"
             android:layout_width="match_parent"
-            android:layout_height="@dimen/custom_tabs_control_container_height" />
+            android:layout_marginTop="@dimen/tab_strip_height"
+            android:layout_height="@dimen/toolbar_height_no_shadow" />
+
 
         <org.chromium.chrome.browser.toolbar.ToolbarHairlineView
             android:id="@+id/toolbar_hairline"
@@ -33,8 +35,9 @@ found in the LICENSE file.
             android:visibility="gone"
             android:layout_marginTop="@dimen/tab_strip_height"
             android:layout_width="match_parent"
-            android:layout_height="@dimen/custom_tabs_control_container_height"
+            android:layout_height="@dimen/toolbar_height_no_shadow"
             android:layout="@layout/find_toolbar" />
+
         <ViewStub
             android:id="@+id/find_toolbar_tablet_stub"
             android:inflatedId="@+id/find_toolbar"

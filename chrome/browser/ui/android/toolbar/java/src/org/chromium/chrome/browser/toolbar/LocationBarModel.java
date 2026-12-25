@@ -480,6 +480,9 @@ public class LocationBarModel implements ToolbarDataProvider, LocationBarDataPro
                 return UrlBarData.EMPTY;
             }
 
+            if (mTab.getUrl().getSpec().startsWith("devtools://"))
+                return buildUrlBarData(mTab.getUrl().getSpec(), mTab.getTitle(), "");
+
             GURL gurl = getCurrentGurl();
             if (!UrlBarData.shouldShowUrl(gurl, isOffTheRecord())) {
                 // Handle chrome-native:// URLs.

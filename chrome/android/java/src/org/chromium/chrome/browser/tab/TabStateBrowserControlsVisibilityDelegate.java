@@ -40,6 +40,8 @@ import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.url.GURL;
 
+import org.chromium.base.ContextUtils;
+
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.util.Set;
@@ -284,6 +286,18 @@ public class TabStateBrowserControlsVisibilityDelegate extends BrowserControlsVi
 
         if (ChromeFeatureList.sBrowserControlsDebugging.isEnabled()) {
             Log.i(TAG, "Browser controls hiding reason flags: " + Integer.toBinaryString(flags));
+        }
+
+        String KeepToolbarSetting = ContextUtils.getAppSharedPreferences().getString("keep_toolbar_visible_configuration", "unknown");
+        if (KeepToolbarSetting.equals("unknown")) {
+          if (ChromeAccessibilityUtil.get().isAccessibilityEnabled())
+            enableHidingBrowserControls &= false;
+          else
+            enableHidingBrowserControls &= true;
+        } else if (KeepToolbarSetting.equals("on")) {
+            enableHidingBrowserControls &= false;
+        } else {
+            enableHidingBrowserControls &= true;
         }
 
         return enableHidingBrowserControls;

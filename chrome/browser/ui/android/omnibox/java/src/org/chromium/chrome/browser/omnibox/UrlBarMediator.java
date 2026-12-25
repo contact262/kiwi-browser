@@ -268,7 +268,7 @@ class UrlBarMediator implements UrlBarTextContextMenuDelegate {
             UrlBarData data, @ScrollType int scrollType, TextSelection selection) {
         assert data != null;
 
-        if (data.originEndIndex == data.originStartIndex) {
+        if (data != null && data.url != null && data.originEndIndex == data.originStartIndex) {
             scrollType = ScrollType.SCROLL_TO_BEGINNING;
         }
 
