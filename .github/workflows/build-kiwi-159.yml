@@ -246,6 +246,9 @@ jobs:
           # fetch biasa menyinkronkan HEAD dulu lalu harus sync ulang ke tag,
           # membuang belasan menit dan disk di runner ephemeral.
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
+          # Bootstrap depot_tools (creates python3_bin_reldir.txt); without
+          # this the gn wrapper fails in the gn gen step.
+          depot_tools/ensure_bootstrap || depot_tools/update_depot_tools || true
           echo "$PWD/depot_tools" >> "$GITHUB_PATH"
           export PATH="$PWD/depot_tools:$PATH"
           mkdir -p chromium
@@ -476,6 +479,9 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
+          # Bootstrap depot_tools (creates python3_bin_reldir.txt); without
+          # this the gn wrapper fails in the gn gen step.
+          depot_tools/ensure_bootstrap || depot_tools/update_depot_tools || true
           echo "$PWD/depot_tools" >> "$GITHUB_PATH"
           export PATH="$PWD/depot_tools:$PATH"
           mkdir -p chromium
