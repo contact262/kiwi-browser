@@ -9,7 +9,7 @@ This file specifies browser resources for developer-facing chrome:// pages
 * This file is the "miscellaneous" bin among DevUI pages; individual DevUI pages
   (e.g., chrome://bluetooth-internals) can have their own GRD files.
 -->
-<grit latest_public_release="0" current_release="1" output_all_resource_defines="false">
+<grit latest_public_release="0" current_release="1">
   <outputs>
     <output filename="grit/dev_ui_browser_resources.h" type="rc_header">
       <emit emit_type='prepend'></emit>
