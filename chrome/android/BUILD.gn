@@ -109,6 +109,16 @@ if (_is_default_toolchain) {
   # module.
   android_resources("chrome_base_module_resources") {
     sources = [
+      "java/res_chromium_base/mipmap-mdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-mdpi/ic_foreground.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-hdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-hdpi/ic_foreground.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xhdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xhdpi/ic_foreground.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xxhdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xxhdpi/ic_foreground.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xxxhdpi/ic_background.png",  # Kiwi launcher icon
+      "java/res_chromium_base/mipmap-xxxhdpi/ic_foreground.png",  # Kiwi launcher icon
       "java/res_base/anim/no_anim.xml",
       "java/res_base/drawable/ic_launcher.xml",
       "java/res_base/drawable/ic_launcher_round.xml",
