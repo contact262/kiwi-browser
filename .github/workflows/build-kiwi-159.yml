@@ -176,6 +176,7 @@ jobs:
             cc_wrapper = "/usr/local/bin/sccache"
             use_clang_modules = false
             clang_use_chrome_plugins = false
+            use_alloc_token = false
             use_remoteexec = false
             dcheck_always_on = false
             treat_warnings_as_errors = false
@@ -342,6 +343,7 @@ jobs:
           cc_wrapper = "/usr/local/bin/sccache"
           use_clang_modules = false
           clang_use_chrome_plugins = false
+          use_alloc_token = false
           use_remoteexec = false
           dcheck_always_on = false
           treat_warnings_as_errors = false
