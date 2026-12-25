@@ -24,7 +24,6 @@
 #include "chrome/browser/search/instant_service_factory.h"
 #include "chrome/browser/search/instant_service_observer.h"
 #include "chrome/browser/search/most_visited_iframe_source.h"
-#include "chrome/browser/search/new_tab_page_source.h"
 #include "chrome/browser/search/search.h"
 #include "chrome/browser/ui/webui/favicon_source.h"
 #include "components/favicon_base/favicon_url_parser.h"
@@ -94,8 +93,6 @@ InstantService::InstantService(Profile* profile)
                     profile_, chrome::FaviconUrlFormat::kFaviconLegacy));
   content::URLDataSource::Add(profile_,
                               std::make_unique<MostVisitedIframeSource>());
-  content::URLDataSource::Add(profile_,
-                              std::make_unique<NewTabPageSource>(profile_));
 
   theme_observation_.Observe(ui::NativeTheme::GetInstanceForNativeUi());
 }

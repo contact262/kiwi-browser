@@ -341,8 +341,6 @@ void AppendParams(
     names[i] = (*existing_names)[i];
     values[i] = (*existing_values)[i];
   }
-#endif  // !BUILDFLAG(IS_ANDROID)
-
   for (size_t i = 0; i < additional_params.size(); ++i) {
     names[existing_size + i] = WebString::FromUtf16(additional_params[i].name);
     values[existing_size + i] =

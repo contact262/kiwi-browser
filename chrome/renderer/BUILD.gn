@@ -422,7 +422,7 @@ static_library("renderer") {
     ]
   }
 
-  if (!is_android || is_android) {
+  if (!is_android) {
     sources += [
       "indigo/indigo_agent.cc",
       "indigo/indigo_agent.h",
