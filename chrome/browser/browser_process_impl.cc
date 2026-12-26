@@ -1895,6 +1895,7 @@ void BrowserProcessImpl::CreateSafeBrowsingService() {
   if (safe_browsing_service_) {
     safe_browsing_service_->Initialize();
   }
+#endif
 }
 #endif
 

@@ -238,7 +238,7 @@ void StartupData::PreProfilePrefServiceInit() {
 #endif
 
   ChromeBrowserMainExtraPartsProfiles::
-      EnsureBrowserContextKeyedServiceFactoriesBuilt(false);
+      EnsureBrowserContextKeyedServiceFactoriesBuilt();
 
   const base::FilePath& path = key_->GetPath();
   if (!base::PathExists(path)) {
