@@ -25,7 +25,7 @@
 #include "ui/color/color_id.h"
 #include "ui/gfx/vector_icon_types.h"
 
-#if !BUILDFLAG(IS_ANDROID) || true
+#if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/download/download_commands.h"
 #endif
 
@@ -453,7 +453,7 @@ class DownloadUIModel {
       const download::DownloadItem* item);
   virtual std::u16string GetDownloadDomainForDisplay() const;
 
-#if !BUILDFLAG(IS_ANDROID) || true
+#if !BUILDFLAG(IS_ANDROID)
   // Methods related to DownloadCommands.
   // Returns whether the given download command is enabled for this download.
   virtual bool IsCommandEnabled(const DownloadCommands* download_commands,
