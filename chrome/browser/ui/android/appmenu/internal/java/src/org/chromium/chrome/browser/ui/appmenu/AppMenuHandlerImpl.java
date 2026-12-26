@@ -12,6 +12,7 @@ import android.content.res.Configuration;
 import android.content.res.TypedArray;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.os.Bundle;
 import android.text.TextUtils;
 import android.util.SparseArray;
 import android.view.ContextThemeWrapper;
@@ -538,10 +539,11 @@ class AppMenuHandlerImpl
                 break;
             }
         }
-        mAppMenuDelegate.setLastItemTitle(lastItemTitle);
-        mAppMenuDelegate.setLastVisibleItemTitle(lastVisibleItemTitle);
-        mAppMenuDelegate.onOptionsItemSelected(
-                itemId, mDelegate.getBundleForMenuItem(model), triggeringMotion);
+        Bundle menuItemData = mDelegate.getBundleForMenuItem(model);
+        if (menuItemData == null) menuItemData = new Bundle();
+        menuItemData.putString("kiwi_title_condensed", lastItemTitle);
+        menuItemData.putString("kiwi_last_visible_title", lastVisibleItemTitle);
+        mAppMenuDelegate.onOptionsItemSelected(itemId, menuItemData, triggeringMotion);
     }
 
     @Override
