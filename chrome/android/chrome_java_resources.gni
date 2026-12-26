@@ -1028,7 +1028,6 @@ chrome_java_resources += [
   "java/res/layout/infobar_control_url_ellipsizer.xml",  # Kiwi legacy resource
   "java/res/layout/infobar_footer.xml",  # Kiwi legacy resource
   "java/res/layout/infobar_translate_compact_content.xml",  # Kiwi legacy resource
-  "java/res/layout/logo_view_layout.xml",  # Kiwi legacy resource
   "java/res/layout/manage_sync_settings_bottom_bar.xml",  # Kiwi legacy resource
   "java/res/layout/mv_tiles_carousel.xml",  # Kiwi legacy resource
   "java/res/layout/mv_tiles_container.xml",  # Kiwi legacy resource
