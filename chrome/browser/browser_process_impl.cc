@@ -516,7 +516,7 @@ void BrowserProcessImpl::Init() {
   web_app::InitializeIsolatedWebAppRuntime(base::PassKey<BrowserProcessImpl>());
 #endif
 
-#if !BUILDFLAG(IS_ANDROID) || true
+#if !BUILDFLAG(IS_ANDROID)
   KeepAliveRegistry::GetInstance()->SetIsShuttingDown(false);
   KeepAliveRegistry::GetInstance()->AddObserver(this);
 #endif  // !BUILDFLAG(IS_ANDROID)
@@ -626,7 +626,7 @@ BrowserProcessImpl::~BrowserProcessImpl() {
   extensions::AppWindowClient::Set(nullptr);
 #endif
 
-#if !BUILDFLAG(IS_ANDROID) || true
+#if !BUILDFLAG(IS_ANDROID)
   KeepAliveRegistry::GetInstance()->RemoveObserver(this);
 #endif
 
@@ -1134,7 +1134,7 @@ void BrowserProcessImpl::CreateDevToolsProtocolHandler() {
 #endif
 }
 
-#if !BUILDFLAG(IS_ANDROID) || true
+#if !BUILDFLAG(IS_ANDROID)
 void BrowserProcessImpl::OnDevToolsRemoteDebuggingAllowedChanged() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   // On policy change to disallowed, immediately shut down the server cancelling
@@ -2002,7 +2002,9 @@ void BrowserProcessImpl::Unpin() {
   CHECK(!shutting_down_, base::NotFatalUntil::M162);
   shutting_down_ = true;
 
-#if !BUILDFLAG(IS_ANDROID) || true
+  javascript_dialogs::AppModalDialogQueue::GetInstance()->CancelAllDialogs();
+
+#if !BUILDFLAG(IS_ANDROID)
   KeepAliveRegistry::GetInstance()->SetIsShuttingDown();
 #endif  // !BUILDFLAG(IS_ANDROID)
 
