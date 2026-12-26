@@ -1047,7 +1047,6 @@ chrome_java_resources += [
   "java/res/layout/send_tab_to_self_device_picker_toolbar.xml",  # Kiwi legacy resource
   "java/res/layout/shopping_filter_row.xml",  # Kiwi legacy resource
   "java/res/layout/signin_activity.xml",  # Kiwi legacy resource
-  "java/res/layout/signin_settings_card_view.xml",  # Kiwi legacy resource
   "java/res/layout/sync_promo_view.xml",  # Kiwi legacy resource
   "java/res/layout/top_sites_tile_view.xml",  # Kiwi legacy resource
   "java/res/layout/top_sites_tile_view_condensed.xml",  # Kiwi legacy resource
@@ -1056,7 +1055,6 @@ chrome_java_resources += [
   "java/res/menu/main_menu.xml",  # Kiwi legacy resource
   "java/res/menu/save_password_preferences_action_bar_menu.xml",  # Kiwi legacy resource
   "java/res/values-xhdpi/dimens.xml",  # Kiwi legacy resource
-  "java/res/xml/accessibility_preferences.xml",  # Kiwi legacy resource
   "java/res/xml/autofill_assistant_preferences.xml",  # Kiwi legacy resource
   "java/res/xml/clear_browsing_data_preferences_tab.xml",  # Kiwi legacy resource
   "java/res/xml/data_reduction_preferences_off_lite_mode.xml",  # Kiwi legacy resource
