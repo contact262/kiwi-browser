@@ -30,22 +30,6 @@ export class ExtensionsToggleRowElement extends CrLitElement {
     return 'extensions-toggle-row';
   }
 
-  override connectedCallback() {
-    super.connectedCallback();
-    var _incognitoToggle = this;
-    if (this.id == 'allow-incognito' && document.location.hash == '#enable_incognito') {
-      console.log('Executing Kiwi additions: ' + document.location.hash + ' on element: ' + this.id);
-      console.log('Scrolling into view');
-      _incognitoToggle.scrollIntoView({
-        block: "end",
-        behavior: 'smooth'
-      });
-      _incognitoToggle.classList.add("fade");
-      window.setTimeout(function () { _incognitoToggle.classList.add("fadeIn"); }, 1000);
-      window.setTimeout(function () { _incognitoToggle.classList.remove("fadeIn"); }, 1500);
-      window.setTimeout(function () { _incognitoToggle.classList.add("fadeIn"); }, 2000);
-    }
-  }
 
   static override get styles() {
     return getCss();
@@ -66,6 +50,23 @@ export class ExtensionsToggleRowElement extends CrLitElement {
         reflect: true,
       },
     };
+  }
+
+  override connectedCallback() {
+    super.connectedCallback();
+    var _incognitoToggle = this;
+    if (this.id == 'allow-incognito' && document.location.hash == '#enable_incognito') {
+      console.log('Executing Kiwi additions: ' + document.location.hash + ' on element: ' + this.id);
+      console.log('Scrolling into view');
+      _incognitoToggle.scrollIntoView({
+        block: "end",
+        behavior: 'smooth'
+      });
+      _incognitoToggle.classList.add("fade");
+      window.setTimeout(function () { _incognitoToggle.classList.add("fadeIn"); }, 1000);
+      window.setTimeout(function () { _incognitoToggle.classList.remove("fadeIn"); }, 1500);
+      window.setTimeout(function () { _incognitoToggle.classList.add("fadeIn"); }, 2000);
+    }
   }
 
   accessor checked: boolean = false;
