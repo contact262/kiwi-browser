@@ -473,9 +473,6 @@ public class ToolbarPhone extends ToolbarLayout
             }
         }
 
-        if (mHandButton != null && mHandButton == v) {
-            openOverscroll();
-        }
     }
 
     @Override
