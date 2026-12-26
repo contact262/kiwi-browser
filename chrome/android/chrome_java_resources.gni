@@ -694,7 +694,6 @@ chrome_java_resources += [
   "java/res/drawable-hdpi/ic_downloads.png",
   "java/res/drawable-hdpi/ic_extensions.png",
   "java/res/drawable-hdpi/ic_find_in_page_r.png",
-  "java/res/drawable-hdpi/ic_incognito.png",
   "java/res/drawable-hdpi/ic_new_tab.png",
   "java/res/drawable-hdpi/ic_night_mode_off.png",
   "java/res/drawable-hdpi/ic_night_mode_on.png",
@@ -711,7 +710,6 @@ chrome_java_resources += [
   "java/res/drawable-mdpi/ic_downloads.png",
   "java/res/drawable-mdpi/ic_extensions.png",
   "java/res/drawable-mdpi/ic_find_in_page_r.png",
-  "java/res/drawable-mdpi/ic_incognito.png",
   "java/res/drawable-mdpi/ic_new_tab.png",
   "java/res/drawable-mdpi/ic_night_mode_off.png",
   "java/res/drawable-mdpi/ic_night_mode_on.png",
@@ -728,7 +726,6 @@ chrome_java_resources += [
   "java/res/drawable-xhdpi/ic_downloads.png",
   "java/res/drawable-xhdpi/ic_extensions.png",
   "java/res/drawable-xhdpi/ic_find_in_page_r.png",
-  "java/res/drawable-xhdpi/ic_incognito.png",
   "java/res/drawable-xhdpi/ic_new_tab.png",
   "java/res/drawable-xhdpi/ic_night_mode_off.png",
   "java/res/drawable-xhdpi/ic_night_mode_on.png",
@@ -745,7 +742,6 @@ chrome_java_resources += [
   "java/res/drawable-xxhdpi/ic_downloads.png",
   "java/res/drawable-xxhdpi/ic_extensions.png",
   "java/res/drawable-xxhdpi/ic_find_in_page_r.png",
-  "java/res/drawable-xxhdpi/ic_incognito.png",
   "java/res/drawable-xxhdpi/ic_new_tab.png",
   "java/res/drawable-xxhdpi/ic_night_mode_off.png",
   "java/res/drawable-xxhdpi/ic_night_mode_on.png",
@@ -762,7 +758,6 @@ chrome_java_resources += [
   "java/res/drawable-xxxhdpi/ic_downloads.png",
   "java/res/drawable-xxxhdpi/ic_extensions.png",
   "java/res/drawable-xxxhdpi/ic_find_in_page_r.png",
-  "java/res/drawable-xxxhdpi/ic_incognito.png",
   "java/res/drawable-xxxhdpi/ic_new_tab.png",
   "java/res/drawable-xxxhdpi/ic_night_mode_off.png",
   "java/res/drawable-xxxhdpi/ic_night_mode_on.png",
@@ -828,7 +823,6 @@ chrome_java_resources += [
   "java/res/drawable-hdpi/ic_mobile_friendly.png",  # Kiwi legacy resource
   "java/res/drawable-hdpi/ic_mobile_friendly_grey600_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-hdpi/ic_most_visited_placeholder.png",  # Kiwi legacy resource
-  "java/res/drawable-hdpi/ic_warning_white_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-hdpi/ic_watch_later_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-hdpi/infobar_chrome.png",  # Kiwi legacy resource
   "java/res/drawable-hdpi/infobar_mobile_friendly.png",  # Kiwi legacy resource
@@ -867,7 +861,6 @@ chrome_java_resources += [
   "java/res/drawable-mdpi/ic_mobile_friendly.png",  # Kiwi legacy resource
   "java/res/drawable-mdpi/ic_mobile_friendly_grey600_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-mdpi/ic_most_visited_placeholder.png",  # Kiwi legacy resource
-  "java/res/drawable-mdpi/ic_warning_white_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-mdpi/ic_watch_later_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-mdpi/infobar_chrome.png",  # Kiwi legacy resource
   "java/res/drawable-mdpi/infobar_mobile_friendly.png",  # Kiwi legacy resource
@@ -906,7 +899,6 @@ chrome_java_resources += [
   "java/res/drawable-xhdpi/ic_mobile_friendly.png",  # Kiwi legacy resource
   "java/res/drawable-xhdpi/ic_mobile_friendly_grey600_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xhdpi/ic_most_visited_placeholder.png",  # Kiwi legacy resource
-  "java/res/drawable-xhdpi/ic_warning_white_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xhdpi/ic_watch_later_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xhdpi/infobar_chrome.png",  # Kiwi legacy resource
   "java/res/drawable-xhdpi/infobar_mobile_friendly.png",  # Kiwi legacy resource
@@ -942,7 +934,6 @@ chrome_java_resources += [
   "java/res/drawable-xxhdpi/ic_mobile_friendly.png",  # Kiwi legacy resource
   "java/res/drawable-xxhdpi/ic_mobile_friendly_grey600_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xxhdpi/ic_most_visited_placeholder.png",  # Kiwi legacy resource
-  "java/res/drawable-xxhdpi/ic_warning_white_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xxhdpi/ic_watch_later_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xxhdpi/infobar_chrome.png",  # Kiwi legacy resource
   "java/res/drawable-xxhdpi/infobar_mobile_friendly.png",  # Kiwi legacy resource
@@ -978,7 +969,6 @@ chrome_java_resources += [
   "java/res/drawable-xxxhdpi/ic_mobile_friendly.png",  # Kiwi legacy resource
   "java/res/drawable-xxxhdpi/ic_mobile_friendly_grey600_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xxxhdpi/ic_most_visited_placeholder.png",  # Kiwi legacy resource
-  "java/res/drawable-xxxhdpi/ic_warning_white_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xxxhdpi/ic_watch_later_24dp.png",  # Kiwi legacy resource
   "java/res/drawable-xxxhdpi/infobar_chrome.png",  # Kiwi legacy resource
   "java/res/drawable-xxxhdpi/infobar_mobile_friendly.png",  # Kiwi legacy resource
