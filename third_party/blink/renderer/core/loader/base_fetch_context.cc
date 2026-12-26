@@ -575,7 +575,7 @@ BaseFetchContext::CanRequestInternal(
   // Url() = host page
   // LOG(INFO) << "[Kiwi] Checking if shouldBlockAds on " << url << " - " << Url();
   if (GetSubresourceFilter()) {
-      shouldBlockAds = !(GetSubresourceFilter()->AllowLoad(KURL("http://sitescout.com"), mojom::blink::RequestContextType::XML_HTTP_REQUEST,
+      shouldBlockAds = !(GetSubresourceFilter()->AllowLoad(KURL("http://sitescout.com"), network::mojom::RequestDestination::kEmpty,
                                                reporting_disposition));
   } else {
       shouldBlockAds = false;
