@@ -1039,8 +1039,6 @@ chrome_java_resources += [
   "java/res/layout/password_generation_dialog.xml",  # Kiwi legacy resource
   "java/res/layout/password_generation_popup_explanation.xml",  # Kiwi legacy resource
   "java/res/layout/password_no_result.xml",  # Kiwi legacy resource
-  "java/res/layout/passwords_error_dialog.xml",  # Kiwi legacy resource
-  "java/res/layout/passwords_progress_dialog.xml",  # Kiwi legacy resource
   "java/res/layout/power_bookmark_shopping_item_row.xml",  # Kiwi legacy resource
   "java/res/layout/power_bookmark_tag_chip_list.xml",  # Kiwi legacy resource
   "java/res/layout/revamped_incognito_description_layout.xml",  # Kiwi legacy resource

@@ -97,6 +97,7 @@ import org.chromium.components.browser_ui.accessibility.PageZoomProperties;
 import org.chromium.components.browser_ui.accessibility.PageZoomUtils;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetControllerProvider;
+import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridge;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridgeJni;
 import org.chromium.components.commerce.core.CommerceFeatureUtils;
 import org.chromium.components.commerce.core.CommerceSubscription;
@@ -206,7 +207,7 @@ public abstract class AppMenuPropertiesDelegateImpl implements AppMenuProperties
           int itemIndex = numItems++;
           String extensions = "";
           if (isIncognito)
-            extensions = AppMenuBridge.getRunningExtensions(Profile.fromWebContents(webContents).getPrimaryOTRProfile(true), webContents);
+            extensions = AppMenuBridge.getRunningExtensions(Profile.fromWebContents(webContents), webContents);
           else
             extensions = AppMenuBridge.getRunningExtensions(Profile.fromWebContents(webContents).getOriginalProfile(), webContents);
           if (!extensions.isEmpty()) {
@@ -343,7 +344,7 @@ public abstract class AppMenuPropertiesDelegateImpl implements AppMenuProperties
             adblockMenuCheck.setChecked(false);
             adblockMenuLabel.setIcon(R.drawable.ic_adblock_off);
         } else {
-            int adblockSettingForThisSite = WebsitePreferenceBridgeJni.get().getPermissionSettingForOrigin(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec());
+            int adblockSettingForThisSite = WebsitePreferenceBridge.getPermissionSettingWithEmbargo(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec()).getContentSetting();
             if (adblockSettingForThisSite == 0 /* ContentSettingValues.DEFAULT */ || adblockSettingForThisSite == 2 /* ContentSettingValues.BLOCK */){
                 adblockMenuCheck.setChecked(true);
                 adblockMenuLabel.setIcon(R.drawable.ic_adblock_on);

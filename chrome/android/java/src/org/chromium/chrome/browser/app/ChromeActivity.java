@@ -3077,6 +3077,9 @@ public abstract class ChromeActivity extends AsyncInitializationActivity
             if (handler.handleMenuOrKeyboardAction(id, fromMenu)) return true;
         }
 
+        if (menuItemData != null) {
+            mMenuTitleCondensed = menuItemData.getString("kiwi_title_condensed");
+        }
         Profile currentProfile = getCurrentTabModel().getProfile();
         assert currentProfile != null;
 
@@ -3628,7 +3631,7 @@ public abstract class ChromeActivity extends AsyncInitializationActivity
             if (!adBlockIsActive) {
               WebsitePreferenceBridgeJni.get().setContentSettingEnabled(currentTab.getProfile(), ContentSettingsType.ADS, false); // BLOCK
             } else {
-              int adblockSettingForThisSite = WebsitePreferenceBridgeJni.get().getPermissionSettingForOrigin(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec());
+              int adblockSettingForThisSite = WebsitePreferenceBridge.getPermissionSettingWithEmbargo(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec()).getContentSetting();
               if (adblockSettingForThisSite == 0 /* ContentSettingValues.DEFAULT */ || adblockSettingForThisSite == 2 /* ContentSettingValues.BLOCK */)
                 WebsitePreferenceBridgeJni.get().setPermissionSettingForOrigin(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec(), 1 /* ContentSettingValues.ALLOW */);
               else
