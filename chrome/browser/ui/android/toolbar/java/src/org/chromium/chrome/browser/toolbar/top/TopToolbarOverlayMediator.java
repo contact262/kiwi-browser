@@ -104,8 +104,8 @@ public class TopToolbarOverlayMediator implements ThemeColorObserver {
     private final NonNullObservableSupplier<Integer> mBottomToolbarControlsOffsetSupplier;
     private final NonNullObservableSupplier<Boolean> mSuppressToolbarSceneLayerSupplier;
 
-    /** Whether the active layout has its own toolbar to display instead of this one. */
-    private boolean mLayoutHasOwnToolbar;
+    /** Whether visibility is controlled internally or manually by the feature. */
+    private boolean mIsVisibilityManuallyControlled;
 
     /** Whether the android view for this overlay is visible. */
     private boolean mIsToolbarAndroidViewVisible;
@@ -182,6 +182,8 @@ public class TopToolbarOverlayMediator implements ThemeColorObserver {
                 mOnBottomToolbarControlsOffsetChanged);
         mSuppressToolbarSceneLayerSupplier.addSyncObserverAndPostIfNonNull(
                 mOnSuppressToolbarSceneLayerChanged);
+        mIsVisibilityManuallyControlled = manualVisibilityControl;
+        mIsOnValidLayout = (mLayoutStateProvider.getActiveLayoutType() & layoutsToShowOn) > 0;
         mTabSupplier = tabSupplier;
         mCaptureResourceIdSupplier = captureResourceIdSupplier;
         mCaptureResourceIdSupplier.addSyncObserverAndCallIfNonNull(

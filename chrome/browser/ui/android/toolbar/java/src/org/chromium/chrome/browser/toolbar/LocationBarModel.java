@@ -481,7 +481,7 @@ public class LocationBarModel implements ToolbarDataProvider, LocationBarDataPro
             }
 
             if (mTab.getUrl().getSpec().startsWith("devtools://"))
-                return buildUrlBarData(mTab.getUrl().getSpec(), mTab.getTitle(), "");
+                return buildUrlBarData(mTab.getUrl(), mTab.getTitle(), "");
 
             GURL gurl = getCurrentGurl();
             if (!UrlBarData.shouldShowUrl(gurl, isOffTheRecord())) {
