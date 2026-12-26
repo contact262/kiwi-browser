@@ -2111,10 +2111,6 @@ public class ToolbarPhone extends ToolbarLayout
                 return CaptureReadinessResult.readyWithSnapshotDifference(snapshotDifference);
             }
         }
-        if (mHandButton != null) {
-          if (!ContextUtils.getAppSharedPreferences().getBoolean("enable_bottom_toolbar", false) || !ContextUtils.getAppSharedPreferences().getBoolean("enable_overscroll_button", true))
-            mHandButton.setVisibility(GONE);
-        }
     }
 
     private PhoneCaptureStateToken generateToolbarSnapshotState() {

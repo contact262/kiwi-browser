@@ -1174,7 +1174,6 @@ class AppMenu implements OnKeyListener {
                     Gravity.NO_GRAVITY,
                     popupPosition[0],
                     popupPosition[1]);
-        }
         } catch (WindowManager.BadTokenException e) {
             // Intentionally ignore BadTokenException. This can happen in a real
             // edge case where parent.getWindowToken is not valid. See
