@@ -3449,7 +3449,8 @@ public abstract class ChromeActivity extends AsyncInitializationActivity
             RecordUserAction.record("MobileMenuTranslate");
             Tracker tracker = TrackerFactory.getTrackerForProfile(currentTab.getProfile());
             tracker.notifyEvent(EventConstants.TRANSLATE_MENU_BUTTON_CLICKED);
-            TranslateBridge.translateTabWhenReady(currentTab);
+            if (ContextUtils.getAppSharedPreferences().getString("active_translator", "").isEmpty()) {
+                TranslateBridge.translateTabWhenReady(currentTab);
             } else {
             String url = currentTab.getUrl().getSpec();
             if (currentTab != null && !url.isEmpty()) {
