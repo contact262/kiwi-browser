@@ -13,6 +13,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Color;
+import android.os.Build;
 import android.view.Window;
 
 import androidx.annotation.ColorInt;
@@ -20,6 +21,7 @@ import androidx.annotation.VisibleForTesting;
 
 import org.chromium.base.Callback;
 import org.chromium.base.CallbackController;
+import org.chromium.base.ContextUtils;
 import org.chromium.base.ObserverList;
 import org.chromium.base.TriState;
 import org.chromium.base.TriStateUtils;
@@ -40,6 +42,7 @@ import org.chromium.chrome.browser.layouts.LayoutManager;
 import org.chromium.chrome.browser.layouts.LayoutStateProvider;
 import org.chromium.chrome.browser.layouts.LayoutStateProvider.LayoutStateObserver;
 import org.chromium.chrome.browser.layouts.LayoutType;
+import org.chromium.chrome.browser.night_mode.GlobalNightModeStateProviderHolder;
 import org.chromium.chrome.browser.omnibox.suggestions.OmniboxSuggestionsVisualState;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabObserver;
@@ -283,7 +286,7 @@ class TabbedNavigationBarColorController
             mNavbarColorTransitionAnimation.cancel();
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && (ContextUtils.getAppSharedPreferences().getBoolean("darken_websites_enabled", false) || ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0) == 2 || (ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0) == 0 && GlobalNightModeStateProviderHolder.getInstance().isInNightMode())))
-            mWindow.setNavigationBarDividerColor(Color.parseColor("#FF000000"));
+            if (mContext instanceof Activity activity) activity.getWindow().setNavigationBarDividerColor(Color.parseColor("#FF000000"));
     }
 
     @Override
@@ -314,7 +317,7 @@ class TabbedNavigationBarColorController
             mLayoutManager.removeObserver(assumeNonNull(mLayoutStateObserver));
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && (ContextUtils.getAppSharedPreferences().getBoolean("darken_websites_enabled", false) || ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0) == 2 || (ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0) == 0 && GlobalNightModeStateProviderHolder.getInstance().isInNightMode())))
-            mWindow.setNavigationBarDividerColor(Color.parseColor("#FF000000"));
+            if (mContext instanceof Activity activity) activity.getWindow().setNavigationBarDividerColor(Color.parseColor("#FF000000"));
 
         mLayoutManager = layoutManager;
         mLayoutStateObserver =

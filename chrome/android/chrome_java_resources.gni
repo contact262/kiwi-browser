@@ -990,15 +990,8 @@ chrome_java_resources += [
   "java/res/layout/accessibility_tab_switcher_list_item.xml",  # Kiwi legacy resource
   "java/res/layout/account_divider_preference.xml",  # Kiwi legacy resource
   "java/res/layout/app_history_filter.xml",  # Kiwi legacy resource
-  "java/res/layout/autofill_editor_base.xml",  # Kiwi legacy resource
-  "java/res/layout/autofill_editor_base_buttons.xml",  # Kiwi legacy resource
-  "java/res/layout/autofill_local_card_editor.xml",  # Kiwi legacy resource
   "java/res/layout/autofill_local_profile_icon.xml",  # Kiwi legacy resource
-  "java/res/layout/autofill_migrate_address_profile_prompt.xml",  # Kiwi legacy resource
-  "java/res/layout/autofill_save_address_profile_prompt.xml",  # Kiwi legacy resource
   "java/res/layout/autofill_server_data_text_label.xml",  # Kiwi legacy resource
-  "java/res/layout/autofill_update_address_profile_prompt.xml",  # Kiwi legacy resource
-  "java/res/layout/autofill_vcn_enroll_bottom_sheet_content.xml",  # Kiwi legacy resource
   "java/res/layout/bookmark_action_bar.xml",  # Kiwi legacy resource
   "java/res/layout/bookmark_add_edit_folder_activity.xml",  # Kiwi legacy resource
   "java/res/layout/bookmark_folder_row.xml",  # Kiwi legacy resource
@@ -1064,7 +1057,6 @@ chrome_java_resources += [
   "java/res/menu/bookmark_action_bar_menu.xml",  # Kiwi legacy resource
   "java/res/menu/custom_tabs_menu.xml",  # Kiwi legacy resource
   "java/res/menu/main_menu.xml",  # Kiwi legacy resource
-  "java/res/menu/prefeditor_editor_menu.xml",  # Kiwi legacy resource
   "java/res/menu/save_password_preferences_action_bar_menu.xml",  # Kiwi legacy resource
   "java/res/values-xhdpi/dimens.xml",  # Kiwi legacy resource
   "java/res/xml/accessibility_preferences.xml",  # Kiwi legacy resource

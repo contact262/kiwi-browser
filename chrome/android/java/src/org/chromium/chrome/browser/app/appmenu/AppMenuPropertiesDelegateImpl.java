@@ -97,7 +97,6 @@ import org.chromium.components.browser_ui.accessibility.PageZoomProperties;
 import org.chromium.components.browser_ui.accessibility.PageZoomUtils;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetControllerProvider;
-import org.chromium.components.browser_ui.site_settings.ContentSettingsResources;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridgeJni;
 import org.chromium.components.commerce.core.CommerceFeatureUtils;
 import org.chromium.components.commerce.core.CommerceSubscription;
@@ -105,14 +104,13 @@ import org.chromium.components.commerce.core.IdentifierType;
 import org.chromium.components.commerce.core.ManagementType;
 import org.chromium.components.commerce.core.ShoppingService;
 import org.chromium.components.commerce.core.SubscriptionType;
-import org.chromium.components.content_settings.ContentSettingValues;
 import org.chromium.components.content_settings.ContentSettingsType;
-import org.chromium.components.dom_distiller.core.DomDistillerUrlUtils;
 import org.chromium.components.embedder_support.util.UrlConstants;
 import org.chromium.components.embedder_support.util.UrlUtilities;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
 import org.chromium.components.web_distiller.core.WebDistillerUrlUtils;
 import org.chromium.components.webapps.WebappsUtils;
+import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.modelutil.LayoutViewBuilder;
@@ -239,7 +237,7 @@ public abstract class AppMenuPropertiesDelegateImpl implements AppMenuProperties
                   spanString.setSpan(new ForegroundColorSpan(Color.GRAY), 0, spanString.length(), 0);
                   newlyAdded.setTitle(spanString);
                   newlyAdded.setTitleCondensed("Extension (inactive): " + extensionsInfo[1] + ": " + extensionsInfo[2]);
-                  newlyAdded.setIcon(ContentSettingsResources.getBlockedSquareIcon(mContext.getResources(), newlyAdded.getIcon()));
+                  
                 }
               }
               itemIndex++;
@@ -331,7 +329,7 @@ public abstract class AppMenuPropertiesDelegateImpl implements AppMenuProperties
         boolean isChromeScheme = url.startsWith(UrlConstants.CHROME_URL_PREFIX)
                 || url.startsWith(UrlConstants.CHROME_NATIVE_URL_PREFIX);
         // Also hide adblock desktop site on Reader Mode.
-        boolean isDistilledPage = DomDistillerUrlUtils.isDistilledPage(url);
+        boolean isDistilledPage = WebDistillerUrlUtils.isDistilledPage(currentTab.getUrl());
 
         // adsEnabled means "adBlockingEnabled"
         boolean itemVisible = canShowAdblockMenu
@@ -340,13 +338,13 @@ public abstract class AppMenuPropertiesDelegateImpl implements AppMenuProperties
             adblockMenuRow.setVisible(itemVisible);
         if (!itemVisible) return;
 
-        boolean adBlockIsActive = (WebsitePreferenceBridgeJni.get().isContentSettingEnabled(Profile.getLastUsedRegularProfile(), ContentSettingsType.ADS) == false);
+        boolean adBlockIsActive = (WebsitePreferenceBridgeJni.get().isContentSettingEnabled(currentTab.getProfile(), ContentSettingsType.ADS) == false);
         if (!adBlockIsActive) {
             adblockMenuCheck.setChecked(false);
             adblockMenuLabel.setIcon(R.drawable.ic_adblock_off);
         } else {
-            int adblockSettingForThisSite = WebsitePreferenceBridgeJni.get().getPermissionSettingForOrigin(Profile.getLastUsedRegularProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec());
-            if (adblockSettingForThisSite == ContentSettingValues.DEFAULT || adblockSettingForThisSite == ContentSettingValues.BLOCK){
+            int adblockSettingForThisSite = WebsitePreferenceBridgeJni.get().getPermissionSettingForOrigin(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec());
+            if (adblockSettingForThisSite == 0 /* ContentSettingValues.DEFAULT */ || adblockSettingForThisSite == 2 /* ContentSettingValues.BLOCK */){
                 adblockMenuCheck.setChecked(true);
                 adblockMenuLabel.setIcon(R.drawable.ic_adblock_on);
             }

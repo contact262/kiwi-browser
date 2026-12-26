@@ -345,4 +345,13 @@ found in the LICENSE file.
     <item type="id" name="toggle_caret_browsing" />
     <item type="id" name="view_id_tag_key" />
     <!-- go/keep-sorted end -->
+    <item type="id" name="adblock_check_id" />
+    <item type="id" name="adblock_id" />
+    <item type="id" name="adblock_row_menu_id" />
+    <item type="id" name="clear_data_menu_id" />
+    <item type="id" name="developer_tools_id" />
+    <item type="id" name="disable_proxy_id" />
+    <item type="id" name="exit_id" />
+    <item type="id" name="extensions_id" />
+    <item type="id" name="night_mode_switcher_id" />
 </resources>

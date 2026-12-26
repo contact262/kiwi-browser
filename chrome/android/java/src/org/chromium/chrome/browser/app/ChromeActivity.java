@@ -309,15 +309,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.chromium.base.ContextUtils;
-import org.chromium.chrome.browser.ApplicationLifetime;
 import org.chromium.chrome.browser.AppMenuBridge;
-import org.chromium.chrome.browser.browsing_data.ClearBrowsingDataTabsFragment;
 import org.chromium.chrome.browser.night_mode.WebContentsDarkModeController;
-import org.chromium.chrome.browser.preferences.SharedPreferencesManager;
 import org.chromium.chrome.browser.night_mode.ThemeType;
-import org.chromium.chrome.browser.settings.SettingsLauncherImpl;
-import org.chromium.components.browser_ui.settings.SettingsLauncher;
-import org.chromium.components.content_settings.ContentSettingValues;
 import org.chromium.components.content_settings.ContentSettingsType;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridge;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridgeJni;
@@ -413,6 +407,7 @@ public abstract class ChromeActivity extends AsyncInitializationActivity
     // TODO(crbug.com/40631552): Pull MenuOrKeyboardActionController out of ChromeActivity.
     private final List<MenuOrKeyboardActionController.MenuOrKeyboardActionHandler>
             mMenuActionHandlers = new ArrayList<>();
+    private @Nullable String mMenuTitleCondensed;
 
     /**
      * The RootUiCoordinator associated with the activity. This variable is held to facilitate
@@ -3629,15 +3624,15 @@ public abstract class ChromeActivity extends AsyncInitializationActivity
         }
 
         if (id == R.id.adblock_id || id == R.id.adblock_check_id) {
-            boolean adBlockIsActive = (WebsitePreferenceBridgeJni.get().isContentSettingEnabled(Profile.getLastUsedRegularProfile(), ContentSettingsType.ADS) == false);
+            boolean adBlockIsActive = (WebsitePreferenceBridgeJni.get().isContentSettingEnabled(currentTab.getProfile(), ContentSettingsType.ADS) == false);
             if (!adBlockIsActive) {
-              WebsitePreferenceBridgeJni.get().setContentSettingEnabled(Profile.getLastUsedRegularProfile(), ContentSettingsType.ADS, false); // BLOCK
+              WebsitePreferenceBridgeJni.get().setContentSettingEnabled(currentTab.getProfile(), ContentSettingsType.ADS, false); // BLOCK
             } else {
-              int adblockSettingForThisSite = WebsitePreferenceBridgeJni.get().getPermissionSettingForOrigin(Profile.getLastUsedRegularProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec());
-              if (adblockSettingForThisSite == ContentSettingValues.DEFAULT || adblockSettingForThisSite == ContentSettingValues.BLOCK)
-                WebsitePreferenceBridgeJni.get().setPermissionSettingForOrigin(Profile.getLastUsedRegularProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec(), ContentSettingValues.ALLOW);
+              int adblockSettingForThisSite = WebsitePreferenceBridgeJni.get().getPermissionSettingForOrigin(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec());
+              if (adblockSettingForThisSite == 0 /* ContentSettingValues.DEFAULT */ || adblockSettingForThisSite == 2 /* ContentSettingValues.BLOCK */)
+                WebsitePreferenceBridgeJni.get().setPermissionSettingForOrigin(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec(), 1 /* ContentSettingValues.ALLOW */);
               else
-                WebsitePreferenceBridgeJni.get().setPermissionSettingForOrigin(Profile.getLastUsedRegularProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec(), ContentSettingValues.DEFAULT);
+                WebsitePreferenceBridgeJni.get().setPermissionSettingForOrigin(currentTab.getProfile(), ContentSettingsType.ADS, currentTab.getUrl().getSpec(), currentTab.getUrl().getSpec(), 0 /* ContentSettingValues.DEFAULT */);
             }
             currentTab.stopLoading();
             currentTab.reload();
@@ -3682,22 +3677,20 @@ public abstract class ChromeActivity extends AsyncInitializationActivity
             boolean isDarkModeEnabled = ContextUtils.getAppSharedPreferences().getBoolean("darken_websites_enabled", false);
             if (!isDarkModeEnabled) {
               getWindow().setBackgroundDrawable(new ColorDrawable(
-                          ApiCompatibilityUtils.getColor(getResources(),
-                          R.color.media_viewer_bg)));
+                          getResources().getColor(R.color.media_viewer_bg, getTheme())));
               int currentTheme = ContextUtils.getAppSharedPreferences().getInt("ui_theme_setting", 0);
-              SharedPreferencesManager.getInstance().writeBooleanSync("darken_websites_enabled", true);
-              SharedPreferencesManager.getInstance().writeIntUnchecked("previous_ui_theme_setting", currentTheme);
-              SharedPreferencesManager.getInstance().writeInt("ui_theme_setting", ThemeType.DARK);
+              ContextUtils.getAppSharedPreferences().edit().putBoolean("darken_websites_enabled", true).commit();
+              ContextUtils.getAppSharedPreferences().edit().putInt("previous_ui_theme_setting", currentTheme).apply();
+              ContextUtils.getAppSharedPreferences().edit().putInt("ui_theme_setting", ThemeType.DARK).apply();
             } else {
               getWindow().setBackgroundDrawable(new ColorDrawable(
-                          ApiCompatibilityUtils.getColor(getResources(),
-                          R.color.resizing_background_color)));
+                          getResources().getColor(R.color.media_viewer_bg, getTheme())));
               int previousTheme = ContextUtils.getAppSharedPreferences().getInt("previous_ui_theme_setting", 0);
-              SharedPreferencesManager.getInstance().writeBooleanSync("darken_websites_enabled", false);
-              SharedPreferencesManager.getInstance().writeInt("ui_theme_setting", previousTheme);
+              ContextUtils.getAppSharedPreferences().edit().putBoolean("darken_websites_enabled", false).commit();
+              ContextUtils.getAppSharedPreferences().edit().putInt("ui_theme_setting", previousTheme).apply();
             }
             WebsitePreferenceBridge.setContentSettingEnabled(
-                    Profile.getLastUsedRegularProfile(), ContentSettingsType.AUTO_DARK_WEB_CONTENT, ContextUtils.getAppSharedPreferences().getBoolean("darken_websites_enabled", false));
+                    currentTab.getProfile(), ContentSettingsType.AUTO_DARK_WEB_CONTENT, ContextUtils.getAppSharedPreferences().getBoolean("darken_websites_enabled", false));
             currentTab.getWebContents().notifyRendererPreferenceUpdate();
         }
 
@@ -3713,14 +3706,17 @@ public abstract class ChromeActivity extends AsyncInitializationActivity
 
         if (id == R.id.clear_data_menu_id) {
             RecordUserAction.record("ClearBrowsingDataFromMainMenu");
-            SettingsLauncher settingsLauncher = new SettingsLauncherImpl();
-            settingsLauncher.launchSettingsActivity(this, ClearBrowsingDataTabsFragment.class);
+            TabCreator clearDataTabCreator = getTabCreator(currentTab.isIncognito());
+            if (clearDataTabCreator != null) {
+              clearDataTabCreator.createNewTab(
+                      new LoadUrlParams("chrome://settings/clearBrowserData", PageTransition.LINK),
+                      TabLaunchType.FROM_CHROME_UI, getActivityTab());
+            }
         }
 
         if (id == R.id.exit_id) {
             RecordUserAction.record("MobileMenuExit");
-            getTabModelSelector().closeAllTabs();
-            ApplicationLifetime.terminate(false);
+            finishAffinity();
         }
 
         if (id == R.id.view_source

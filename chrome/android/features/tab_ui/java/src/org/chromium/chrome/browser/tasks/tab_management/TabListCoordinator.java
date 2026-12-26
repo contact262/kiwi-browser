@@ -9,6 +9,8 @@ import static org.chromium.chrome.browser.tasks.tab_management.RecyclerViewScrol
 import static org.chromium.chrome.browser.tasks.tab_management.TabProperties.TAB_ID;
 
 import android.app.Activity;
+import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.graphics.PointF;
 import android.graphics.Rect;
 import android.util.Size;
@@ -30,6 +32,7 @@ import androidx.recyclerview.widget.RecyclerView.ItemAnimator.ItemAnimatorFinish
 import androidx.recyclerview.widget.RecyclerView.OnItemTouchListener;
 
 import org.chromium.base.Callback;
+import org.chromium.base.ContextUtils;
 import org.chromium.base.Log;
 import org.chromium.base.ObserverList;
 import org.chromium.base.Token;
@@ -422,7 +425,7 @@ public class TabListCoordinator implements PriceWelcomeMessageProvider, DestroyO
                             }
                         };
                 mRecyclerView.setLayoutManager(gridLayoutManager);
-                if (ContextUtils.getAppSharedPreferences().getString("active_tabswitcher", "default").equals("classic") && componentName != "TabGridDialogInSwitcher" && componentName != "TabGridDialogFromStrip")
+                if (ContextUtils.getAppSharedPreferences().getString("active_tabswitcher", "default").equals("classic"))
                     mRecyclerView.addItemDecoration(new ClassicStyleSwitcher());
                 mMediator.registerOrientationListener(gridLayoutManager);
                 mMediator.updateSpanCount(

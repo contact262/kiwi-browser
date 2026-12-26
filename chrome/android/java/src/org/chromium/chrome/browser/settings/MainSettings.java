@@ -296,7 +296,7 @@ public class MainSettings extends ChromeBaseSettingsFragment
             templateUrlService.addObserver(this);
         }
 
-        Preference safetyCheck = findPreference(PREF_SAFETY_CHECK);
+        Preference safetyCheck = findPreference("safety_check");
         if (safetyCheck != null)
             getPreferenceScreen().removePreference(safetyCheck);
 

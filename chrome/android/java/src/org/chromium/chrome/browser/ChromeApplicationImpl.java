@@ -34,7 +34,6 @@ import org.chromium.components.module_installer.util.ModuleUtil;
 import org.chromium.url.GURL;
 
 import org.chromium.base.ContextUtils;
-import org.chromium.chrome.browser.preferences.SharedPreferencesManager;
 import org.chromium.chrome.browser.night_mode.ThemeType;
 
 /**
@@ -54,9 +53,9 @@ public class ChromeApplicationImpl extends SplitCompatApplication.Impl {
 
         boolean migrateToDarkTheme = ContextUtils.getAppSharedPreferences().getString("active_theme", "").equals("Diamond Black");
         if (migrateToDarkTheme) {
-            SharedPreferencesManager.getInstance().writeIntUnchecked("previous_ui_theme_setting", ThemeType.DARK);
-            SharedPreferencesManager.getInstance().writeInt("ui_theme_setting", ThemeType.DARK);
-            SharedPreferencesManager.getInstance().writeStringUnchecked("active_theme", "");
+            ContextUtils.getAppSharedPreferences().edit().putInt("previous_ui_theme_setting", ThemeType.DARK).apply();
+            ContextUtils.getAppSharedPreferences().edit().putInt("ui_theme_setting", ThemeType.DARK).apply();
+            ContextUtils.getAppSharedPreferences().edit().putString("active_theme", "").apply();
         }
 
         // This Impl is only instantiated in the browser process; SplitChromeApplication uses the
