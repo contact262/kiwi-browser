@@ -33,21 +33,18 @@ found in the LICENSE file.
         android:fragment="org.chromium.chrome.browser.search_engines.settings.SearchEngineSettings"
         android:key="search_engine"
         android:order="6"
-        android:icon="@drawable/ics_search_engine"
         android:title="@string/search_engine_settings"
         app:iconTint="@color/default_icon_color_tint_list"/>
     <org.chromium.components.browser_ui.settings.ChromeBasePreference
         android:fragment="org.chromium.chrome.browser.homepage.settings.HomepageSettings"
         android:key="homepage"
         android:order="7"
-        android:icon="@drawable/ics_edit_homepage"
         android:title="@string/options_homepage_title"
         app:iconTint="@color/default_icon_color_tint_list"/>
     <org.chromium.components.browser_ui.settings.ChromeBasePreference
         android:fragment="org.chromium.chrome.browser.language.settings.LanguageSettings"
         android:key="languages"
         android:order="20"
-        android:icon="@drawable/ics_languages"
         android:title="@string/language_settings"
         app:iconTint="@color/default_icon_color_tint_list"/>
     <org.chromium.components.browser_ui.settings.ChromeBasePreference

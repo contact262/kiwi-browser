@@ -22,7 +22,7 @@ found in the LICENSE file.
               <item android:id="@+id/bookmark_this_page_id"
                 android:title="@string/accessibility_menu_bookmark"
                 android:titleCondensed="@string/menu_bookmark"
-                android:icon="@drawable/star_outline_24dp"/>
+                android:icon="@drawable/btn_star_filled"/>
               <item android:id="@+id/offline_page_id"
                 android:title="@string/download_page"
                 android:titleCondensed="@string/menu_download"
@@ -61,7 +61,7 @@ found in the LICENSE file.
             android:title="@string/menu_history"
             android:icon="@drawable/ic_history_googblue_24dp" />
         <item android:id="@+id/tinker_tank_menu_id"
-            android:title="@string/menu_tinker_tank"
+            android:title="Tinker Tank"
             android:icon="@drawable/ic_add_box_rounded_corner" />
         <item android:id="@+id/quick_delete_menu_id"
             android:title="@string/menu_quick_delete"
@@ -70,7 +70,7 @@ found in the LICENSE file.
             android:title="@null" />
         <item android:id="@+id/downloads_menu_id"
             android:title="@string/menu_downloads"
-            android:icon="@drawable/infobar_download_complete" />
+            android:icon="@drawable/ic_file_download_white_24dp" />
         <item android:id="@+id/all_bookmarks_menu_id"
             android:title="@string/menu_bookmarks"
             android:icon="@drawable/btn_star_filled" />
@@ -111,11 +111,11 @@ found in the LICENSE file.
             android:title="@string/menu_listen_to_this_page"
             android:icon="@drawable/ic_play_circle" />
         <item android:id="@+id/universal_install"
-            android:title="@string/menu_add_to_homescreen"
+            android:title="Add to Home screen"
             android:icon="@drawable/ic_add_to_home_screen" />
         <item android:id="@+id/open_webapk_id"
-            android:title="@string/menu_open_webapk"
-            android:icon="@drawable/ic_open_webapk" />
+            android:title="Open app"
+            android:icon="@drawable/ic_open_in_browser" />
         <item android:id="@+id/request_desktop_site_row_menu_id"
             android:title="@null">
           <menu>
@@ -147,7 +147,7 @@ found in the LICENSE file.
         <item android:id="@id/divider_line_id"
             android:title="@null" />
         <item android:id="@+id/reader_mode_prefs_id"
-            android:title="@string/menu_reader_mode_prefs"
+            android:title="Reader mode"
             android:icon="@drawable/reader_mode_prefs_icon" />
         <item android:id="@+id/preferences_id"
             android:title="@string/menu_settings"
@@ -159,7 +159,7 @@ found in the LICENSE file.
             android:title="@null" />
         <item android:id="@+id/managed_by_menu_id"
             android:title="@string/managed_browser"
-            android:icon="@drawable/ic_business" />
+            android:icon="@drawable/settings_cog" />
     </group>
 
     <!-- Items shown only in the tab switcher -->
@@ -178,7 +178,7 @@ found in the LICENSE file.
             android:title="@string/menu_close_all_incognito_tabs"
             android:icon="@drawable/ic_close_all_tabs" />
         <item android:id="@id/tinker_tank_menu_id"
-            android:title="@string/menu_tinker_tank"
+            android:title="Tinker Tank"
             android:icon="@drawable/ic_add_box_rounded_corner" />
         <item android:id="@+id/menu_select_tabs"
             android:title="@string/menu_select_tabs"
