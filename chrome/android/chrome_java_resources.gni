@@ -986,25 +986,17 @@ chrome_java_resources += [
   "java/res/drawable-xxxhdpi/tabswitcher_border_frame_inner_shadow.9.png",  # Kiwi legacy resource
   "java/res/drawable-xxxhdpi/tabswitcher_border_frame_shadow.9.png",  # Kiwi legacy resource
   "java/res/drawable-xxxhdpi/verify_checkmark.png",  # Kiwi legacy resource
-  "java/res/layout/accessibility_tab_switcher.xml",  # Kiwi legacy resource
-  "java/res/layout/accessibility_tab_switcher_list_item.xml",  # Kiwi legacy resource
   "java/res/layout/account_divider_preference.xml",  # Kiwi legacy resource
   "java/res/layout/app_history_filter.xml",  # Kiwi legacy resource
-  "java/res/layout/autofill_local_profile_icon.xml",  # Kiwi legacy resource
   "java/res/layout/autofill_server_data_text_label.xml",  # Kiwi legacy resource
   "java/res/layout/bookmark_action_bar.xml",  # Kiwi legacy resource
   "java/res/layout/bookmark_add_edit_folder_activity.xml",  # Kiwi legacy resource
   "java/res/layout/bookmark_folder_row.xml",  # Kiwi legacy resource
-  "java/res/layout/bookmark_folder_select_activity.xml",  # Kiwi legacy resource
   "java/res/layout/bookmark_item_row.xml",  # Kiwi legacy resource
-  "java/res/layout/bookmark_save_flow.xml",  # Kiwi legacy resource
-  "java/res/layout/clear_browsing_data_tabs.xml",  # Kiwi legacy resource
   "java/res/layout/compact_price_drop_view.xml",  # Kiwi legacy resource
   "java/res/layout/context_menu_share_row.xml",  # Kiwi legacy resource
   "java/res/layout/contextual_search_related_searches_in_content_view.xml",  # Kiwi legacy resource
   "java/res/layout/custom_tabs_navigation_bar.xml",  # Kiwi legacy resource
-  "java/res/layout/custom_tabs_toolbar.xml",  # Kiwi legacy resource
-  "java/res/layout/drag_drop_target_view.xml",  # Kiwi legacy resource
   "java/res/layout/editable_option_editor_footer.xml",  # Kiwi legacy resource
   "java/res/layout/editable_option_editor_icons.xml",  # Kiwi legacy resource
   "java/res/layout/empty_background_view_tablet.xml",  # Kiwi legacy resource
