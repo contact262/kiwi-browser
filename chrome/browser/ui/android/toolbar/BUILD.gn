@@ -490,8 +490,6 @@ android_resources("java_resources") {
     "java/res/drawable-xxxhdpi/incognito_simple.png",  # Kiwi legacy resource
     "java/res/drawable-xxxhdpi/incognito_switch.png",  # Kiwi legacy resource
     "java/res/drawable-xxxhdpi/popup_bg_bottom.9.png",  # Kiwi legacy resource
-    "java/res/layout/start_top_toolbar.xml",  # Kiwi legacy resource
-    "java/res/layout/tab_switcher_toolbar.xml",  # Kiwi legacy resource
   ]
 
   deps = [
