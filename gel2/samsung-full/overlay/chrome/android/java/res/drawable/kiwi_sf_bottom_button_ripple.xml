@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Kiwi samsung-full clean-room: ripple tombol bottom bar membulat
+     radius besar, mask membatasi ripple ke bentuk tombol. -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/kiwi_sf_pill_bg">
+    <item android:id="@android:id/mask">
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/kiwi_sf_bottom_button_ripple_radius" />
+            <solid android:color="@color/kiwi_sf_bg" />
+        </shape>
+    </item>
+</ripple>

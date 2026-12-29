@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Kiwi samsung-full clean-room: sheet menu/tab radius atas besar. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners
+        android:topLeftRadius="@dimen/kiwi_sf_sheet_radius"
+        android:topRightRadius="@dimen/kiwi_sf_sheet_radius" />
+    <solid android:color="@color/kiwi_sf_bg" />
+</shape>

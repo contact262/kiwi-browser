@@ -61,10 +61,11 @@ CRX_REL = "chrome/android/assets/kiwi_shields/kiwi-shields.crx"
 LOADER_H_REL = "chrome/browser/extensions/kiwi_bundled_extension_loader.h"
 LOADER_CC_REL = "chrome/browser/extensions/kiwi_bundled_extension_loader.cc"
 EXT_ID = "anomahfkcikagdhjepnobjigllpcajao"
-EXT_VERSION = "0.2.1"
+EXT_VERSION = "0.2.2"
 # CRX terintegrasi gel2 (popup level per situs + badge + AMOLED popup sudah
 # di dalamnya; lane adblock lama 0.2.0 basi, jangan dipakai).
-CRX_SHA256 = "6ec5bff02e7f9255c7b8ec352e7d1849cc22b4103e620f6fa7477e4e66f78744"
+# 0.2.2 rust DAT + copy-link, repack 1964889 B
+CRX_SHA256 = "1443c2af3e07b3eac9e12b7e7cd1bdfd0a6d07ecc9b23b70a0dd14fc883b9749"
 MARK = "KIWI159-GEL2-ADBLOCK-AMOLED"
 
 AMOLED_OVERRIDES = {

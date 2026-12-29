@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Kiwi samsung-full clean-room menu grid item: lingkaran ikon 48dp +
+     label 12sp di bawahnya, sel 72x76dp. Layout baru milik Kiwi, bukan
+     layout Samsung. Dipakai adapter menu grid tahap B; AppMenu stock
+     (ListView) belum diganti oleh patch resource ini. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/kiwi_sf_menu_grid_item"
+    android:layout_width="@dimen/kiwi_sf_menu_cell_width"
+    android:layout_height="@dimen/kiwi_sf_menu_cell_height"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:paddingTop="@dimen/kiwi_sf_menu_cell_padding_top"
+    android:background="?android:attr/selectableItemBackgroundBorderless">
+
+    <FrameLayout
+        android:layout_width="@dimen/kiwi_sf_menu_icon_circle"
+        android:layout_height="@dimen/kiwi_sf_menu_icon_circle"
+        android:background="@drawable/kiwi_sf_menu_icon_circle_bg">
+
+        <ImageView
+            android:id="@+id/kiwi_sf_menu_grid_icon"
+            android:layout_width="@dimen/kiwi_sf_icon_size"
+            android:layout_height="@dimen/kiwi_sf_icon_size"
+            android:layout_gravity="center"
+            android:importantForAccessibility="no" />
+    </FrameLayout>
+
+    <TextView
+        android:id="@+id/kiwi_sf_menu_grid_label"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="1"
+        android:textColor="@color/kiwi_sf_text"
+        android:textSize="@dimen/kiwi_sf_menu_label_text_size" />
+</LinearLayout>

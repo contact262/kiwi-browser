@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Kiwi samsung-full clean-room icon: drawn from simple geometric strokes
+     for Kiwi 159. Not a Samsung asset, path, or trace. Tint via android:tint
+     / ImageView tint at the call site; default stroke uses kiwi_sf_icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M8,20 L8,10 A1.6,1.6 0 0,1 11.2,10 L11.2,6.5 A1.6,1.6 0 0,1 14.4,6.5 L14.4,9 L16,8 A1.8,1.8 0 0,1 18.5,10.5 L17,17 A5,5 0 0,1 12,20 Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="@color/kiwi_sf_icon"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="@android:color/transparent" />
+</vector>

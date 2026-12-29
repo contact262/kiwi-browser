@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Kiwi samsung-full clean-room: latar bottom bar radius atas besar
+     (target Kiwi, dimen Samsung tidak terdekode). Skin overlay saja. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners
+        android:topLeftRadius="@dimen/kiwi_sf_bottom_bar_corner_radius"
+        android:topRightRadius="@dimen/kiwi_sf_bottom_bar_corner_radius" />
+    <solid android:color="@color/kiwi_sf_bg" />
+</shape>

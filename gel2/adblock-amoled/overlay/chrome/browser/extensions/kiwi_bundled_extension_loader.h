@@ -38,7 +38,7 @@ class KiwiBundledExtensionLoader : public ExternalLoader {
   static constexpr char kExtensionId[] = "anomahfkcikagdhjepnobjigllpcajao";
   // Must match manifest.json "version" inside the CRX. Bump both together;
   // OnExternalExtensionFileFound only upgrades when this increases.
-  static constexpr char kExtensionVersion[] = "0.2.1";
+  static constexpr char kExtensionVersion[] = "0.2.2";
   static constexpr char kAssetPath[] =
       "assets/kiwi_shields/kiwi-shields.crx";
 

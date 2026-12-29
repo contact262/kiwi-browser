@@ -1,0 +1,13 @@
+[package]
+name = "kiwi-download-core"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room multi-part/resume download core for Kiwi 159 graft A (1DM behaviour reference only). Pure std, no external crates."
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "kiwi_download_core"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3

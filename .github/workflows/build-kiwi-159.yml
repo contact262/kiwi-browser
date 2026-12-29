@@ -375,6 +375,13 @@ jobs:
             python3 ci/gel2/diet/patch_locale_trim.py --src chromium/src || gel2_rc=1
             python3 ci/gel2/toolbar/apply_toolbar159.py --root chromium/src --mode kiwi || gel2_rc=1
             python3 ci/gel2/adblock-amoled/apply_kiwi159_adblock_amoled.py --chromium-src chromium/src || gel2_rc=1
+            python3 ci/gel2/samsung-full/apply_samsung_full159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/bare/apply_bare159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/quetta/apply_quetta159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/brave/apply_brave159.py --root chromium/src --skip-cookie || gel2_rc=1
+            python3 ci/gel2/cromite/apply_cromite159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/devtools/apply_devtools159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/rust/patch_rust159.py --src chromium/src --args-gn chromium/src/out/Release/args.gn || gel2_rc=1
             if [ "$gel2_rc" != "0" ]; then echo "::error::Satu/lebih patcher gel2 gagal (lihat log di atas, semua dijalankan)"; exit 1; fi
             # Gate grep di POHON BUILD (bukan overlay; pelajaran gel2 160)
             grep -q 'getBoolean("enable_bottom_toolbar", true)' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/app/MainLayoutSwitcher.java
@@ -385,12 +392,46 @@ jobs:
             test -f chromium/src/chrome/android/assets/kiwi_shields/kiwi-shields.crx
             grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/chrome_public_apk_tmpl.gni chromium/src/chrome/android/BUILD.gn
             grep -q 'extractNativeLibs="true"' chromium/src/chrome/android/java/AndroidManifest.xml
+            grep -q 'kiwi_sf_nav_row_height' chromium/src/chrome/android/java/res/values/dimens.xml
+            test -f chromium/src/chrome/android/java/res/drawable/ic_kiwi_sf_menu.xml
+            grep -rq 'KIWI159-QUETTA' chromium/src/components/external_intents/
+            grep -q 'kiwi_bare_bottom_bar_height' chromium/src/chrome/android/java/res/values/dimens.xml
+            grep -q 'kiwi_bare_bg">\#000000' chromium/src/chrome/android/java/res/values-night/colors.xml
+            grep -q 'BareCustomize.java' chromium/src/chrome/browser/ui/android/toolbar/BUILD.gn
+            grep -q 'SamsungFullCustomize.java' chromium/src/chrome/browser/ui/android/toolbar/BUILD.gn
+            grep -rq 'KIWI159-CROMITE' chromium/src/chrome/android/java/res/menu/
+            grep -rq 'KIWI159-DEVTOOLS' chromium/src/chrome/android/java/src/ chromium/src/chrome/android/java/res/values/strings.xml
+            grep -q 'main_bottombar.xml' chromium/src/chrome/android/chrome_java_resources.gni
+            ! grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/java/AndroidManifest.xml chromium/src/chrome/android/java/AndroidManifest_monochrome.xml chromium/src/chrome/android/java/AndroidManifest_trichrome_chrome.xml
+            python3 - <<'PYEOF'
+            import io, zipfile
+            data=open('ci/gel2/adblock-amoled/overlay/chrome/android/assets/kiwi_shields/kiwi-shields.crx','rb').read()
+            z=zipfile.ZipFile(io.BytesIO(data[data.find(b'PK\x03\x04'):]))
+            assert 'shared/copy-link.js' in z.namelist(), 'copy-link absen di CRX'
+            assert b'KIWI159-COPYLINK' in z.read('background/service-worker.js')
+            print('GATE-COPYLINK-CRX-OK', len(data))
+            PYEOF
             echo "GATE-GEL2-OK"
             find chromium/src -not -path '*/.git/*' -newer /tmp/gel2-marker -print0 | xargs -0 -r touch -h -d "@$SOURCE_EPOCH" --
           fi
           cd chromium/src
           gn gen out/Release
           gn args out/Release --list --short | head -40 || true
+
+      - name: Preflight resource+manifest (gagal cepat, pelajaran run 52451951517)
+        if: inputs.gel2 == 'true'
+        run: |
+          set -uo pipefail
+          export PATH="$PWD/depot_tools:$PATH"
+          NINJA="$PWD/chromium/src/third_party/ninja/ninja"
+          [ -x "$NINJA" ] || NINJA="$(command -v ninja)"
+          timeout --signal=TERM --kill-after=60s 40m \
+            "$NINJA" -C chromium/src/out/Release -j 4 \
+            chrome/android:chrome_app_java_resources \
+            chrome/android:chrome_public_apk__build_config_crbug_908819
+          rc=$?
+          echo "preflight rc=$rc"
+          exit "$rc"
 
       - name: Ninja hop1 (timeout, lalu checkpoint)
         id: ninja
@@ -636,6 +677,13 @@ jobs:
             python3 ci/gel2/diet/patch_locale_trim.py --src chromium/src || gel2_rc=1
             python3 ci/gel2/toolbar/apply_toolbar159.py --root chromium/src --mode kiwi || gel2_rc=1
             python3 ci/gel2/adblock-amoled/apply_kiwi159_adblock_amoled.py --chromium-src chromium/src || gel2_rc=1
+            python3 ci/gel2/samsung-full/apply_samsung_full159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/bare/apply_bare159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/quetta/apply_quetta159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/brave/apply_brave159.py --root chromium/src --skip-cookie || gel2_rc=1
+            python3 ci/gel2/cromite/apply_cromite159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/devtools/apply_devtools159.py --root chromium/src || gel2_rc=1
+            python3 ci/gel2/rust/patch_rust159.py --src chromium/src --args-gn chromium/src/out/Release/args.gn || gel2_rc=1
             if [ "$gel2_rc" != "0" ]; then echo "::error::Satu/lebih patcher gel2 gagal (lihat log di atas, semua dijalankan)"; exit 1; fi
             # Gate grep di POHON BUILD (bukan overlay; pelajaran gel2 160)
             grep -q 'getBoolean("enable_bottom_toolbar", true)' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/app/MainLayoutSwitcher.java
@@ -646,6 +694,25 @@ jobs:
             test -f chromium/src/chrome/android/assets/kiwi_shields/kiwi-shields.crx
             grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/chrome_public_apk_tmpl.gni chromium/src/chrome/android/BUILD.gn
             grep -q 'extractNativeLibs="true"' chromium/src/chrome/android/java/AndroidManifest.xml
+            grep -q 'kiwi_sf_nav_row_height' chromium/src/chrome/android/java/res/values/dimens.xml
+            test -f chromium/src/chrome/android/java/res/drawable/ic_kiwi_sf_menu.xml
+            grep -rq 'KIWI159-QUETTA' chromium/src/components/external_intents/
+            grep -q 'kiwi_bare_bottom_bar_height' chromium/src/chrome/android/java/res/values/dimens.xml
+            grep -q 'kiwi_bare_bg">\#000000' chromium/src/chrome/android/java/res/values-night/colors.xml
+            grep -q 'BareCustomize.java' chromium/src/chrome/browser/ui/android/toolbar/BUILD.gn
+            grep -q 'SamsungFullCustomize.java' chromium/src/chrome/browser/ui/android/toolbar/BUILD.gn
+            grep -rq 'KIWI159-CROMITE' chromium/src/chrome/android/java/res/menu/
+            grep -rq 'KIWI159-DEVTOOLS' chromium/src/chrome/android/java/src/ chromium/src/chrome/android/java/res/values/strings.xml
+            grep -q 'main_bottombar.xml' chromium/src/chrome/android/chrome_java_resources.gni
+            ! grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/java/AndroidManifest.xml chromium/src/chrome/android/java/AndroidManifest_monochrome.xml chromium/src/chrome/android/java/AndroidManifest_trichrome_chrome.xml
+            python3 - <<'PYEOF'
+            import io, zipfile
+            data=open('ci/gel2/adblock-amoled/overlay/chrome/android/assets/kiwi_shields/kiwi-shields.crx','rb').read()
+            z=zipfile.ZipFile(io.BytesIO(data[data.find(b'PK\x03\x04'):]))
+            assert 'shared/copy-link.js' in z.namelist(), 'copy-link absen di CRX'
+            assert b'KIWI159-COPYLINK' in z.read('background/service-worker.js')
+            print('GATE-COPYLINK-CRX-OK', len(data))
+            PYEOF
             echo "GATE-GEL2-OK"
             find chromium/src -not -path '*/.git/*' -newer /tmp/gel2-marker -print0 | xargs -0 -r touch -h -d "@$SOURCE_EPOCH" --
           fi
@@ -714,6 +781,10 @@ jobs:
           crx = [n for n in names if n.endswith("kiwi-shields.crx")]
           print("crx:", [(n, info[n].compress_type, info[n].file_size) for n in crx])
           assert crx and info[crx[0]].compress_type == zipfile.ZIP_STORED, "CRX harus Stored"
+          assert info[crx[0]].file_size == 1964889, f"CRX 0.2.2+copy-link harus 1964889 B, dapat {info[crx[0]].file_size}"
+          xr = [n for n in names if any(k in n for k in ("impress", "androidx.xr", "arcore_sdk"))]
+          print("xr libs:", xr)
+          assert not xr, f"stack XR harus absen: {xr}"
           lib = [n for n in names if n.endswith("libchrome.so")]
           print("libchrome:", [(n, info[n].compress_type, info[n].file_size, info[n].compress_size) for n in lib])
           assert lib and info[lib[0]].compress_type == zipfile.ZIP_DEFLATED, "libchrome harus Defl"

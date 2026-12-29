@@ -189,6 +189,23 @@ def patch_layout(root, check, overlay_only):
              "saran omnibox wajib dicek di HP")
     write(root / MAIN_BOTTOM_XML, bottom, check)
     note("applied:main_bottombar.xml-generated")
+    # Run 52451951517: prepare_resources gagal file tidak terdaftar di
+    # sources chrome_app_java_resources. Daftarkan di gni (anchor sama
+    # samsung/bare, idempotent).
+    gp, gt = read(root, "chrome/android/chrome_java_resources.gni", required=False)
+    if gt is None and not overlay_only:
+        fail("file hilang: chrome/android/chrome_java_resources.gni")
+    if gt is not None:
+        entry = '"java/res/layout/main_bottombar.xml",'
+        if entry in gt:
+            note("already:main_bottombar-gni")
+        else:
+            ganchor = '"java/res/values/colors.xml",'
+            gt2, changed = sub_once(gt, ganchor,
+                entry + "  # KIWI159-TOOLBAR\n  " + ganchor,
+                "main_bottombar-gni")
+            if changed:
+                write(gp, gt2, check)
 
 
 def patch_hand_and_customize(root, check):

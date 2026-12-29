@@ -51,10 +51,11 @@ TRICHROME_MANIFEST = Path(
 MAIN_ANCHOR = (
     "        {% block extra_application_attributes %}{% endblock %}>\n"
 )
+# TANPA komentar jinja {# #} di manifest: run 52451951517 expat
+# invalid token line195 col0 di write_build_config (manifest hasil
+# render); komentar col0 child adalah tersangka utama. Marker gate
+# workflow = grep extractNativeLibs, bukan komentar.
 MAIN_REPLACEMENT = (
-    f"        {{# {MARK}: libchrome terkompres wajib diekstrak "
-    "PackageManager; tanpa atribut eksplisit merge_manifest.py "
-    "menyuntik extractNativeLibs=false. #}}\n"
     "        {% block extra_application_attributes %}"
     'android:extractNativeLibs="true" '
     'tools:replace="android:extractNativeLibs"'
@@ -74,10 +75,6 @@ CHILD_ANCHOR = (
 )
 CHILD_REPLACEMENT = (
     "{% block extra_application_attributes %}\n"
-    f"{{# {MARK}: tanpa pewarisan block induk agar "
-    "extractNativeLibs=true dari "
-    "manifest induk tidak terwarisi (atribut ganda); jalur ini "
-    "tetap false. #}}\n"
     'android:multiArch="true"\n'
     'android:extractNativeLibs="false"\n'
     "{{use32bitAbi|default('')}}\n"
@@ -150,8 +147,6 @@ def patch_extract_native_libs(chromium_src: Path,
          "{% if force_32_bit is defined and force_32_bit == 'true' %}\n"
          'android:use32bitAbi="true"\n{% endif %}\n{% endblock %}\n',
          "{% block extra_application_attributes %}\n"
-         f"{{# {MARK}: tanpa super() agar extractNativeLibs=true induk "
-         "tidak terwarisi; jalur ini tetap false. #}}\n"
          'android:multiArch="true"\nandroid:extractNativeLibs="false"\n'
          "{% if force_32_bit is defined and force_32_bit == 'true' %}\n"
          'android:use32bitAbi="true"\n{% endif %}\n{% endblock %}\n'),
@@ -159,8 +154,6 @@ def patch_extract_native_libs(chromium_src: Path,
          'android:multiArch="true"\nandroid:extractNativeLibs="false"\n'
          "{% endblock %}\n",
          "{% block extra_application_attributes %}\n"
-         f"{{# {MARK}: tanpa super() agar extractNativeLibs=true induk "
-         "tidak terwarisi; jalur ini tetap false. #}}\n"
          'android:multiArch="true"\nandroid:extractNativeLibs="false"\n'
          "{% endblock %}\n"),
     ]
