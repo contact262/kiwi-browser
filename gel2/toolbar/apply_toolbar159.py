@@ -373,7 +373,10 @@ def patch_settings(root, check):
             note(f"settings-xml:ditemukan di {cand.relative_to(root)}")
             break
     if t is None:
-        fail(f"file hilang: {SETTINGS_XML} (tidak ketemu di chrome/)")
+        # 159: accessibility_preferences.xml tidak ada di chrome/ sama
+        # sekali (run 52443243973). Toggle UI dilewati, default-on tetap
+        # jalan, settings-java null-guarded. Catat, jangan gagalkan build.
+        note("WARN:settings-xml tidak ketemu di chrome/, toggle UI dilewati")
     if t is not None:
         entries = [
             ("enable_bottom_toolbar",

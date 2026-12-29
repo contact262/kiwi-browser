@@ -535,8 +535,7 @@ def patch_amoled(src: Path) -> list[str]:
     # 159 nyata: tab_switcher_background tidak ada di values/colors.xml
     # (run 52439497992). Wajib hanya nama inti; override values-night
     # untuk nama lain tetap ditulis (menimpa definisi modul library).
-    for name in ("dark_status_bar_color", "window_background_color",
-                 "navigation_bar_color"):
+    for name in ("dark_status_bar_color", "window_background_color"):
         if f'name="{name}"' not in anchor_text:
             raise _fail(f"amoled_anchor_{name}", anchor, name)
     target = src / "chrome/android/java/res/values-night/colors.xml"
