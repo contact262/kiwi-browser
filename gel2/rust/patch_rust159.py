@@ -41,7 +41,10 @@ XR_ARGS = ("enable_vr", "enable_cardboard", "enable_arcore", "enable_openxr")
 RUST_LOCK_CANDIDATES = ("enable_rust", "enable_rust_base_conversions",
                         "enable_rust_qr", "enable_rust_png",
                         "enable_rust_json")
-RUST_CORE = ("enable_rust", "enable_rust_base_conversions", "enable_rust_qr")
+# 159 nyata (run 52476512814): rust.gni hanya deklarasi enable_rust,
+# api_from_cpp, clippy*, cxx. base_conversions/qr/png/json tidak ada
+# di 159 -> skip, bukan gagal. Inti wajib hanya enable_rust.
+RUST_CORE = ("enable_rust",)
 
 
 def _diag(text: str, keys: tuple[str, ...]) -> str:

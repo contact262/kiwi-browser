@@ -138,7 +138,12 @@ def verify_handlers(root):
     text = read(root, ACTIVITY)
     if text is None:
         return
-    for needle in ("R.id.exit_id", "ApplicationLifetime.terminate",
+    # Overlay kiwi-159 repo (788ff9e) exit = finishAffinity();
+    # salinan lokal lama terminate. Terima salah satu, wajib ada.
+    if "ApplicationLifetime.terminate" not in text and \
+            "finishAffinity()" not in text:
+        fail("ChromeActivity.java: handler hilang: exit terminate/finishAffinity")
+    for needle in ("R.id.exit_id",
                    "R.id.view_source", "getMainFrame().viewSource()",
                    "canViewSource"):
         if needle not in text:
