@@ -381,7 +381,7 @@ jobs:
             grep -q 'getString("active_nightmode"' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java
             grep -q 'kiwi_shields_assets' chromium/src/chrome/android/BUILD.gn
             test -f chromium/src/chrome/android/assets/kiwi_shields/kiwi-shields.crx
-            grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/BUILD.gn
+            grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/chrome_public_apk_tmpl.gni chromium/src/chrome/android/BUILD.gn
             grep -q 'extractNativeLibs="true"' chromium/src/chrome/android/java/AndroidManifest.xml
             echo "GATE-GEL2-OK"
             find chromium/src -not -path '*/.git/*' -newer /tmp/gel2-marker -print0 | xargs -0 -r touch -h -d "@$SOURCE_EPOCH" --
@@ -640,7 +640,7 @@ jobs:
             grep -q 'getString("active_nightmode"' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java
             grep -q 'kiwi_shields_assets' chromium/src/chrome/android/BUILD.gn
             test -f chromium/src/chrome/android/assets/kiwi_shields/kiwi-shields.crx
-            grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/BUILD.gn
+            grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/chrome_public_apk_tmpl.gni chromium/src/chrome/android/BUILD.gn
             grep -q 'extractNativeLibs="true"' chromium/src/chrome/android/java/AndroidManifest.xml
             echo "GATE-GEL2-OK"
             find chromium/src -not -path '*/.git/*' -newer /tmp/gel2-marker -print0 | xargs -0 -r touch -h -d "@$SOURCE_EPOCH" --

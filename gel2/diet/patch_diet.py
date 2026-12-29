@@ -139,23 +139,42 @@ def _patch_exact(path: Path, anchor: str, replacement: str,
     return f"applied: {label}"
 
 
+# Anchor 159 nyata (run 52434896931 gagal + overlay kiwi-159@788ff9e):
+# BUILD.gn tidak punya load_library_from_apk sama sekali; tmpl overlay
+# hanya `use_chromium_linker = chromium_linker_supported && !_is_test`
+# sebelum forward_variables_from(invoker, "*"). Patch di titik itu.
+TMPL159_ANCHOR = ("    use_chromium_linker = chromium_linker_supported"
+                  " && !_is_test\n")
+TMPL159_REPLACEMENT = (
+    f"    use_chromium_linker = false  {MARK}: tanpa mmap dari APK\n"
+    f"    load_library_from_apk = false  {MARK}: libchrome terkompres, "
+    "diekstrak PackageManager\n"
+    f"    uncompress_shared_libraries = false  {MARK}\n")
+
+
 def patch_apk_compression(chromium_src: Path,
                           check_only: bool = False) -> list[str]:
     """Kompres libchrome.so di chrome_public_apk (lihat docstring modul)."""
-    return [
-        _patch_exact(chromium_src / BUILD_GN, BUILD_ANCHOR,
-                     BUILD_REPLACEMENT,
-                     "BUILD.gn chrome_public load/uncompress/linker",
-                     check_only),
-        _patch_exact(chromium_src / TMPL_GNI, TMPL_LOAD_ANCHOR,
-                     TMPL_LOAD_REPLACEMENT,
-                     "tmpl common default load_library_from_apk",
-                     check_only),
-        _patch_exact(chromium_src / TMPL_GNI, TMPL_UNCOMPRESS_ANCHOR,
-                     TMPL_UNCOMPRESS_REPLACEMENT,
-                     "tmpl monochrome default uncompress_shared_libraries",
-                     check_only),
-    ]
+    build = chromium_src / BUILD_GN
+    tmpl = chromium_src / TMPL_GNI
+    build_text = build.read_text(encoding="utf-8") if build.is_file() else ""
+    tmpl_text = tmpl.read_text(encoding="utf-8") if tmpl.is_file() else ""
+    if BUILD_ANCHOR in build_text or BUILD_REPLACEMENT in build_text:
+        return [
+            _patch_exact(build, BUILD_ANCHOR, BUILD_REPLACEMENT,
+                         "BUILD.gn chrome_public load/uncompress/linker",
+                         check_only),
+            _patch_exact(tmpl, TMPL_LOAD_ANCHOR, TMPL_LOAD_REPLACEMENT,
+                         "tmpl common default load_library_from_apk",
+                         check_only),
+            _patch_exact(tmpl, TMPL_UNCOMPRESS_ANCHOR,
+                         TMPL_UNCOMPRESS_REPLACEMENT,
+                         "tmpl monochrome default "
+                         "uncompress_shared_libraries", check_only),
+        ]
+    # Jalur 159: satu titik di tmpl, sebelum forward invoker.
+    return [_patch_exact(tmpl, TMPL159_ANCHOR, TMPL159_REPLACEMENT,
+                         "tmpl 159 linker/load/uncompress", check_only)]
 
 
 def patch_args_xr(args_gn: Path, check_only: bool = False) -> list[str]:
