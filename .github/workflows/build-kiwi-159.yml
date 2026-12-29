@@ -40,6 +40,14 @@ on:
         type: string
         default: 159.0.8154.112
         required: true
+      gel2:
+        description: "Terapkan patch gel2 (diet+locale+toolbar+adblock/AMOLED) dari gel2/ di main"
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+        required: true
       hop1_ninja_minutes:
         description: "Batas menit ninja di hop1 sebelum checkpoint (60-270)"
         type: number
@@ -226,6 +234,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout main (patch gel2)
+        if: inputs.gel2 == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: ci
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Pasang sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
@@ -350,6 +367,25 @@ jobs:
           dcheck_always_on = false
           treat_warnings_as_errors = false
           EOF
+          if [ "${{ inputs.gel2 }}" = "true" ]; then
+            touch /tmp/gel2-marker
+            python3 ci/gel2/diet/patch_diet.py --src chromium/src --args-gn chromium/src/out/Release/args.gn
+            python3 ci/gel2/diet/patch_extract_native_libs.py --src chromium/src
+            python3 ci/gel2/diet/patch_locale_trim.py --src chromium/src
+            python3 ci/gel2/toolbar/apply_toolbar159.py --root chromium/src --mode kiwi
+            python3 ci/gel2/adblock-amoled/apply_kiwi159_adblock_amoled.py --chromium-src chromium/src
+            # Gate grep di POHON BUILD (bukan overlay; pelajaran gel2 160)
+            grep -q 'getBoolean("enable_bottom_toolbar", true)' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/app/MainLayoutSwitcher.java
+            test -f chromium/src/chrome/android/java/res/layout/main_bottombar.xml
+            grep -q 'getString("active_nightmode"' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/ChromeBaseAppCompatActivity.java
+            grep -q 'getString("active_nightmode"' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java
+            grep -q 'kiwi_shields_assets' chromium/src/chrome/android/BUILD.gn
+            test -f chromium/src/chrome/android/assets/kiwi_shields/kiwi-shields.crx
+            grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/BUILD.gn
+            grep -q 'extractNativeLibs="true"' chromium/src/chrome/android/java/AndroidManifest.xml
+            echo "GATE-GEL2-OK"
+            find chromium/src -not -path '*/.git/*' -newer /tmp/gel2-marker -print0 | xargs -0 -r touch -h -d "@$SOURCE_EPOCH" --
+          fi
           cd chromium/src
           gn gen out/Release
           gn args out/Release --list --short | head -40 || true
@@ -468,6 +504,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout main (patch gel2)
+        if: inputs.gel2 == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: ci
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Pasang sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
@@ -577,6 +622,30 @@ jobs:
           du -sh chromium/src/out/Release
           df -h /
 
+      - name: Terapkan patch gel2 (hop2, source segar sesudah rsync)
+        if: inputs.gel2 == 'true'
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.gel2 }}" = "true" ]; then
+            touch /tmp/gel2-marker
+            python3 ci/gel2/diet/patch_diet.py --src chromium/src --args-gn chromium/src/out/Release/args.gn
+            python3 ci/gel2/diet/patch_extract_native_libs.py --src chromium/src
+            python3 ci/gel2/diet/patch_locale_trim.py --src chromium/src
+            python3 ci/gel2/toolbar/apply_toolbar159.py --root chromium/src --mode kiwi
+            python3 ci/gel2/adblock-amoled/apply_kiwi159_adblock_amoled.py --chromium-src chromium/src
+            # Gate grep di POHON BUILD (bukan overlay; pelajaran gel2 160)
+            grep -q 'getBoolean("enable_bottom_toolbar", true)' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/app/MainLayoutSwitcher.java
+            test -f chromium/src/chrome/android/java/res/layout/main_bottombar.xml
+            grep -q 'getString("active_nightmode"' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/ChromeBaseAppCompatActivity.java
+            grep -q 'getString("active_nightmode"' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java
+            grep -q 'kiwi_shields_assets' chromium/src/chrome/android/BUILD.gn
+            test -f chromium/src/chrome/android/assets/kiwi_shields/kiwi-shields.crx
+            grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/BUILD.gn
+            grep -q 'extractNativeLibs="true"' chromium/src/chrome/android/java/AndroidManifest.xml
+            echo "GATE-GEL2-OK"
+            find chromium/src -not -path '*/.git/*' -newer /tmp/gel2-marker -print0 | xargs -0 -r touch -h -d "@$SOURCE_EPOCH" --
+          fi
+
       - name: Ninja hop2 sampai chrome_public_apk
         run: |
           set -uo pipefail
@@ -629,6 +698,23 @@ jobs:
             echo "::error::APK mencurigakan kecil (<10 MB); tidak diunggah sebagai hasil."
             exit 1
           fi
+          python3 - "$out" <<'PYEOF'
+          import sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          names = z.namelist()
+          info = {i.filename: i for i in z.infolist()}
+          locales = sorted(n for n in names if n.startswith("assets/locales/"))
+          print(f"locale pak ({len(locales)}): {locales}")
+          assert "assets/locales/id.pak" in names, "id.pak hilang"
+          assert "assets/locales/en-US.pak" in names, "en-US.pak hilang"
+          crx = [n for n in names if n.endswith("kiwi-shields.crx")]
+          print("crx:", [(n, info[n].compress_type, info[n].file_size) for n in crx])
+          assert crx and info[crx[0]].compress_type == zipfile.ZIP_STORED, "CRX harus Stored"
+          lib = [n for n in names if n.endswith("libchrome.so")]
+          print("libchrome:", [(n, info[n].compress_type, info[n].file_size, info[n].compress_size) for n in lib])
+          assert lib and info[lib[0]].compress_type == zipfile.ZIP_DEFLATED, "libchrome harus Defl"
+          print("GATE-APK-GEL2-OK vs Brave 215286523")
+          PYEOF
           {
             echo "## Kiwi 159 APK"
             echo ""

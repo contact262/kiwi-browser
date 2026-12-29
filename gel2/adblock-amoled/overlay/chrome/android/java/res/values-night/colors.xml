@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- KIWI159-GEL2-ADBLOCK-AMOLED: AMOLED true black. Override values-night saja; mode terang tidak tersentuh. -->
+<resources>
+    <color name="dark_status_bar_color">#000000</color>
+    <color name="dark_action_bar_color">#000000</color>
+    <color name="tab_switcher_background">#000000</color>
+    <color name="accessibility_tab_switcher_list_item">#000000</color>
+    <color name="default_bg_color_dark">#000000</color>
+    <color name="ntp_bg_incognito">#000000</color>
+    <color name="window_background_color">#000000</color>
+    <color name="navigation_bar_color">#000000</color>
+</resources>
