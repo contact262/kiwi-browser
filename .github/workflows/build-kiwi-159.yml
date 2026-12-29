@@ -391,6 +391,7 @@ jobs:
             grep -q 'kiwi_shields_assets' chromium/src/chrome/android/BUILD.gn
             test -f chromium/src/chrome/android/assets/kiwi_shields/kiwi-shields.crx
             grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/chrome_public_apk_tmpl.gni chromium/src/chrome/android/BUILD.gn
+            grep -q 'library_always_compress = \[ "libchrome.so" \]' chromium/src/chrome/android/BUILD.gn
             grep -q 'extractNativeLibs="true"' chromium/src/chrome/android/java/AndroidManifest.xml
             grep -q 'kiwi_sf_nav_row_height' chromium/src/chrome/android/java/res/values/dimens.xml
             test -f chromium/src/chrome/android/java/res/drawable/ic_kiwi_sf_menu.xml
@@ -686,6 +687,7 @@ jobs:
             grep -q 'kiwi_shields_assets' chromium/src/chrome/android/BUILD.gn
             test -f chromium/src/chrome/android/assets/kiwi_shields/kiwi-shields.crx
             grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/chrome_public_apk_tmpl.gni chromium/src/chrome/android/BUILD.gn
+            grep -q 'library_always_compress = \[ "libchrome.so" \]' chromium/src/chrome/android/BUILD.gn
             grep -q 'extractNativeLibs="true"' chromium/src/chrome/android/java/AndroidManifest.xml
             grep -q 'kiwi_sf_nav_row_height' chromium/src/chrome/android/java/res/values/dimens.xml
             test -f chromium/src/chrome/android/java/res/drawable/ic_kiwi_sf_menu.xml

@@ -153,7 +153,7 @@ TMPL159_REPLACEMENT = (
 BUILD159_ANCHOR = '    apk_name = "ChromePublic"\n'
 BUILD159_REPLACEMENT = (
     '    apk_name = "ChromePublic"\n'
-    f"    uncompress_shared_libraries = false  {MARK}: lib terkompres\n")
+    f'    library_always_compress = [ "libchrome.so" ]  {MARK}\n')
 
 
 def patch_apk_compression(chromium_src: Path,
@@ -176,14 +176,19 @@ def patch_apk_compression(chromium_src: Path,
                          "tmpl monochrome default "
                          "uncompress_shared_libraries", check_only),
         ]
-    # Jalur 159: linker di tmpl + uncompress di invoker BUILD.gn.
-    # uncompress_shared_libraries tidak dikonsumsi android_apk 159
-    # (Assignment had no effect di tmpl maupun invoker, run
-    # 52447549996/52449578192). Kompresi lib diharapkan dari
-    # use_chromium_linker=false + extractNativeLibs=true; gate APK
-    # memverifikasi libchrome Defl, bila Stored diet belum tercapai.
-    return [_patch_exact(tmpl, TMPL159_ANCHOR, TMPL159_REPLACEMENT,
-                         "tmpl 159 use_chromium_linker=false", check_only)]
+    # Jalur 159: linker di tmpl + library_always_compress invoker.
+    # Bukti run 52480027581: APK 313892346 B, libchrome Stored
+    # 273485784 B walau linker=false+extractNativeLibs=true;
+    # uncompress tidak dikonsumsi 159. Mekanisme nyata 159 =
+    # library_always_compress (tmpl: [] lalu override invoker).
+    # Lumo-max: invoker terlokalisasi, bukan += tmpl semua varian.
+    return [
+        _patch_exact(tmpl, TMPL159_ANCHOR, TMPL159_REPLACEMENT,
+                     "tmpl 159 use_chromium_linker=false", check_only),
+        _patch_exact(build, BUILD159_ANCHOR, BUILD159_REPLACEMENT,
+                     "BUILD.gn invoker library_always_compress libchrome",
+                     check_only),
+    ]
 
 
 def patch_args_xr(args_gn: Path, check_only: bool = False) -> list[str]:
