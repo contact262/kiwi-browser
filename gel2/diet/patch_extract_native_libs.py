@@ -140,14 +140,41 @@ def patch_extract_native_libs(chromium_src: Path,
     jobs = [
         (chromium_src / MAIN_MANIFEST, MAIN_ANCHOR, MAIN_REPLACEMENT,
          "AndroidManifest.xml extractNativeLibs=true"),
-        (chromium_src / MONOCHROME_MANIFEST, CHILD_ANCHOR,
-         CHILD_REPLACEMENT,
-         "AndroidManifest_monochrome.xml tanpa super() tetap false"),
-        (chromium_src / TRICHROME_MANIFEST, CHILD_ANCHOR,
-         CHILD_REPLACEMENT,
-         "AndroidManifest_trichrome_chrome.xml tanpa super() "
-         "tetap false"),
     ]
+    # Varian anak 159 nyata (overlay 788ff9e): monochrome force_32_bit,
+    # trichrome tanpa use32bitAbi. Coba semua, gagal keras bila tak ada.
+    child_variants = [
+        (CHILD_ANCHOR, CHILD_REPLACEMENT),
+        ("{% block extra_application_attributes %}\n{{ super() }}\n"
+         'android:multiArch="true"\nandroid:extractNativeLibs="false"\n'
+         "{% if force_32_bit is defined and force_32_bit == 'true' %}\n"
+         'android:use32bitAbi="true"\n{% endif %}\n{% endblock %}\n',
+         "{% block extra_application_attributes %}\n"
+         f"{{# {MARK}: tanpa super() agar extractNativeLibs=true induk "
+         "tidak terwarisi; jalur ini tetap false. #}}\n"
+         'android:multiArch="true"\nandroid:extractNativeLibs="false"\n'
+         "{% if force_32_bit is defined and force_32_bit == 'true' %}\n"
+         'android:use32bitAbi="true"\n{% endif %}\n{% endblock %}\n'),
+        ("{% block extra_application_attributes %}\n{{ super() }}\n"
+         'android:multiArch="true"\nandroid:extractNativeLibs="false"\n'
+         "{% endblock %}\n",
+         "{% block extra_application_attributes %}\n"
+         f"{{# {MARK}: tanpa super() agar extractNativeLibs=true induk "
+         "tidak terwarisi; jalur ini tetap false. #}}\n"
+         'android:multiArch="true"\nandroid:extractNativeLibs="false"\n'
+         "{% endblock %}\n"),
+    ]
+    for manifest, label in (
+            (MONOCHROME_MANIFEST,
+             "AndroidManifest_monochrome.xml tanpa super() tetap false"),
+            (TRICHROME_MANIFEST,
+             "AndroidManifest_trichrome_chrome.xml tanpa super() "
+             "tetap false")):
+        path = chromium_src / manifest
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        chosen = next(((a, r) for a, r in child_variants
+                       if a in text or r in text), child_variants[0])
+        jobs.append((path, chosen[0], chosen[1], label))
     results: list[str] = []
     errors: list[str] = []
     for path, anchor, replacement, label in jobs:

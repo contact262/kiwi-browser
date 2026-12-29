@@ -369,11 +369,13 @@ jobs:
           EOF
           if [ "${{ inputs.gel2 }}" = "true" ]; then
             touch /tmp/gel2-marker
-            python3 ci/gel2/diet/patch_diet.py --src chromium/src --args-gn chromium/src/out/Release/args.gn
-            python3 ci/gel2/diet/patch_extract_native_libs.py --src chromium/src
-            python3 ci/gel2/diet/patch_locale_trim.py --src chromium/src
-            python3 ci/gel2/toolbar/apply_toolbar159.py --root chromium/src --mode kiwi
-            python3 ci/gel2/adblock-amoled/apply_kiwi159_adblock_amoled.py --chromium-src chromium/src
+            gel2_rc=0
+            python3 ci/gel2/diet/patch_diet.py --src chromium/src --args-gn chromium/src/out/Release/args.gn || gel2_rc=1
+            python3 ci/gel2/diet/patch_extract_native_libs.py --src chromium/src || gel2_rc=1
+            python3 ci/gel2/diet/patch_locale_trim.py --src chromium/src || gel2_rc=1
+            python3 ci/gel2/toolbar/apply_toolbar159.py --root chromium/src --mode kiwi || gel2_rc=1
+            python3 ci/gel2/adblock-amoled/apply_kiwi159_adblock_amoled.py --chromium-src chromium/src || gel2_rc=1
+            if [ "$gel2_rc" != "0" ]; then echo "::error::Satu/lebih patcher gel2 gagal (lihat log di atas, semua dijalankan)"; exit 1; fi
             # Gate grep di POHON BUILD (bukan overlay; pelajaran gel2 160)
             grep -q 'getBoolean("enable_bottom_toolbar", true)' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/app/MainLayoutSwitcher.java
             test -f chromium/src/chrome/android/java/res/layout/main_bottombar.xml
@@ -628,11 +630,13 @@ jobs:
           set -euo pipefail
           if [ "${{ inputs.gel2 }}" = "true" ]; then
             touch /tmp/gel2-marker
-            python3 ci/gel2/diet/patch_diet.py --src chromium/src --args-gn chromium/src/out/Release/args.gn
-            python3 ci/gel2/diet/patch_extract_native_libs.py --src chromium/src
-            python3 ci/gel2/diet/patch_locale_trim.py --src chromium/src
-            python3 ci/gel2/toolbar/apply_toolbar159.py --root chromium/src --mode kiwi
-            python3 ci/gel2/adblock-amoled/apply_kiwi159_adblock_amoled.py --chromium-src chromium/src
+            gel2_rc=0
+            python3 ci/gel2/diet/patch_diet.py --src chromium/src --args-gn chromium/src/out/Release/args.gn || gel2_rc=1
+            python3 ci/gel2/diet/patch_extract_native_libs.py --src chromium/src || gel2_rc=1
+            python3 ci/gel2/diet/patch_locale_trim.py --src chromium/src || gel2_rc=1
+            python3 ci/gel2/toolbar/apply_toolbar159.py --root chromium/src --mode kiwi || gel2_rc=1
+            python3 ci/gel2/adblock-amoled/apply_kiwi159_adblock_amoled.py --chromium-src chromium/src || gel2_rc=1
+            if [ "$gel2_rc" != "0" ]; then echo "::error::Satu/lebih patcher gel2 gagal (lihat log di atas, semua dijalankan)"; exit 1; fi
             # Gate grep di POHON BUILD (bukan overlay; pelajaran gel2 160)
             grep -q 'getBoolean("enable_bottom_toolbar", true)' chromium/src/chrome/android/java/src/org/chromium/chrome/browser/app/MainLayoutSwitcher.java
             test -f chromium/src/chrome/android/java/res/layout/main_bottombar.xml
