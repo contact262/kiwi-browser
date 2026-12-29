@@ -532,8 +532,11 @@ def patch_amoled(src: Path) -> list[str]:
     if not anchor.is_file():
         raise _fail("amoled_anchor", anchor, "dark_status_bar_color")
     anchor_text = anchor.read_text(encoding="utf-8")
-    for name in ("dark_status_bar_color", "tab_switcher_background",
-                 "window_background_color", "navigation_bar_color"):
+    # 159 nyata: tab_switcher_background tidak ada di values/colors.xml
+    # (run 52439497992). Wajib hanya nama inti; override values-night
+    # untuk nama lain tetap ditulis (menimpa definisi modul library).
+    for name in ("dark_status_bar_color", "window_background_color",
+                 "navigation_bar_color"):
         if f'name="{name}"' not in anchor_text:
             raise _fail(f"amoled_anchor_{name}", anchor, name)
     target = src / "chrome/android/java/res/values-night/colors.xml"

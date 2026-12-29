@@ -141,12 +141,27 @@ def patch_readers(root, check):
         elif t.count(old) == 1:
             write(p, t.replace(old, new, 1), check)
             note(f"applied:reader-{name}")
+        elif old not in t and new not in t:
+            # Overlay 159 baru (788ff9e): reader ToolbarPhone dibersihkan;
+            # setupHandButtonAndCustomize membaca pref default true sendiri.
+            note(f"WARN:reader-{name} tidak ada di tree ini, dilewati")
         else:
             fail(f"reader-{name}: false={t.count(old)} true={t.count(new)} wajib 1/0")
 
 
 def patch_layout(root, check, overlay_only):
-    p, main = read(root, MAIN_XML, required=not overlay_only)
+    p, main = read(root, MAIN_XML, required=False)
+    if main is None:
+        # 159: main.xml stock pindah modul; cari di seluruh chrome/
+        for cand in sorted((root / "chrome").rglob("layout/main.xml")):
+            txt = cand.read_text(encoding="utf-8", errors="replace")
+            if "control_container_stub" in txt:
+                p, main = cand, txt
+                note(f"layout:main.xml ditemukan di {cand.relative_to(root)}")
+                break
+    if main is None and not overlay_only:
+        fail(f"file hilang: {MAIN_XML} (dan tidak ada layout/main.xml "
+             "ber-control_container_stub di chrome/)")
     if main is None:
         if overlay_only:
             note("WARN:layout main.xml stock tidak ada (overlay-only); "
@@ -189,12 +204,14 @@ def patch_hand_and_customize(root, check):
                     "import android.widget.ImageView;\n"
                     "import android.widget.LinearLayout;", "hand-import-linearlayout")
     # Deklarasi field (sebelumnya dipakai tanpa deklarasi = tidak compile).
-    t, _ = sub_once(t, "    private View mToolbarBackButton;",
-                    "    private View mToolbarBackButton;\n"
-                    "    // Kiwi 159 gel2: hand/overscroll button, dibuat di\n"
-                    "    // onFinishInflate, klik -> openOverscroll().\n"
-                    "    private @Nullable ImageView mHandButton;",
-                    "hand-field")
+    if "ImageView mHandButton;" in t:
+        note("already:hand-field (sudah dideklarasikan overlay 159 baru)")
+    else:
+        t, _ = sub_once(t, "    private View mToolbarBackButton;",
+                        "    private View mToolbarBackButton;\n"
+                        "    // Kiwi 159 gel2: hand/overscroll button.\n"
+                        "    private @Nullable ImageView mHandButton;",
+                        "hand-field")
     # Buang fragmen nyasar di akhir onFinishInflate (referensi v tak dikenal),
     # ganti dengan wiring asli di dalam try block sebelum kurung tutupnya.
     stray = """        }
@@ -252,11 +269,27 @@ def patch_hand_and_customize(root, check):
             mToolbarButtonsContainer.addView(v, index++);
         }
     }"""
+    wiring_anchor = """            if (ChromeFeatureList.sToolbarPhoneAnimationRefactor.isEnabled()) {
+                mActiveLocationBarBackgroundView.setVisibility(View.VISIBLE);
+            }
+        }
+
+    }"""
     if "setupHandButtonAndCustomize" in t:
         note("already:hand-wiring")
     elif t.count(stray) == 1:
         t = t.replace(stray, wired, 1)
         note("applied:hand-wiring")
+    elif t.count(wiring_anchor) == 1:
+        # Overlay 159 baru: stray sudah dibersihkan, sisip setup di akhir try
+        t = t.replace(wiring_anchor,
+                      wiring_anchor.replace(
+                          "        }\n\n    }",
+                          "            setupHandButtonAndCustomize();\n"
+                          "        }\n    }", 1) + "\n" +
+                      wired.split("    // Kiwi 159 gel2: buat hand button", 1)[1].join(
+                          ["    // Kiwi 159 gel2: buat hand button", ""]), 1)
+        note("applied:hand-wiring-159baru")
     else:
         fail(f"hand-wiring: fragmen nyasar count={t.count(stray)}; "
              "periksa onFinishInflate manual (mungkin sudah diperbaiki upstream)")
@@ -332,7 +365,15 @@ def patch_swipe(root, check):
 
 
 def patch_settings(root, check):
-    p, t = read(root, SETTINGS_XML)
+    p, t = read(root, SETTINGS_XML, required=False)
+    if t is None:
+        for cand in sorted((root / "chrome").rglob(
+                "accessibility_preferences.xml")):
+            p, t = cand, cand.read_text(encoding="utf-8")
+            note(f"settings-xml:ditemukan di {cand.relative_to(root)}")
+            break
+    if t is None:
+        fail(f"file hilang: {SETTINGS_XML} (tidak ketemu di chrome/)")
     if t is not None:
         entries = [
             ("enable_bottom_toolbar",
