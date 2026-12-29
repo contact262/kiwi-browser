@@ -403,14 +403,7 @@ jobs:
             grep -rq 'KIWI159-DEVTOOLS' chromium/src/chrome/android/java/src/ chromium/src/chrome/android/java/res/values/strings.xml
             grep -q 'main_bottombar.xml' chromium/src/chrome/android/chrome_java_resources.gni
             ! grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/java/AndroidManifest.xml chromium/src/chrome/android/java/AndroidManifest_monochrome.xml chromium/src/chrome/android/java/AndroidManifest_trichrome_chrome.xml
-            python3 - <<'PYEOF'
-            import io, zipfile
-            data=open('ci/gel2/adblock-amoled/overlay/chrome/android/assets/kiwi_shields/kiwi-shields.crx','rb').read()
-            z=zipfile.ZipFile(io.BytesIO(data[data.find(b'PK\x03\x04'):]))
-            assert 'shared/copy-link.js' in z.namelist(), 'copy-link absen di CRX'
-            assert b'KIWI159-COPYLINK' in z.read('background/service-worker.js')
-            print('GATE-COPYLINK-CRX-OK', len(data))
-            PYEOF
+            python3 -c "import io,zipfile; d=open('ci/gel2/adblock-amoled/overlay/chrome/android/assets/kiwi_shields/kiwi-shields.crx','rb').read(); z=zipfile.ZipFile(io.BytesIO(d[d.find(b'PK\\x03\\x04'): ])); assert 'shared/copy-link.js' in z.namelist(); assert b'KIWI159-COPYLINK' in z.read('background/service-worker.js'); print('GATE-COPYLINK-CRX-OK',len(d))"
             echo "GATE-GEL2-OK"
             find chromium/src -not -path '*/.git/*' -newer /tmp/gel2-marker -print0 | xargs -0 -r touch -h -d "@$SOURCE_EPOCH" --
           fi
@@ -705,14 +698,7 @@ jobs:
             grep -rq 'KIWI159-DEVTOOLS' chromium/src/chrome/android/java/src/ chromium/src/chrome/android/java/res/values/strings.xml
             grep -q 'main_bottombar.xml' chromium/src/chrome/android/chrome_java_resources.gni
             ! grep -q 'KIWI159-GEL2-DIET' chromium/src/chrome/android/java/AndroidManifest.xml chromium/src/chrome/android/java/AndroidManifest_monochrome.xml chromium/src/chrome/android/java/AndroidManifest_trichrome_chrome.xml
-            python3 - <<'PYEOF'
-            import io, zipfile
-            data=open('ci/gel2/adblock-amoled/overlay/chrome/android/assets/kiwi_shields/kiwi-shields.crx','rb').read()
-            z=zipfile.ZipFile(io.BytesIO(data[data.find(b'PK\x03\x04'):]))
-            assert 'shared/copy-link.js' in z.namelist(), 'copy-link absen di CRX'
-            assert b'KIWI159-COPYLINK' in z.read('background/service-worker.js')
-            print('GATE-COPYLINK-CRX-OK', len(data))
-            PYEOF
+            python3 -c "import io,zipfile; d=open('ci/gel2/adblock-amoled/overlay/chrome/android/assets/kiwi_shields/kiwi-shields.crx','rb').read(); z=zipfile.ZipFile(io.BytesIO(d[d.find(b'PK\\x03\\x04'): ])); assert 'shared/copy-link.js' in z.namelist(); assert b'KIWI159-COPYLINK' in z.read('background/service-worker.js'); print('GATE-COPYLINK-CRX-OK',len(d))"
             echo "GATE-GEL2-OK"
             find chromium/src -not -path '*/.git/*' -newer /tmp/gel2-marker -print0 | xargs -0 -r touch -h -d "@$SOURCE_EPOCH" --
           fi
