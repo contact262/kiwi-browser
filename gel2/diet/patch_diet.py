@@ -177,13 +177,13 @@ def patch_apk_compression(chromium_src: Path,
                          "uncompress_shared_libraries", check_only),
         ]
     # Jalur 159: linker di tmpl + uncompress di invoker BUILD.gn.
-    return [
-        _patch_exact(tmpl, TMPL159_ANCHOR, TMPL159_REPLACEMENT,
-                     "tmpl 159 use_chromium_linker=false", check_only),
-        _patch_exact(build, BUILD159_ANCHOR, BUILD159_REPLACEMENT,
-                     "BUILD.gn chrome_public_apk uncompress=false",
-                     check_only),
-    ]
+    # uncompress_shared_libraries tidak dikonsumsi android_apk 159
+    # (Assignment had no effect di tmpl maupun invoker, run
+    # 52447549996/52449578192). Kompresi lib diharapkan dari
+    # use_chromium_linker=false + extractNativeLibs=true; gate APK
+    # memverifikasi libchrome Defl, bila Stored diet belum tercapai.
+    return [_patch_exact(tmpl, TMPL159_ANCHOR, TMPL159_REPLACEMENT,
+                         "tmpl 159 use_chromium_linker=false", check_only)]
 
 
 def patch_args_xr(args_gn: Path, check_only: bool = False) -> list[str]:
