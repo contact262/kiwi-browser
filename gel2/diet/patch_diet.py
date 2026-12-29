@@ -81,8 +81,8 @@ TMPL_GNI = Path("chrome/android/chrome_public_apk_tmpl.gni")
 # Baris load_library_from_apk ini satu-satunya di file (grep -c = 1).
 BUILD_ANCHOR = "    load_library_from_apk = chromium_linker_supported\n"
 BUILD_REPLACEMENT = (
-    f"    load_library_from_apk = false  {MARK}: libchrome terkompres, "
-    "diekstrak PackageManager\n"
+    # load_library_from_apk TIDAK ada di 159 (gn gen run 52445654535:
+    # Assignment had no effect) — kompresi diatur uncompress saja.
     f"    uncompress_shared_libraries = false  {MARK}\n"
     f"    use_chromium_linker = false  {MARK}: tanpa crazy. rename, "
     "tanpa mmap dari APK\n"
@@ -147,8 +147,8 @@ TMPL159_ANCHOR = ("    use_chromium_linker = chromium_linker_supported"
                   " && !_is_test\n")
 TMPL159_REPLACEMENT = (
     f"    use_chromium_linker = false  {MARK}: tanpa mmap dari APK\n"
-    f"    load_library_from_apk = false  {MARK}: libchrome terkompres, "
-    "diekstrak PackageManager\n"
+    # load_library_from_apk TIDAK ada di 159 (gn gen run 52445654535:
+    # Assignment had no effect) — kompresi diatur uncompress saja.
     f"    uncompress_shared_libraries = false  {MARK}\n")
 
 
